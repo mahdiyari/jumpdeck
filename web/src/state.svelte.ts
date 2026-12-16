@@ -11,6 +11,7 @@ export type Host = {
   tags: string[]
   sort: number
   metricsEnabled: boolean
+  persist: 'agent' | 'tmux' | 'off'
   state: 'disconnected' | 'connecting' | 'connected'
   reach: 'up' | 'down' | 'unknown'
 }
@@ -21,12 +22,9 @@ export type HostMetrics = {
   samples: Sample[]
   disks: { mount: string; fs: string; size: number; used: number }[]
 }
-// persistent: backed by tmux on the host (survives Jumpdeck restarts and SSH drops).
-export type Session = { id: string; hostId: number; title: string; created: number; attached: boolean; persistent: boolean }
+// kind: agent and tmux sessions live on the host (survive Jumpdeck restarts and SSH drops); plain ones in Jumpdeck.
+export type Session = { id: string; hostId: number; title: string; created: number; attached: boolean; kind: 'plain' | 'tmux' | 'agent' }
 export type Credential = { id: number; name: string; kind: 'key' | 'password'; publicKey: string }
-// n: per-host terminal number, stable for the tab's lifetime; absent on tabs saved before it existed (= 1).
-// name: user-chosen tab name (rename), overrides the shell-set title.
-export type Tab = { key: string; type: 'term' | 'files'; hostId: number; sessionId?: string; cwd?: string; n?: number; name?: string }
 export type HostKey = {
   kind: 'unknown' | 'changed'
   host: string
@@ -37,7 +35,7 @@ export type HostKey = {
   knownFingerprint?: string
 }
 
-// Live per-terminal-tab state, keyed by Tab.key. Written by Terminal.svelte, read by the tab bar. Not persisted.
+// Live per-terminal state, keyed by Pane.key. Written by Terminal.svelte, read by the tab bar. Not persisted.
 export type TermStatus = {
   title?: string // last OSC 0/2 title from the shell
   cwd?: string // last OSC 7 directory
@@ -46,9 +44,6 @@ export type TermStatus = {
   done?: { ok: boolean } // long command finished while not visible
 }
 export const termStatus = $state<Record<string, TermStatus>>({})
-
-// Tab keys whose terminals receive typed input from any of them (broadcast).
-export const broadcast = $state<{ keys: string[] }>({ keys: [] })
 
 export type TermPrefs = {
   fontFamily: string
@@ -171,15 +166,31 @@ async function handleError<T>(path: string, status: number, data: Record<string,
   throw new ApiError(status, data)
 }
 
-export async function api<T = any>(method: string, path: string, body?: unknown): Promise<T> {
+// onstep: for endpoints that stream progress (NDJSON {step, ms} lines, then {result} or {status, body}).
+export async function api<T = any>(method: string, path: string, body?: unknown, onstep?: (step: string, ms: number) => void): Promise<T> {
   const res = await fetch(path, {
     method,
     headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
   })
+  const retry = () => api<T>(method, path, body, onstep)
+  if (res.ok && res.headers.get('Content-Type') === 'application/x-ndjson') {
+    let buf = ''
+    for await (const chunk of res.body!.pipeThrough(new TextDecoderStream())) {
+      const lines = (buf + chunk).split('\n')
+      buf = lines.pop()!
+      for (const line of lines) {
+        const m = JSON.parse(line)
+        if ('step' in m) onstep?.(m.step, m.ms)
+        else if ('result' in m) return m.result
+        else return handleError(path.split('?')[0], m.status, m.body, retry)
+      }
+    }
+    throw new Error('connection to Jumpdeck lost')
+  }
   if (res.ok) return res.status === 204 ? (null as T) : res.json()
   const data = await res.json().catch(() => ({ error: res.statusText || `HTTP ${res.status}` }))
-  return handleError(path.split('?')[0], res.status, data, () => api<T>(method, path, body))
+  return handleError(path.split('?')[0], res.status, data, retry)
 }
 
 export function upload(url: string, files: File[], onprogress: (frac: number) => void): Promise<void> {

@@ -1,8 +1,12 @@
 // Package term runs server-side shell sessions that outlive the browser.
 //
-// On hosts with tmux, sessions live in Jumpdeck's own tmux server and survive Jumpdeck restarts and SSH
-// drops; every attach is a fresh SSH channel running a tmux client. Elsewhere a session is one SSH
-// channel kept here, with a scrollback ring replayed on reattach.
+// A session is one of three kinds, chosen per host (store.Host.Persist):
+//   - agent: jumpdeck-agent on the host owns the shell (cmd/jumpdeck-agent). Survives Jumpdeck restarts and SSH
+//     drops; output passes through untouched and the exit status is reported.
+//   - tmux: Jumpdeck's own tmux server on the host. Survives the same, but tmux filters the output.
+//   - plain: one SSH channel kept here, with a scrollback ring replayed on reattach.
+//
+// Agent and tmux sessions attach through a fresh SSH channel each time.
 package term
 
 import (
@@ -26,12 +30,20 @@ import (
 	"github.com/coder/websocket"
 	"golang.org/x/crypto/ssh"
 
+	"github.com/mahdiyari/jumpdeck/internal/progress"
 	"github.com/mahdiyari/jumpdeck/internal/sshpool"
 	"github.com/mahdiyari/jumpdeck/internal/store"
+	"github.com/mahdiyari/jumpdeck/internal/termio"
+)
+
+// Session kinds.
+const (
+	kindPlain = "plain"
+	kindTmux  = "tmux"
+	kindAgent = "agent"
 )
 
 const (
-	scrollback  = 1 << 20
 	detachedTTL = 30 * time.Minute
 	chunkSize   = 32 << 10
 	pingEvery   = 20 * time.Second
@@ -54,11 +66,11 @@ type Manager struct {
 }
 
 type Session struct {
-	ID         string
-	HostID     int64
-	Title      string
-	Created    time.Time
-	Persistent bool // tmux-backed
+	ID      string
+	HostID  int64
+	Title   string
+	Created time.Time
+	Kind    string
 
 	// Plain sessions only.
 	ss      *ssh.Session
@@ -67,21 +79,22 @@ type Session struct {
 	done    chan struct{}
 	exit    int
 
-	mu         sync.Mutex
-	launch     string // tmux: command creating the session, run by the first attach
-	ring       ring
-	modes      modeScanner
+	mu sync.Mutex
+	// Run by the first attach to create the session. tmux: the whole command; agent: `new`'s CWD and COMMAND.
+	launch     string
+	ring       termio.Ring
+	modes      termio.Modes
 	att        *attachment
 	detachedAt time.Time
 }
 
 type Info struct {
-	ID         string `json:"id"`
-	HostID     int64  `json:"hostId"`
-	Title      string `json:"title"`
-	Created    int64  `json:"created"`
-	Attached   bool   `json:"attached"`
-	Persistent bool   `json:"persistent"`
+	ID       string `json:"id"`
+	HostID   int64  `json:"hostId"`
+	Title    string `json:"title"`
+	Created  int64  `json:"created"`
+	Attached bool   `json:"attached"`
+	Kind     string `json:"kind"`
 }
 
 type attachment struct {
@@ -95,7 +108,17 @@ type attachment struct {
 
 func (a *attachment) end() { a.once.Do(func() { close(a.gone) }) }
 
-// NewManager loads the tmux-backed sessions saved by earlier runs.
+// live is an attachment's terminal: input, resizing, and done, closed once its output has ended.
+type live struct {
+	ss     *ssh.Session // the attach channel; nil for plain sessions, whose channel is the session itself
+	in     io.Writer
+	resize func(cols, rows int)
+	done   <-chan struct{}
+	exit   int // agent: the shell's exit status, if exited; read after done
+	exited bool
+}
+
+// NewManager loads the agent and tmux sessions saved by earlier runs.
 func NewManager(pool *sshpool.Pool, st *store.Store) (*Manager, error) {
 	rows, err := st.TermSessions()
 	if err != nil {
@@ -103,38 +126,51 @@ func NewManager(pool *sshpool.Pool, st *store.Store) (*Manager, error) {
 	}
 	m := &Manager{pool: pool, st: st, sessions: map[string]*Session{}}
 	for _, t := range rows {
-		m.sessions[t.ID] = &Session{ID: t.ID, HostID: t.HostID, Title: t.Title, Created: time.Unix(t.Created, 0), Persistent: true}
+		m.sessions[t.ID] = &Session{ID: t.ID, HostID: t.HostID, Title: t.Title, Created: time.Unix(t.Created, 0), Kind: t.Kind}
 	}
 	go m.janitor()
 	return m, nil
 }
 
-// Create starts a login shell on the host: inside tmux when the host has it, else on a plain PTY channel.
-func (m *Manager) Create(ctx context.Context, hostID int64, title string, cols, rows int, cwd string) (Info, error) {
+// Create starts a login shell on the host. persist (store.Host.Persist) picks the kind: "agent" falls back to
+// tmux, and both fall back to a plain shell when the host can't run them; "off" is always plain.
+func (m *Manager) Create(ctx context.Context, hostID int64, title, persist string, cols, rows int, cwd string) (Info, error) {
 	client, release, err := m.pool.Get(ctx, hostID)
 	if err != nil {
 		return Info{}, err
 	}
-	r, perr := m.prepare(ctx, client, hostID)
+	progress.Step(ctx, "Checking the host")
+	r, perr := m.prepare(ctx, client, hostID, persist == kindAgent)
 	if perr != nil {
 		slog.Warn("shell integration unavailable", "host", hostID, "err", perr)
 	}
-	s := &Session{ID: newID(), HostID: hostID, Title: title, Created: time.Now(), detachedAt: time.Now()}
+	s := &Session{ID: newID(), HostID: hostID, Title: title, Created: time.Now(), detachedAt: time.Now(), Kind: kindPlain}
+	switch {
+	case perr != nil || persist == "off":
+	case r.agent:
+		s.Kind = kindAgent
+	case r.tmux:
+		s.Kind = kindTmux
+	}
+	progress.Step(ctx, "Starting the shell (%s)", map[string]string{kindPlain: "plain", kindTmux: "kept alive by tmux", kindAgent: "kept alive by the Jumpdeck agent"}[s.Kind])
 
-	if perr == nil && r.tmux {
+	if s.Kind != kindPlain {
 		m.prune(client, hostID)
 		release()
-		s.Persistent = true
-		// Re-source first: the config may have changed while the server kept running.
-		s.launch = tmuxCmd + ` source-file "$HOME/.jumpdeck/tmux.conf" 2>/dev/null; ` +
-			tmuxCmd + " new-session -A -s " + tmuxName(s.ID)
-		if cwd != "" {
-			s.launch += " -c " + shellQuote(cwd)
+		if s.Kind == kindAgent {
+			s.launch = shellQuote(cwd) + " " + shellQuote(r.launch)
+		} else {
+			// Re-source first: the config may have changed while the server kept running.
+			s.launch = tmuxCmd + ` source-file "$HOME/.jumpdeck/tmux.conf" 2>/dev/null; ` +
+				tmuxCmd + " new-session -A -s " + tmuxName(s.ID)
+			if cwd != "" {
+				s.launch += " -c " + shellQuote(cwd)
+			}
+			// No TMUX in the shell: Jumpdeck's tmux is invisible, so `tmux` and tmux-aware tools act as over plain SSH.
+			// JUMPDECK_TMUX tells the shell integration to use tmux passthrough instead.
+			s.launch += " " + shellQuote("env -u TMUX -u TMUX_PANE JUMPDECK_TMUX=1 "+r.launch)
 		}
-		// No TMUX in the shell: Jumpdeck's tmux is invisible, so `tmux` and tmux-aware tools act as over plain SSH.
-		// JUMPDECK_TMUX tells the shell integration to use tmux passthrough instead.
-		s.launch += " " + shellQuote("env -u TMUX -u TMUX_PANE JUMPDECK_TMUX=1 "+r.launch)
-		if err := m.st.AddTermSession(store.TermSession{ID: s.ID, HostID: hostID, Title: title, Created: s.Created.Unix()}); err != nil {
+		if err := m.st.AddTermSession(store.TermSession{ID: s.ID, HostID: hostID, Title: title, Created: s.Created.Unix(), Kind: s.Kind}); err != nil {
 			return Info{}, err
 		}
 		m.mu.Lock()
@@ -194,8 +230,8 @@ func (m *Manager) pump(s *Session, stdout io.Reader) {
 		if n > 0 {
 			chunk := append([]byte(nil), buf[:n]...)
 			s.mu.Lock()
-			s.ring.write(chunk)
-			s.modes.feed(chunk)
+			s.ring.Write(chunk)
+			s.modes.Feed(chunk)
 			a := s.att
 			s.mu.Unlock()
 			if a != nil {
@@ -229,7 +265,7 @@ func (m *Manager) pump(s *Session, stdout io.Reader) {
 func (s *Session) info() Info {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return Info{ID: s.ID, HostID: s.HostID, Title: s.Title, Created: s.Created.Unix(), Attached: s.att != nil, Persistent: s.Persistent}
+	return Info{ID: s.ID, HostID: s.HostID, Title: s.Title, Created: s.Created.Unix(), Attached: s.att != nil, Kind: s.Kind}
 }
 
 func (m *Manager) List() []Info {
@@ -249,7 +285,7 @@ func (m *Manager) get(id string) *Session {
 	return m.sessions[id]
 }
 
-// forget drops a tmux-backed session whose tmux session is gone or being killed.
+// forget drops an agent or tmux session that is gone or being killed.
 func (m *Manager) forget(s *Session) {
 	m.mu.Lock()
 	if m.sessions[s.ID] == s {
@@ -267,7 +303,7 @@ func (m *Manager) Close(id string) bool {
 	if s == nil {
 		return false
 	}
-	if !s.Persistent {
+	if s.Kind == kindPlain {
 		s.ss.Close()
 		return true
 	}
@@ -275,31 +311,31 @@ func (m *Manager) Close(id string) bool {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), killTimeout)
 		defer cancel()
-		m.kill(ctx, s.HostID, s.ID)
+		m.kill(ctx, s.HostID, s)
 	}()
 	return true
 }
 
-// CloseHost kills the host's sessions. Call it before deleting the host: tmux needs the connection.
+// CloseHost kills the host's sessions. Call it before deleting the host: killing needs the connection.
 func (m *Manager) CloseHost(hostID int64) {
-	var ids []string
+	var remote []*Session
 	m.mu.Lock()
 	for _, s := range m.sessions {
 		if s.HostID != hostID {
 			continue
 		}
-		if s.Persistent {
-			ids = append(ids, s.ID)
-			delete(m.sessions, s.ID)
-		} else {
+		if s.Kind == kindPlain {
 			s.ss.Close()
+		} else {
+			remote = append(remote, s)
+			delete(m.sessions, s.ID)
 		}
 	}
 	m.mu.Unlock()
-	if len(ids) > 0 {
+	if len(remote) > 0 {
 		ctx, cancel := context.WithTimeout(context.Background(), killTimeout)
 		defer cancel()
-		m.kill(ctx, hostID, ids...) // rows go with the host (ON DELETE CASCADE)
+		m.kill(ctx, hostID, remote...) // rows go with the host (ON DELETE CASCADE)
 	}
 }
 
@@ -308,7 +344,7 @@ func (m *Manager) janitor() {
 		m.mu.Lock()
 		for _, s := range m.sessions {
 			s.mu.Lock()
-			if !s.Persistent && s.att == nil && time.Since(s.detachedAt) > detachedTTL {
+			if s.Kind == kindPlain && s.att == nil && time.Since(s.detachedAt) > detachedTTL {
 				s.ss.Close()
 			}
 			s.mu.Unlock()
@@ -328,10 +364,10 @@ func (s *Session) attach() (a *attachment, replay []byte, alt bool) {
 		old.end()
 	}
 	s.att = a
-	if s.Persistent {
+	if s.Kind != kindPlain {
 		return a, nil, false
 	}
-	return a, append(s.ring.bytes(), s.modes.restore()...), s.modes.alt
+	return a, append(s.ring.Bytes(), s.modes.Restore()...), s.modes.Alt
 }
 
 func (s *Session) detach(a *attachment) {
@@ -368,11 +404,11 @@ func unreachable(err error) *closeErr {
 }
 
 // attachTmux opens a tmux client channel for the attachment and pipes its output into a.ch.
-// It returns the channel, its stdin, a channel closed when its output ends, and the history snapshot.
-func (m *Manager) attachTmux(ctx context.Context, s *Session, a *attachment, cols, rows int) (*ssh.Session, io.Writer, chan struct{}, []byte, *closeErr) {
+// It also returns the history snapshot.
+func (m *Manager) attachTmux(ctx context.Context, s *Session, a *attachment, cols, rows int) (*live, []byte, *closeErr) {
 	client, release, err := m.pool.Get(ctx, s.HostID)
 	if err != nil {
-		return nil, nil, nil, nil, unreachable(err)
+		return nil, nil, unreachable(err)
 	}
 	defer release()
 	s.mu.Lock()
@@ -385,10 +421,10 @@ func (m *Manager) attachTmux(ctx context.Context, s *Session, a *attachment, col
 		var ee *ssh.ExitError
 		if errors.As(err, &ee) {
 			m.forget(s)
-			return nil, nil, nil, nil, &closeErr{closeNotFound, "session ended"}
+			return nil, nil, &closeErr{closeNotFound, "session ended"}
 		}
 		if err != nil {
-			return nil, nil, nil, nil, unreachable(err)
+			return nil, nil, unreachable(err)
 		}
 		if len(out) > 0 {
 			// xterm wants CRLF; the trailing newlines push all of it into scrollback before tmux redraws the screen.
@@ -400,7 +436,7 @@ func (m *Manager) attachTmux(ctx context.Context, s *Session, a *attachment, col
 
 	ss, err := client.NewSession()
 	if err != nil {
-		return nil, nil, nil, nil, unreachable(err)
+		return nil, nil, unreachable(err)
 	}
 	modes := ssh.TerminalModes{ssh.ECHO: 1, ssh.TTY_OP_ISPEED: 14400, ssh.TTY_OP_OSPEED: 14400}
 	stdin, err := ss.StdinPipe()
@@ -416,7 +452,7 @@ func (m *Manager) attachTmux(ctx context.Context, s *Session, a *attachment, col
 	}
 	if err != nil {
 		ss.Close()
-		return nil, nil, nil, nil, unreachable(err)
+		return nil, nil, unreachable(err)
 	}
 	s.mu.Lock()
 	if s.launch == cmd {
@@ -442,7 +478,8 @@ func (m *Manager) attachTmux(ctx context.Context, s *Session, a *attachment, col
 			}
 		}
 	}()
-	return ss, stdin, done, snapshot, nil
+	resize := func(cols, rows int) { ss.WindowChange(rows, cols) }
+	return &live{ss: ss, in: stdin, resize: resize, done: done}, snapshot, nil
 }
 
 // ServeWS bridges a browser WebSocket to the session. Origin must match Host (websocket default).
@@ -468,17 +505,23 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
-	ss, stdin, done := s.ss, s.stdin, s.done
-	if s.Persistent {
-		var ce *closeErr
-		ss, stdin, done, replay, ce = m.attachTmux(ctx, s, a, cols, rows)
-		if ce != nil {
-			c.Close(ce.code, ce.reason)
-			return
-		}
-		defer ss.Close() // the tmux client detaches; the session lives on
-	} else {
-		ss.WindowChange(rows, cols)
+	var l *live
+	var ce *closeErr
+	switch s.Kind {
+	case kindPlain:
+		l = &live{in: s.stdin, resize: func(cols, rows int) { s.ss.WindowChange(rows, cols) }, done: s.done}
+		l.resize(cols, rows)
+	case kindTmux:
+		l, replay, ce = m.attachTmux(ctx, s, a, cols, rows)
+	case kindAgent:
+		l, replay, alt, ce = m.attachAgent(ctx, s, a, cols, rows)
+	}
+	if ce != nil {
+		c.Close(ce.code, ce.reason)
+		return
+	}
+	if l.ss != nil {
+		defer l.ss.Close() // the client detaches; the session lives on
 	}
 
 	go func() {
@@ -489,7 +532,7 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 				return
 			}
 			if typ == websocket.MessageBinary {
-				if _, err := stdin.Write(data); err != nil {
+				if _, err := l.in.Write(data); err != nil {
 					return
 				}
 				continue
@@ -501,7 +544,7 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 			switch msg.Type {
 			case "resize":
 				if msg.Cols > 0 && msg.Rows > 0 {
-					ss.WindowChange(msg.Rows, msg.Cols)
+					l.resize(msg.Cols, msg.Rows)
 				}
 			case "pause":
 				a.paused.Store(true)
@@ -549,9 +592,9 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 	if alt {
 		// A full-screen app redraws on a size change; the replay alone may have lost its screen.
 		go func() {
-			ss.WindowChange(rows-1, cols)
+			l.resize(cols, rows-1)
 			time.Sleep(50 * time.Millisecond)
-			ss.WindowChange(rows, cols)
+			l.resize(cols, rows)
 		}()
 	}
 
@@ -559,7 +602,7 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 		if a.paused.Load() {
 			select {
 			case <-a.wake:
-			case <-done:
+			case <-l.done:
 				a.paused.Store(false)
 			case <-a.gone:
 			case <-ctx.Done():
@@ -576,17 +619,20 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 				c.Close(closeKicked, "attached elsewhere")
 			}
 			return
-		case <-done:
+		case <-l.done:
 			for len(a.ch) > 0 {
 				c.Write(ctx, websocket.MessageBinary, <-a.ch)
 			}
 			code := s.exit
-			if s.Persistent {
+			if s.Kind != kindPlain {
 				if a.kicked.Load() {
 					c.Close(closeKicked, "attached elsewhere")
 					return
 				}
-				gone, err := m.tmuxGone(ctx, s)
+				gone, err := l.exited, error(nil)
+				if s.Kind == kindTmux {
+					gone, err = m.tmuxGone(ctx, s)
+				}
 				if !gone {
 					if err == nil {
 						err = errors.New("terminal detached")
@@ -598,7 +644,7 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 					return
 				}
 				m.forget(s)
-				code = 0 // tmux does not report the shell's exit status
+				code = l.exit // tmux does not report the shell's exit status: 0
 			}
 			msg, _ := json.Marshal(map[string]any{"type": "exit", "code": code})
 			c.Write(ctx, websocket.MessageText, msg)
@@ -608,142 +654,6 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 			return
 		}
 	}
-}
-
-// ring is a fixed-size scrollback buffer that grows lazily up to scrollback bytes.
-type ring struct {
-	buf     []byte
-	pos     int  // next write position once full
-	wrapped bool // old output was overwritten
-}
-
-func (r *ring) write(p []byte) {
-	if len(p) >= scrollback {
-		r.buf = append(r.buf[:0], p[len(p)-scrollback:]...)
-		r.pos, r.wrapped = 0, true
-		return
-	}
-	if room := scrollback - len(r.buf); room > 0 {
-		n := min(room, len(p))
-		r.buf = append(r.buf, p[:n]...)
-		p = p[n:]
-	}
-	for len(p) > 0 {
-		n := copy(r.buf[r.pos:], p)
-		p = p[n:]
-		r.pos = (r.pos + n) % scrollback
-		r.wrapped = true
-	}
-}
-
-// bytes returns the contents; once wrapped, from the first full line so replay never starts mid-sequence.
-func (r *ring) bytes() []byte {
-	out := make([]byte, 0, len(r.buf))
-	out = append(append(out, r.buf[r.pos:]...), r.buf[:r.pos]...)
-	if r.wrapped {
-		out = out[bytes.IndexByte(out, '\n')+1:] // no newline at all: replay nothing
-	}
-	return out
-}
-
-// decModes are the DEC private modes restored on replay, with their power-on values.
-var decModes = [...]struct {
-	n   int
-	def bool
-}{{1, false}, {25, true}, {1000, false}, {1002, false}, {1003, false}, {1004, false}, {1006, false}, {2004, false}}
-
-// modeScanner follows DEC private mode changes (CSI ? Pm h/l) in shell output. Its state survives
-// chunk boundaries. The alternate screen (47, 1047, 1049) is one state, as in xterm.
-type modeScanner struct {
-	state  byte // 0 ground, 1 ESC, 2 CSI start, 3 private CSI params, 4 other CSI
-	params [8]int
-	n      int // index of the current param
-	flip   [len(decModes)]bool
-	alt    bool
-}
-
-func (m *modeScanner) feed(p []byte) {
-	for _, b := range p {
-		switch m.state {
-		case 0:
-			if b == 0x1b {
-				m.state = 1
-			}
-		case 1:
-			switch b {
-			case '[':
-				m.state, m.n, m.params[0] = 2, 0, 0
-			case 0x1b:
-			default:
-				m.state = 0
-			}
-		case 2:
-			if b == '?' {
-				m.state = 3
-				continue
-			}
-			m.state = 4
-			fallthrough
-		case 4:
-			if b == 0x1b {
-				m.state = 1
-			} else if b >= 0x40 && b <= 0x7e {
-				m.state = 0
-			}
-		case 3:
-			switch {
-			case b >= '0' && b <= '9':
-				if m.params[m.n] < 1e5 {
-					m.params[m.n] = m.params[m.n]*10 + int(b-'0')
-				}
-			case b == ';':
-				if m.n < len(m.params)-1 {
-					m.n++
-				}
-				m.params[m.n] = 0
-			case b == 'h' || b == 'l':
-				m.apply(b == 'h')
-				m.state = 0
-			case b == 0x1b:
-				m.state = 1
-			case b >= 0x40 && b <= 0x7e:
-				m.state = 0
-			case b >= 0x20: // intermediate byte: some other private sequence
-				m.state = 4
-			}
-		}
-	}
-}
-
-func (m *modeScanner) apply(on bool) {
-	for _, p := range m.params[:m.n+1] {
-		if p == 47 || p == 1047 || p == 1049 {
-			m.alt = on
-			continue
-		}
-		for i, d := range decModes {
-			if d.n == p {
-				m.flip[i] = on != d.def
-			}
-		}
-	}
-}
-
-// restore returns sequences putting a freshly reset xterm into the tracked modes. Resets go first:
-// resetting any mouse mode turns mouse reporting off entirely.
-func (m *modeScanner) restore() []byte {
-	var resets, sets []byte
-	for i, d := range decModes {
-		if d.def != m.flip[i] {
-			sets = fmt.Appendf(sets, "\x1b[?%dh", d.n)
-		} else {
-			resets = fmt.Appendf(resets, "\x1b[?%dl", d.n)
-		}
-	}
-	if m.alt {
-		sets = append(sets, "\x1b[?1049h"...)
-	}
-	return append(resets, sets...)
 }
 
 func newID() string {

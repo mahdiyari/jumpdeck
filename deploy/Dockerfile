@@ -15,8 +15,10 @@ COPY cmd cmd
 COPY internal internal
 COPY web/embed.go web/
 COPY --from=ui /src/web/dist web/dist
+# go generate builds jumpdeck-agent for the hosts; Jumpdeck embeds it.
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /jumpdeck ./cmd/jumpdeck && mkdir -p /data
+    go generate ./internal/term \
+    && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /jumpdeck ./cmd/jumpdeck && mkdir -p /data
 
 FROM scratch
 COPY --from=build /jumpdeck /jumpdeck

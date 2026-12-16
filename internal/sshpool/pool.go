@@ -18,6 +18,7 @@ import (
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
 
+	"github.com/mahdiyari/jumpdeck/internal/progress"
 	"github.com/mahdiyari/jumpdeck/internal/store"
 	"github.com/mahdiyari/jumpdeck/internal/vault"
 )
@@ -118,8 +119,8 @@ func (p *Pool) get(ctx context.Context, hostID int64) (*conn, func(), error) {
 	}
 
 	if dialer {
-		// Detached from the caller: other waiters share this dial.
-		dctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
+		// Detached from the caller's cancellation (other waiters share this dial), but it reports its progress.
+		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dialTimeout)
 		client, err := p.dial(dctx, hostID)
 		cancel()
 		p.mu.Lock()
@@ -253,6 +254,8 @@ func (p *Pool) dial(ctx context.Context, hostID int64) (*ssh.Client, error) {
 	var nc net.Conn
 	jumpRelease := func() {}
 	if h.JumpHostID != nil {
+		jh, _ := p.st.Host(*h.JumpHostID)
+		progress.Step(ctx, "Connecting to %s@%s through %s", h.Username, addr, jh.Name)
 		jc, rel, err := p.get(ctx, *h.JumpHostID)
 		if err != nil {
 			return nil, fmt.Errorf("jump host: %w", err)
@@ -263,6 +266,7 @@ func (p *Pool) dial(ctx context.Context, hostID int64) (*ssh.Client, error) {
 		}
 		jumpRelease = rel
 	} else {
+		progress.Step(ctx, "Connecting to %s@%s", h.Username, addr)
 		var d net.Dialer
 		if nc, err = d.DialContext(ctx, "tcp", addr); err != nil {
 			return nil, err
@@ -271,6 +275,7 @@ func (p *Pool) dial(ctx context.Context, hostID int64) (*ssh.Client, error) {
 	if dl, ok := ctx.Deadline(); ok {
 		nc.SetDeadline(dl)
 	}
+	progress.Step(ctx, "Logging in")
 	cc, chans, reqs, err := ssh.NewClientConn(nc, addr, cfg)
 	if err != nil {
 		nc.Close()

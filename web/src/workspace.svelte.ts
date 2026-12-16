@@ -1,0 +1,288 @@
+// Workspaces are the tab bar's tabs; each holds a tiling layout of panes (terminals and file browsers). The state is
+// saved on the server, so another browser or device reopens the same workspaces on the same live sessions.
+import { api, fail, ui, termStatus, hostName } from './state.svelte'
+import { uid } from './util'
+import { leaves, split, remove, replace, prune, swap, arrange, rects, neighbor, presets, type Node, type Preset, type Split, type Dir } from './layout'
+
+// n: per-host terminal number, stable for the pane's lifetime (absent = 1). name: user-chosen, overrides the shell title.
+export type Pane = { key: string; type: 'term' | 'files'; hostId: number; sessionId?: string; cwd?: string; n?: number; name?: string }
+// sync: typed input goes to every terminal of the workspace. preset: the last layout preset applied (for cycling).
+export type Space = { key: string; name?: string; layout: Node; focus: string; zoom?: boolean; sync?: boolean; preset?: Preset }
+// A saved layout: a workspace's arrangement and what each pane opens, reopened in one go.
+export type Template = { key: string; name: string; layout: Node; panes: Record<string, { type: Pane['type']; hostId: number; cwd?: string }>; sync?: boolean }
+
+export type DragItem =
+  | { kind: 'pane'; key: string }
+  | { kind: 'space'; key: string }
+  | { kind: 'host'; id: number }
+  | { kind: 'session'; id: string; hostId: number }
+export type Zone = Dir | 'center'
+
+export const ws = $state({ panes: [] as Pane[], spaces: [] as Space[], active: '', templates: [] as Template[] })
+
+// Width / height of the pane area, for splitting along a pane's longer side. Kept current by Workspace.svelte.
+export const view = { aspect: 1.6 }
+
+export const paneOf = (key: string) => ws.panes.find((p) => p.key === key)
+export const spaceOf = (pane: string) => ws.spaces.find((s) => leaves(s.layout).includes(pane))
+export const paneLabel = (p: Pane) => ((p.n ?? 1) > 1 ? `${hostName(p.hostId)} (${p.n})` : hostName(p.hostId))
+export const paneName = (p: Pane) => p.name || paneLabel(p)
+export function spaceName(s: Space) {
+  const p = paneOf(s.focus)
+  return s.name || (p ? paneName(p) : '')
+}
+
+export function newPane(type: Pane['type'], hostId: number, extra: Partial<Pane> = {}): string {
+  const key = uid()
+  let n: number | undefined
+  if (type === 'term') {
+    const used = new Set(ws.panes.filter((p) => p.type === 'term' && p.hostId === hostId).map((p) => p.n ?? 1))
+    for (n = 1; used.has(n); n++);
+  }
+  ws.panes.push({ key, type, hostId, n, ...extra })
+  return key
+}
+
+function addSpace(layout: Node, extra: Partial<Space> = {}, at = ws.spaces.length): string {
+  const key = uid()
+  ws.spaces.splice(at, 0, { key, layout, focus: leaves(layout)[0], ...extra })
+  return key
+}
+
+// Opens a new pane in a workspace of its own and shows it.
+export function open(type: Pane['type'], hostId: number, extra: Partial<Pane> = {}) {
+  ws.active = addSpace({ tab: newPane(type, hostId, extra) })
+}
+
+// Takes a pane out of its workspace, dropping the workspace once empty. The pane itself stays.
+function take(key: string) {
+  const s = spaceOf(key)
+  if (!s) return
+  const layout = remove(s.layout, key)
+  if (layout) {
+    if (s.focus === key) s.focus = (['left', 'up', 'right', 'down'] as Dir[]).map((d) => neighbor(s.layout, key, d)).find(Boolean) ?? leaves(layout)[0]
+    s.layout = layout
+    if (leaves(layout).length < 2) s.zoom = false
+    return
+  }
+  const i = ws.spaces.indexOf(s)
+  ws.spaces.splice(i, 1)
+  if (ws.active === s.key) ws.active = (ws.spaces[i] ?? ws.spaces[i - 1])?.key ?? ''
+}
+
+// Puts `node` next to pane `at` of workspace s (along its longer side by default), focuses it and shows s.
+function place(s: Space, at: string, node: Node, dir?: Split['dir'], before = false) {
+  if (!dir) {
+    const r = rects(s.layout).leaves.find((l) => l.tab === at)
+    dir = !r || r.w * view.aspect >= r.h ? 'row' : 'col'
+  }
+  s.layout = split(s.layout, at, node, dir, before)
+  s.focus = leaves(node)[0]
+  s.zoom = false
+  ws.active = s.key
+}
+
+// Opens a new pane on pane `at`'s host, next to it.
+export function splitPane(at: string, dir?: Split['dir'], type: Pane['type'] = 'term', extra: Partial<Pane> = {}) {
+  const s = spaceOf(at)
+  const p = paneOf(at)
+  if (s && p) place(s, at, { tab: newPane(type, p.hostId, extra) }, dir)
+}
+
+// Closes a pane for good: its terminal session ends.
+export function closePane(key: string) {
+  const p = paneOf(key)
+  if (p?.sessionId) api('DELETE', `/api/sessions/${p.sessionId}`).catch(() => {})
+  delete termStatus[key]
+  take(key)
+  ws.panes = ws.panes.filter((x) => x.key !== key)
+}
+
+export function closeSpace(s: Space) {
+  for (const k of leaves(s.layout)) closePane(k)
+}
+
+// Moves a pane into a new workspace right after its own; the view stays where it is.
+export function breakOut(key: string) {
+  const s = spaceOf(key)
+  if (!s || leaves(s.layout).length < 2) return
+  take(key)
+  addSpace({ tab: key }, {}, ws.spaces.indexOf(s) + 1)
+}
+
+// Moves a pane into another workspace, next to that workspace's focused pane.
+export function moveTo(key: string, target: string) {
+  const t = ws.spaces.find((s) => s.key === target)
+  if (!t || spaceOf(key) === t) return
+  take(key)
+  place(t, t.focus, { tab: key })
+}
+
+// Swaps two panes, also across workspaces; focus follows the moved pane a.
+export function swapPanes(a: string, b: string) {
+  const sa = spaceOf(a)
+  const sb = spaceOf(b)
+  if (!sa || !sb || a === b) return
+  if (sa === sb) sa.layout = swap(sa.layout, a, b)
+  else {
+    sa.layout = replace(sa.layout, a, { tab: b })
+    if (sa.focus === a) sa.focus = b
+    sb.layout = replace(sb.layout, b, { tab: a })
+  }
+  sb.focus = a
+  ws.active = sb.key
+}
+
+export function applyPreset(p: Preset, s: Space) {
+  const tabs = leaves(s.layout)
+  if (p === 'main') tabs.sort((a, b) => +(b === s.focus) - +(a === s.focus)) // the focused pane becomes the main one
+  s.layout = arrange(tabs, p)
+  s.preset = p
+  s.zoom = false
+}
+
+export const cyclePreset = (s: Space) => applyPreset(presets[(presets.indexOf(s.preset!) + 1) % presets.length], s)
+
+// --- drag and drop ---
+
+export const canDrop = (item: DragItem, target: string) =>
+  item.kind === 'pane' ? item.key !== target : item.kind !== 'space' || spaceOf(target)?.key !== item.key
+
+// What a dragged item puts into a layout: an existing pane (taken from its workspace), a whole workspace (taken
+// off the tab bar), or a new pane.
+function materialize(item: DragItem): Node {
+  if (item.kind === 'pane') {
+    take(item.key)
+    return { tab: item.key }
+  }
+  if (item.kind === 'space') return ws.spaces.splice(ws.spaces.findIndex((s) => s.key === item.key), 1)[0].layout
+  if (item.kind === 'host') return { tab: newPane('term', item.id) }
+  return { tab: newPane('term', item.hostId, { sessionId: item.id }) }
+}
+
+// Drops on a pane: an edge splits it; the center swaps panes, or for anything else takes the pane's place while the
+// pane moves to a workspace of its own.
+export function drop(item: DragItem, target: string, zone: Zone) {
+  const s = spaceOf(target)
+  if (!s || !canDrop(item, target)) return
+  if (item.kind === 'pane' && zone === 'center') return swapPanes(item.key, target)
+  const node = materialize(item)
+  if (zone !== 'center') return place(s, target, node, zone === 'left' || zone === 'right' ? 'row' : 'col', zone === 'left' || zone === 'up')
+  s.layout = replace(s.layout, target, node)
+  s.focus = leaves(node)[0]
+  s.zoom = false
+  addSpace({ tab: target }, {}, ws.spaces.indexOf(s) + 1)
+  ws.active = s.key
+}
+
+// Drops on a workspace tab: a workspace moves next to it; anything else joins it.
+export function dropOnTab(item: DragItem, key: string, after: boolean) {
+  const t = ws.spaces.find((s) => s.key === key)
+  if (!t || (item.kind === 'space' && item.key === key) || (item.kind === 'pane' && spaceOf(item.key) === t)) return
+  if (item.kind !== 'space') return place(t, t.focus, materialize(item))
+  const [s] = ws.spaces.splice(ws.spaces.findIndex((x) => x.key === item.key), 1)
+  ws.spaces.splice(ws.spaces.indexOf(t) + +after, 0, s)
+}
+
+// Drops on the empty end of the tab bar: a new workspace (a dragged workspace just moves to the end).
+export function dropOnStrip(item: DragItem) {
+  if (item.kind !== 'space') return void (ws.active = addSpace(materialize(item)))
+  const [s] = ws.spaces.splice(ws.spaces.findIndex((x) => x.key === item.key), 1)
+  ws.spaces.push(s)
+}
+
+// --- saved layouts ---
+
+export function saveTemplate(s: Space, name: string) {
+  const panes: Template['panes'] = {}
+  for (const k of leaves(s.layout)) {
+    const p = paneOf(k)!
+    panes[k] = { type: p.type, hostId: p.hostId, cwd: termStatus[k]?.cwd ?? p.cwd }
+  }
+  const t = { key: uid(), name, layout: $state.snapshot(s.layout), panes, sync: s.sync }
+  ws.templates = [...ws.templates.filter((x) => x.name !== name), t]
+}
+
+// Opens a saved layout as a new workspace with new sessions; panes on deleted hosts are left out.
+export function openTemplate(t: Template) {
+  let layout: Node | null = t.layout
+  for (const k of leaves(t.layout)) {
+    const spec = t.panes[k]
+    if (!layout) break
+    layout = spec && ui.hosts.some((h) => h.id === spec.hostId)
+      ? replace(layout, k, { tab: newPane(spec.type, spec.hostId, spec.cwd ? { cwd: spec.cwd } : {}) })
+      : remove(layout, k)
+  }
+  if (!layout) return fail(new Error(`The hosts of "${t.name}" no longer exist`))
+  ws.active = addSpace(layout, { name: t.name, sync: t.sync })
+}
+
+// --- persistence ---
+
+let loaded = false
+let saved = '' // last state sent
+let timer: ReturnType<typeof setTimeout> | undefined
+
+// Before workspaces, this browser kept {tabs, layout, focus, zoom} (or older {tabs, active, right}) in localStorage.
+function fromLocal() {
+  try {
+    const o = JSON.parse(localStorage.getItem('jd.tabs') || '{}')
+    const layout: Node | null =
+      o.layout ?? (o.active ? (o.right ? { dir: 'row', kids: [{ tab: o.active }, { tab: o.right }], sizes: [0.5, 0.5] } : { tab: o.active }) : null)
+    return { panes: o.tabs ?? [], spaces: layout ? [{ key: uid(), layout, focus: o.focus, zoom: o.zoom }] : [] }
+  } catch {
+    return {}
+  }
+}
+
+// Loads the saved workspaces, keeping only panes whose host and session still exist. Call after ui.hosts and
+// ui.sessions are fresh.
+export async function load() {
+  loaded = false
+  let st = await api<Partial<typeof ws>>('GET', '/api/state')
+  if (!st.spaces) st = fromLocal()
+  const panes = (st.panes ?? []).filter(
+    (p) => ui.hosts.some((h) => h.id === p.hostId) && (p.type === 'files' || ui.sessions.some((s) => s.id === p.sessionId)),
+  )
+  const keep = new Set(panes.map((p) => p.key))
+  const spaces: Space[] = []
+  for (const s of st.spaces ?? []) {
+    const layout = prune(s.layout, keep)
+    if (!layout) continue
+    const ls = leaves(layout)
+    spaces.push({ ...s, layout, focus: ls.includes(s.focus) ? s.focus : ls[0], zoom: !!s.zoom && ls.length > 1 })
+  }
+  // A pane in no workspace (a save cut short) gets one of its own.
+  for (const p of panes) if (!spaces.some((s) => leaves(s.layout).includes(p.key))) spaces.push({ key: uid(), layout: { tab: p.key }, focus: p.key })
+  ws.panes = panes
+  ws.spaces = spaces
+  ws.templates = st.templates ?? []
+  ws.active = spaces.some((s) => s.key === st.active) ? st.active! : (spaces[0]?.key ?? '')
+  saved = JSON.stringify(ws)
+  loaded = true
+}
+
+// shortcut: last write wins; two windows open at once overwrite each other's workspaces. Sync live if that bites.
+function save(s: string, keepalive = false) {
+  saved = s
+  fetch('/api/state', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: s, keepalive }).then(
+    (r) => (r.ok ? localStorage.removeItem('jd.tabs') : (saved = '')),
+    () => (saved = ''),
+  )
+}
+
+$effect.root(() => {
+  $effect(() => {
+    const s = JSON.stringify(ws)
+    if (!loaded || s === saved) return
+    clearTimeout(timer)
+    timer = setTimeout(() => save(s), 500)
+  })
+})
+
+addEventListener('pagehide', () => {
+  const s = JSON.stringify(ws)
+  if (!loaded || s === saved) return
+  clearTimeout(timer)
+  save(s, true)
+})

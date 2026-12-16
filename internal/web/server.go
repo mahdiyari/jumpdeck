@@ -145,27 +145,33 @@ func (s *Server) h(fn handlerFunc) http.Handler {
 }
 
 func writeErr(w http.ResponseWriter, r *http.Request, err error) {
+	code, body := errResponse(r, err)
+	writeJSON(w, code, body)
+}
+
+// errResponse is the status and JSON body for an error.
+func errResponse(r *http.Request, err error) (int, any) {
 	var he httpError
 	var hk *sshpool.HostKeyError
 	switch {
 	case errors.As(err, &hk):
-		writeJSON(w, http.StatusConflict, struct {
+		return http.StatusConflict, struct {
 			Error string `json:"error"`
 			*sshpool.HostKeyError
-		}{"hostkey", hk})
+		}{"hostkey", hk}
 	case errors.As(err, &he):
-		writeJSON(w, he.code, map[string]string{"error": he.msg})
+		return he.code, map[string]string{"error": he.msg}
 	case errors.Is(err, store.ErrNotFound), errors.Is(err, fs.ErrNotExist):
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		return http.StatusNotFound, map[string]string{"error": "not found"}
 	case errors.Is(err, fs.ErrPermission):
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission denied"})
+		return http.StatusForbidden, map[string]string{"error": "permission denied"}
 	case errors.Is(err, vault.ErrLocked):
-		writeJSON(w, http.StatusLocked, map[string]string{"error": "vault locked"})
+		return http.StatusLocked, map[string]string{"error": "vault locked"}
 	case errors.Is(err, store.ErrInUse):
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "still in use by a host"})
+		return http.StatusConflict, map[string]string{"error": "still in use by a host"}
 	default:
 		slog.Error("request failed", "method", r.Method, "path", r.URL.Path, "err", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return http.StatusInternalServerError, map[string]string{"error": err.Error()}
 	}
 }
 

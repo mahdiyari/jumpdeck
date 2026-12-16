@@ -10,12 +10,20 @@
   import { ImageAddon } from '@xterm/addon-image'
   import type { LigaturesAddon } from '@xterm/addon-ligatures'
   import '@xterm/xterm/css/xterm.css'
-  import { api, upload, fail, toast, hostName, ui, termStatus, broadcast, prefs, themes, defaultPrefs, type Session, type Tab } from './state.svelte'
+  import { api, upload, fail, toast, hostName, ui, termStatus, prefs, themes, defaultPrefs, type Session } from './state.svelte'
+  import type { Pane } from './workspace.svelte'
   import { chime, copyText, fontStack, NERD_SYMBOLS } from './util'
   import { Predictor, type Screen } from './term/predict'
   import { terms } from './term/registry'
 
-  let { tab = $bindable(), visible, focused }: { tab: Tab; visible: boolean; focused: boolean } = $props()
+  // sync: typed input also goes to the peers (the pane keys of the workspace, this one included).
+  let {
+    pane = $bindable(),
+    visible,
+    focused,
+    sync,
+    peers,
+  }: { pane: Pane; visible: boolean; focused: boolean; sync: boolean; peers: string[] } = $props()
 
   const HIGH = 512 * 1024
   const LOW = 128 * 1024
@@ -33,12 +41,13 @@
   let ctrl = $state(false)
   let alt = $state(false)
   const theme = $derived(themes[prefs.theme] ?? themes.jumpdeck)
-  const broadcasting = $derived(broadcast.keys.includes(tab.key))
 
   let term: Terminal
   let fit: FitAddon
   let search: SearchAddon
   let lig: LigaturesAddon | undefined
+  // WebGL only while on screen: browsers cap live WebGL contexts (Chrome ~16) and drop the oldest past that.
+  let gl: WebglAddon | undefined
   let ws: WebSocket | null = null
   let disposed = false
   let ended = false
@@ -49,7 +58,7 @@
   let paused = false
   let held: Uint8Array[] | null = null // output received before 'replayed'
   let rtt = 0 // smoothed ping round trip, ms
-  let persistent = false // tmux-backed, as reported when this tab created the session
+  let tmux = false // tmux-backed, as reported when this pane created the session
 
   const pred = new Predictor()
   let overlay: HTMLDivElement
@@ -63,12 +72,12 @@
   const sendBytes = (b: Uint8Array<ArrayBuffer>) => ws?.readyState === WebSocket.OPEN && ws.send(b)
 
   function st() {
-    termStatus[tab.key] ??= {}
-    return termStatus[tab.key]
+    termStatus[pane.key] ??= {}
+    return termStatus[pane.key]
   }
 
   function seen() {
-    const s = termStatus[tab.key]
+    const s = termStatus[pane.key]
     if (s) delete s.activity, delete s.bell, delete s.done
   }
 
@@ -79,14 +88,20 @@
   async function start() {
     notice = null
     ended = false
-    if (!tab.sessionId) {
+    if (!pane.sessionId) {
       fitNow()
+      // Setup steps as dim lines; the shell's screen (RIS + replay) replaces them, a failure leaves them in view.
+      let logged = false
+      const log = (line: string) => (term.write(`${logged ? '\r\n' : ''}${line}`), (logged = true))
       try {
-        const s = await api<Session>('POST', '/api/sessions', { hostId: tab.hostId, cols: term.cols, rows: term.rows, ...(tab.cwd ? { cwd: tab.cwd } : {}) })
-        tab.sessionId = s.id
-        persistent = s.persistent
+        const body = { hostId: pane.hostId, cols: term.cols, rows: term.rows, ...(pane.cwd ? { cwd: pane.cwd } : {}) }
+        const s = await api<Session>('POST', '/api/sessions', body, (step, ms) => log(`\x1b[2m${(ms / 1000).toFixed(1).padStart(5)}s  ${step}…\x1b[0m`))
+        pane.sessionId = s.id
+        tmux = s.kind === 'tmux'
       } catch (e) {
-        if (!disposed) notice = { msg: (e as Error).message, action: 'Retry', run: start }
+        if (disposed) return
+        if (logged) log(`\x1b[31m       ✗  ${(e as Error).message}\x1b[0m`)
+        notice = { msg: (e as Error).message, action: 'Retry', run: start }
         return
       }
     }
@@ -94,7 +109,7 @@
   }
 
   function restart() {
-    tab.sessionId = undefined
+    pane.sessionId = undefined
     start()
   }
 
@@ -125,7 +140,7 @@
     paused = false
     held = []
     fitNow()
-    const sock = (ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/sessions/${tab.sessionId}?cols=${term.cols}&rows=${term.rows}`))
+    const sock = (ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/sessions/${pane.sessionId}?cols=${term.cols}&rows=${term.rows}`))
     sock.binaryType = 'arraybuffer'
     sock.onopen = () => {
       attempts = 0
@@ -156,7 +171,7 @@
       }
       const d = new Uint8Array(e.data)
       if (held) return void held.push(d)
-      if (!visible && !termStatus[tab.key]?.activity) st().activity = true
+      if (!visible && !termStatus[pane.key]?.activity) st().activity = true
       output(d, g)
     }
     sock.onclose = (e) => {
@@ -188,7 +203,18 @@
     }
     const b = enc.encode(d)
     sendBytes(b)
-    if (typed && broadcasting) for (const k of broadcast.keys) if (k !== tab.key) terms.get(k)?.(b)
+    if (typed && sync) for (const k of peers) if (k !== pane.key) terms.get(k)?.(b)
+  }
+
+  function glOn() {
+    if (gl) return
+    try {
+      const addon = (gl = new WebglAddon())
+      addon.onContextLoss(() => (addon.dispose(), gl === addon && (gl = undefined)))
+      term.loadAddon(addon)
+    } catch {
+      gl = undefined
+    }
   }
 
   function screen(): Screen {
@@ -239,7 +265,7 @@
     st().done = { ok }
     if (prefs.notifySound) chime(ok)
     if (prefs.notifyLongCommands && document.hidden && window.Notification?.permission === 'granted') {
-      const n = new Notification(hostName(tab.hostId), { body: `${cmdTitle || st().title || 'Command'}: ${ok ? 'done' : `exit ${code}`}` })
+      const n = new Notification(hostName(pane.hostId), { body: `${cmdTitle || st().title || 'Command'}: ${ok ? 'done' : `exit ${code}`}` })
       n.onclick = () => {
         window.focus()
         n.close()
@@ -279,17 +305,11 @@
     // tmux 3.5a crashes on sixel once DA1 advertises it (the image addon adds "4"): tmux sessions get a reply
     // without it, so tmux draws placeholders instead. Registered after the addon, so it runs first.
     term.parser.registerCsiHandler({ final: 'c' }, (params) => {
-      if (params[0] || !(persistent || ui.sessions.some((s) => s.id === tab.sessionId && s.persistent))) return false
+      if (params[0] || !(tmux || ui.sessions.some((s) => s.id === pane.sessionId && s.kind === 'tmux'))) return false
       term.input('\x1b[?62;9;22c', false)
       return true
     })
     term.open(el)
-    let gl: WebglAddon | undefined
-    try {
-      const addon = (gl = new WebglAddon())
-      addon.onContextLoss(() => (addon.dispose(), (gl = undefined)))
-      term.loadAddon(addon)
-    } catch {}
     // The icon font downloads on the first icon drawn, which was cached with a fallback glyph: redraw once it's in.
     const onFonts = (e: FontFaceSetLoadEvent) => {
       if (!e.fontfaces.some((f) => f.family.replace(/"/g, '') === NERD_SYMBOLS)) return
@@ -387,7 +407,7 @@
     const onVisibility = () => !document.hidden && visible && seen()
     document.addEventListener('visibilitychange', onVisibility)
 
-    terms.set(tab.key, sendBytes)
+    terms.set(pane.key, sendBytes)
     const ro = new ResizeObserver(fitNow)
     ro.observe(el)
     const ping = setInterval(() => send({ type: 'ping', t: performance.now() }), 5000)
@@ -400,7 +420,7 @@
       clearInterval(ping)
       document.removeEventListener('visibilitychange', onVisibility)
       document.fonts.removeEventListener('loadingdone', onFonts)
-      terms.delete(tab.key)
+      terms.delete(pane.key)
       ro.disconnect()
       ws?.close()
       term.dispose()
@@ -424,7 +444,11 @@
   $effect(() => {
     if (visible) {
       untrack(seen)
+      untrack(glOn)
       requestAnimationFrame(fitNow)
+    } else {
+      gl?.dispose()
+      gl = undefined
     }
   })
 
@@ -461,11 +485,11 @@
     const files = [...(e.dataTransfer?.files ?? [])]
     if (!files.length) return
     e.preventDefault()
-    const dir = termStatus[tab.key]?.cwd ?? '.'
+    const dir = termStatus[pane.key]?.cwd ?? '.'
     const label = files.length === 1 ? files[0].name : `${files.length} files`
     uploading = `Uploading ${label}…`
     try {
-      await upload(`/api/hosts/${tab.hostId}/fs/upload?path=${encodeURIComponent(dir)}`, files, (f) => (uploading = `Uploading ${label}… ${Math.round(f * 100)}%`))
+      await upload(`/api/hosts/${pane.hostId}/fs/upload?path=${encodeURIComponent(dir)}`, files, (f) => (uploading = `Uploading ${label}… ${Math.round(f * 100)}%`))
       toast(`Uploaded ${label} to ${dir === '.' ? 'home' : dir}`)
     } catch (err) {
       fail(err)
@@ -478,9 +502,9 @@
   const arrow = (c: string) => (term.modes.applicationCursorKeysMode ? '\x1bO' : '\x1b[') + c
 </script>
 
-<div class="term-wrap" class:broadcasting style:background={theme.background} style:--pred-bg={theme.background} style:--pred-fg={theme.foreground}>
+<div class="term-wrap" class:sync style:background={theme.background} style:--pred-bg={theme.background} style:--pred-fg={theme.foreground}>
   <div class="term" bind:this={el} role="region" aria-label="Terminal, drop files to upload" ondragover={dragover} ondrop={drop}></div>
-  {#if broadcasting}<span class="badge">broadcast</span>{/if}
+  {#if sync}<span class="badge">synced input</span>{/if}
   {#if searching}
     <div class="term-search">
       <input bind:this={searchInput} bind:value={query} onkeydown={searchKey} placeholder="Search" aria-label="Search terminal" />
@@ -515,7 +539,7 @@
 <style>
   .term-wrap { flex-direction: column; }
   .term { min-height: 0; }
-  .broadcasting::after { content: ''; position: absolute; inset: 0; box-shadow: inset 0 0 0 2px var(--orange); pointer-events: none; z-index: 9; }
+  .sync::after { content: ''; position: absolute; inset: 0; box-shadow: inset 0 0 0 2px var(--orange); pointer-events: none; z-index: 9; }
   .badge { position: absolute; left: 8px; bottom: 8px; z-index: 10; padding: 1px 6px; border-radius: 3px; background: var(--orange); color: #111; font-size: 11px; font-weight: 600; pointer-events: none; }
   .keys { display: none; flex: none; gap: 4px; padding: 4px; overflow-x: auto; background: var(--bg3); border-top: 1px solid var(--line); }
   @media (pointer: coarse) { .keys { display: flex; } }

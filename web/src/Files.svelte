@@ -1,13 +1,14 @@
 <script lang="ts">
   import { onMount } from 'svelte'
-  import { api, upload, fail, type Tab } from './state.svelte'
+  import { api, upload, fail } from './state.svelte'
+  import type { Pane } from './workspace.svelte'
   import { fmtBytes } from './util'
 
   type Entry = { name: string; size: number; mode: string; perm: string; isDir: boolean; isLink: boolean; mtime: number }
 
-  let { tab = $bindable(), onterminal }: { tab: Tab; onterminal: (cwd: string) => void } = $props()
+  let { pane = $bindable(), onterminal }: { pane: Pane; onterminal: (cwd: string) => void } = $props()
 
-  const base = `/api/hosts/${tab.hostId}/fs`
+  const base = `/api/hosts/${pane.hostId}/fs`
   const dateFmt = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'short' })
 
   let path = $state('')
@@ -33,7 +34,7 @@
     err = ''
     try {
       const r = await api<{ path: string; entries: Entry[] }>('GET', `${base}?path=${encodeURIComponent(p)}`)
-      path = input = tab.cwd = r.path
+      path = input = pane.cwd = r.path
       entries = r.entries
     } catch (e) {
       err = (e as Error).message
@@ -42,7 +43,7 @@
       loading = false
     }
   }
-  onMount(() => void load(tab.cwd ?? ''))
+  onMount(() => void load(pane.cwd ?? ''))
 
   async function act(fn: () => Promise<unknown>) {
     try {

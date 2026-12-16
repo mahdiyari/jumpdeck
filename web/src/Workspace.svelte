@@ -1,9 +1,13 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte'
-  import { ui, api, fail, hostName, termStatus, broadcast, type Host, type HostMetrics, type Session, type Tab, type TermStatus } from './state.svelte'
+  import { ui, api, fail, toast, hostName, termStatus, type Host, type HostMetrics, type Session, type TermStatus } from './state.svelte'
   import { install, promptInstall } from './install.svelte'
-  import { uid } from './util'
-  import { leaves, split, remove, replace, prune, rects, resize, equalize, neighbor, type Node, type Divider, type Dir } from './layout'
+  import { leaves, rects, resize, equalize, equalizeAll, neighbor, nudge, swap, presets, presetNames, type Divider, type Dir, type Rect } from './layout'
+  import {
+    ws, view, load, paneOf, spaceOf, paneLabel, paneName, spaceName, open, splitPane, closePane, closeSpace, breakOut, moveTo,
+    applyPreset, cyclePreset, canDrop, drop, dropOnTab, dropOnStrip, saveTemplate, openTemplate,
+    type Pane, type Space, type DragItem, type Zone,
+  } from './workspace.svelte'
   import Terminal from './Terminal.svelte'
   import Files from './Files.svelte'
   import Spark from './Spark.svelte'
@@ -12,21 +16,26 @@
   import Tunnels from './Tunnels.svelte'
   import Settings from './Settings.svelte'
   import Menu, { type MenuItem } from './Menu.svelte'
+  import Palette, { type Command } from './Palette.svelte'
 
-  let tabs = $state<Tab[]>([])
-  // Tiling: the layout's leaves are the tabs on screen; `focus` is the pane that typing, tab clicks and splits act on.
-  let layout = $state.raw<Node | null>(null)
-  let focus = $state<string | null>(null)
-  let zoom = $state(false)
   let narrow = $state(false)
   let panesEl = $state<HTMLDivElement>()
-  let dragging = $state<string | null>(null)
-  let renaming = $state<string | null>(null)
+  let resizing = $state<string | null>(null) // divider being dragged
+  let renaming = $state<string | null>(null) // workspace or pane key
   let menu = $state<{ x: number; y: number; label: string; items: MenuItem[] } | null>(null)
   let modal = $state<
     null | { kind: 'host'; host: Host | null } | { kind: 'stats'; host: Host } | { kind: 'tunnels' } | { kind: 'settings' }
   >(null)
-  let ready = false
+  let palette = $state(false)
+  let arranging = $state(false)
+  // Drag and drop: what is dragged, the label following the pointer, and where it would land (a pane's zone, a
+  // workspace tab, or the end of the tab bar = a new workspace).
+  type Target = { kind: 'pane'; pane: string; zone: Zone } | { kind: 'tab'; key: string; after: boolean } | { kind: 'end' }
+  let drag = $state<DragItem | null>(null)
+  let ghost = $state<{ label: string; x: number; y: number } | null>(null)
+  let target = $state<Target | null>(null)
+  let hoverKey: string | null = null
+  let hoverTimer: ReturnType<typeof setTimeout> | undefined
 
   async function refresh() {
     try {
@@ -46,25 +55,7 @@
   }
 
   onMount(() => {
-    refresh().then((ok) => {
-      if (ok) {
-        try {
-          const saved = JSON.parse(localStorage.getItem('jd.tabs') || '{}')
-          tabs = (saved.tabs ?? []).filter(
-            (t: Tab) => ui.hosts.some((h) => h.id === t.hostId) && (t.type === 'files' || ui.sessions.some((s) => s.id === t.sessionId)),
-          )
-          // Before tiling, the saved state was {active, right}.
-          const old: Node | null = saved.active
-            ? saved.right ? { dir: 'row', kids: [{ tab: saved.active }, { tab: saved.right }], sizes: [0.5, 0.5] } : { tab: saved.active }
-            : null
-          layout = prune(saved.layout ?? old, new Set(tabs.map((t) => t.key))) ?? (tabs[0] ? { tab: tabs[0].key } : null)
-          const shownNow = leaves(layout)
-          focus = shownNow.includes(saved.focus) ? saved.focus : (shownNow[0] ?? null)
-          zoom = !!saved.zoom && shownNow.length > 1
-        } catch {}
-      }
-      ready = true
-    })
+    refresh().then((ok) => void (ok && load().catch(fail)))
     const iv = setInterval(refresh, 10000)
     const mq = matchMedia('(max-width: 700px)')
     const onMq = () => (narrow = mq.matches)
@@ -74,18 +65,26 @@
   })
 
   $effect(() => {
-    const s = JSON.stringify({ tabs, layout, focus, zoom })
-    if (ready) localStorage.setItem('jd.tabs', s)
+    if (!panesEl) return
+    const ro = new ResizeObserver(([e]) => e.contentRect.height && (view.aspect = e.contentRect.width / e.contentRect.height))
+    ro.observe(panesEl)
+    return () => ro.disconnect()
   })
 
-  const shown = $derived(leaves(layout))
+  const space = $derived(ws.spaces.find((s) => s.key === ws.active))
+  const focus = $derived(space?.focus ?? null)
+  const shown = $derived(space ? leaves(space.layout) : [])
   // Zoomed or on a narrow screen, only the focused pane is drawn.
-  const geo = $derived(rects((zoom || narrow) && focus ? { tab: focus } : layout))
+  const geo = $derived(rects(space ? (space.zoom || narrow ? { tab: space.focus } : space.layout) : null))
   const multi = $derived(geo.leaves.length > 1)
+
+  $effect(() => {
+    if (shown.length < 2) arranging = false
+  })
 
   // Chrome reserves Ctrl+W/T/N in a browser tab (the page can't cancel them), so ask before a stray Ctrl+W closes it.
   $effect(() => {
-    if (!tabs.some((t) => t.type === 'term')) return
+    if (!ws.panes.some((p) => p.type === 'term')) return
     const stop = (e: BeforeUnloadEvent) => e.preventDefault()
     addEventListener('beforeunload', stop)
     return () => removeEventListener('beforeunload', stop)
@@ -96,66 +95,73 @@
     for (const h of ui.hosts) m.set(h.group, [...(m.get(h.group) ?? []), h])
     return [...m]
   })
-  const detached = $derived(ui.sessions.filter((s) => !tabs.some((t) => t.sessionId === s.id)))
+  const detached = $derived(ui.sessions.filter((s) => !ws.panes.some((p) => p.sessionId === s.id)))
 
   const dot = (h: Host) =>
     h.state === 'connected' ? 'ok' : h.state === 'connecting' ? 'warn' : h.reach === 'down' ? 'bad' : ''
 
-  function addTab(type: Tab['type'], hostId: number, extra: Partial<Tab> = {}) {
-    const key = uid()
-    let n: number | undefined
-    if (type === 'term') {
-      const used = new Set(tabs.filter((t) => t.type === 'term' && t.hostId === hostId).map((t) => t.n ?? 1))
-      for (n = 1; used.has(n); n++);
-    }
-    tabs.push({ key, type, hostId, n, ...extra })
-    return key
+  const icon = (p?: Pane) => (p?.type === 'files' ? '▤' : '>_')
+  const shellTitle = (p: Pane) => (p.name ? '' : (termStatus[p.key]?.title ?? ''))
+  const fullName = (p: Pane) => (shellTitle(p) ? `${paneName(p)}: ${shellTitle(p)}` : paneName(p))
+  const statusText = (s?: TermStatus) =>
+    [s?.done && (s.done.ok ? 'command succeeded' : 'command failed'), s?.bell && 'bell', s?.activity && 'new output'].filter(Boolean).join(', ')
+
+  // A workspace's badges: any pane's bell or new output; a finished command, failed if any failed.
+  function spaceStatus(s: Space): TermStatus {
+    const st = leaves(s.layout).flatMap((k) => termStatus[k] ?? [])
+    const done = st.flatMap((x) => x.done ?? [])
+    return { activity: st.some((x) => x.activity), bell: st.some((x) => x.bell), done: done.length ? { ok: done.every((d) => d.ok) } : undefined }
   }
 
-  const open = (type: Tab['type'], hostId: number, extra: Partial<Tab> = {}) => show(addTab(type, hostId, extra))
-
-  // Focuses the tab's pane, or shows the tab in the focused pane if it's not on screen.
-  function show(key: string) {
-    if (!shown.includes(key)) layout = layout && focus ? replace(layout, focus, key) : { tab: key }
-    focus = key
+  function finishRename(item: { name?: string }, key: string, value: string | null, refocus: boolean) {
+    if (renaming !== key) return
+    renaming = null
+    if (value !== null) item.name = value.trim() || undefined
+    if (refocus) tick().then(() => document.getElementById(`tab-${key}`)?.focus())
   }
 
-  // Splits the focused pane. Without a tab, opens a new terminal on the focused tab's host; a tab already on screen moves.
-  function splitPane(dir: 'row' | 'col', key?: string) {
-    if (!layout || !focus || key === focus) return
-    key ??= addTab('term', tabs.find((t) => t.key === focus)!.hostId)
-    if (shown.includes(key)) layout = remove(layout, key)!
-    layout = split(layout, focus, key, dir)
-    focus = key
-    zoom = false
+  function promptRename(item: { name?: string }, what: string) {
+    const v = prompt(`${what} name (empty for the default)`, item.name ?? '')
+    if (v !== null) item.name = v.trim() || undefined
   }
 
-  // Takes the pane off screen; its tab stays open in the tab bar.
-  function closePane(key = focus) {
-    if (!layout || !key || shown.length < 2) return
-    if (key === focus) focus = (['left', 'up', 'right', 'down'] as Dir[]).map((d) => neighbor(layout, key, d)).find(Boolean) ?? null
-    layout = remove(layout, key)
-    if (shown.length < 2) zoom = false
+  function newSpace() {
+    const hostId = (focus ? paneOf(focus)?.hostId : undefined) ?? ui.hosts[0]?.id
+    if (hostId !== undefined) open('term', hostId)
+  }
+
+  function closeWs(s: Space) {
+    const n = leaves(s.layout).length
+    if (n > 1 && !confirm(`Close "${spaceName(s)}" and its ${n} panes? Their shells end.`)) return
+    closeSpace(s)
+  }
+
+  function saveAs(s: Space) {
+    const name = prompt('Save this workspace as a layout. Name:', s.name ?? spaceName(s))?.trim()
+    if (!name) return
+    saveTemplate(s, name)
+    toast(`Saved layout "${name}"`)
   }
 
   function moveFocus(dir: Dir) {
-    const next = focus && neighbor(layout, focus, dir)
-    if (next) (focus = next), (zoom = false)
+    const next = space && neighbor(space.layout, space.focus, dir)
+    if (next) (space!.focus = next), (space!.zoom = false)
   }
 
   // Divider drag: sizes follow the pointer from where the drag started, so clamping never makes it drift.
-  function startDrag(e: PointerEvent, d: Divider) {
-    if (!layout || !panesEl) return
+  function startResize(e: PointerEvent, d: Divider) {
+    const s = space
+    if (!s || !panesEl) return
     const el = e.currentTarget as HTMLElement
     el.setPointerCapture(e.pointerId)
     const box = panesEl.getBoundingClientRect()
     const span = d.dir === 'row' ? d.extent.w * box.width : d.extent.h * box.height
     const from = d.dir === 'row' ? e.clientX : e.clientY
-    const base = layout
-    dragging = `${d.path}-${d.i}`
-    const move = (ev: PointerEvent) => (layout = resize(base, d.path, d.i, ((d.dir === 'row' ? ev.clientX : ev.clientY) - from) / span))
+    const base = $state.snapshot(s.layout)
+    resizing = `${d.path}-${d.i}`
+    const move = (ev: PointerEvent) => (s.layout = resize(base, d.path, d.i, ((d.dir === 'row' ? ev.clientX : ev.clientY) - from) / span))
     const end = () => {
-      dragging = null
+      resizing = null
       el.removeEventListener('pointermove', move)
       el.removeEventListener('pointerup', end)
       el.removeEventListener('pointercancel', end)
@@ -167,64 +173,274 @@
 
   function dividerKey(e: KeyboardEvent, d: Divider) {
     const step = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 }[e.key]
-    if (!step || !layout) return
+    if (!step || !space) return
     e.preventDefault()
-    layout = resize(layout, d.path, d.i, step * 0.02)
+    space.layout = resize(space.layout, d.path, d.i, step * 0.02)
   }
 
-  // Pane commands use Alt+Shift chords (as Windows Terminal does), caught in the capture phase so the terminal never sees them.
+  const arrows: Record<string, Dir> = { ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'up', ArrowDown: 'down' }
+
+  // Arrange mode (Alt+Shift+R): arrows resize, Shift+arrows swap, Alt+arrows focus, Space cycles layouts, = evens out.
+  // Any other key ends it and is swallowed, so nothing stray reaches the shell.
+  function arrangeKey(e: KeyboardEvent) {
+    if (['Shift', 'Control', 'Alt', 'Meta'].includes(e.key)) return
+    e.preventDefault()
+    e.stopPropagation()
+    const s = space
+    const dir = arrows[e.code]
+    if (!s) arranging = false
+    else if (dir && e.altKey) moveFocus(dir)
+    else if (dir && e.shiftKey) {
+      const n = neighbor(s.layout, s.focus, dir)
+      if (n) s.layout = swap(s.layout, s.focus, n)
+    } else if (dir) s.layout = nudge(s.layout, s.focus, dir)
+    else if (e.code === 'Space') cyclePreset(s)
+    else if (e.code === 'Equal') s.layout = equalizeAll(s.layout)
+    else arranging = false
+  }
+
+  // Pane and workspace commands use Alt+Shift chords (as Windows Terminal does), caught in the capture phase so the
+  // terminal never sees them.
   function paneKeys(e: KeyboardEvent) {
-    if (!e.altKey || !e.shiftKey || e.ctrlKey || e.metaKey || !layout) return
-    const dir = ({ ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'up', ArrowDown: 'down' } as Record<string, Dir>)[e.code]
-    if (dir) moveFocus(dir)
-    else if (e.code === 'Equal') splitPane('row')
-    else if (e.code === 'Minus') splitPane('col')
-    else if (e.code === 'KeyZ') zoom = !zoom && shown.length > 1
-    else if (e.code === 'KeyX') closePane()
+    if (arranging) return arrangeKey(e)
+    if (!e.altKey || !e.shiftKey || e.ctrlKey || e.metaKey || palette) return
+    const s = space
+    const dir = arrows[e.code]
+    const n = /^Digit[1-9]$/.test(e.code) ? +e.code[5] - 1 : -1
+    if (e.code === 'KeyP') palette = true
+    else if (e.code === 'KeyN') newSpace()
+    else if (!s) return
+    else if (dir) moveFocus(dir)
+    else if (e.code === 'Equal') splitPane(s.focus, 'row')
+    else if (e.code === 'Minus') splitPane(s.focus, 'col')
+    else if (e.code === 'KeyZ') s.zoom = !s.zoom && shown.length > 1
+    else if (e.code === 'KeyX') breakOut(s.focus)
+    else if (e.code === 'KeyR') arranging = shown.length > 1
+    else if (e.code === 'KeyS') s.sync = !s.sync
+    else if (n >= 0 && ws.spaces[n]) moveTo(s.focus, ws.spaces[n].key)
     else return
     e.preventDefault()
     e.stopPropagation()
   }
-  onMount(() => (addEventListener('keydown', paneKeys, true), () => removeEventListener('keydown', paneKeys, true)))
+  onMount(() => {
+    const end = () => (arranging = false)
+    addEventListener('keydown', paneKeys, true)
+    addEventListener('pointerdown', end, true)
+    return () => (removeEventListener('keydown', paneKeys, true), removeEventListener('pointerdown', end, true))
+  })
 
-  const label = (t: Tab) => ((t.n ?? 1) > 1 ? `${hostName(t.hostId)} (${t.n})` : hostName(t.hostId))
-  const name = (t: Tab) => t.name || label(t)
-  const shellTitle = (t: Tab) => (t.name ? '' : (termStatus[t.key]?.title ?? ''))
-  const fullName = (t: Tab) => (shellTitle(t) ? `${name(t)}: ${shellTitle(t)}` : name(t))
-  const statusText = (s?: TermStatus) =>
-    [s?.done && (s.done.ok ? 'command succeeded' : 'command failed'), s?.bell && 'bell', s?.activity && 'new output'].filter(Boolean).join(', ')
-
-  function finishRename(t: Tab, value: string | null, refocus: boolean) {
-    if (renaming !== t.key) return
-    renaming = null
-    if (value !== null) t.name = value.trim() || undefined
-    if (refocus) tick().then(() => document.getElementById(`tab-${t.key}`)?.focus())
+  // Alt+1…9 / Alt+Shift+[ ] switch workspaces. Bubble phase, skipping defaultPrevented: xterm cancels every key it sends
+  // to the shell (readline uses Alt+digit), so inside a terminal these never steal keys and only work where nothing else used them.
+  function onkeydown(e: KeyboardEvent) {
+    if (e.defaultPrevented || !e.altKey || e.ctrlKey || e.metaKey || !ws.spaces.length) return
+    const cur = ws.spaces.findIndex((s) => s.key === ws.active)
+    const n = ws.spaces.length
+    let i: number
+    if (!e.shiftKey && /^Digit[1-9]$/.test(e.code)) i = +e.code[5] - 1
+    else if (e.shiftKey && e.code === 'BracketLeft') i = (cur - 1 + n) % n
+    else if (e.shiftKey && e.code === 'BracketRight') i = (cur + 1) % n
+    else return
+    if (!ws.spaces[i]) return
+    e.preventDefault()
+    ws.active = ws.spaces[i].key
   }
 
-  const termKeys = $derived(tabs.filter((t) => t.type === 'term').map((t) => t.key))
-  const allBroadcast = $derived(termKeys.length > 0 && termKeys.every((k) => broadcast.keys.includes(k)))
-  const toggleBroadcast = (key: string) =>
-    (broadcast.keys = broadcast.keys.includes(key) ? broadcast.keys.filter((k) => k !== key) : [...broadcast.keys, key])
+  $effect(() => {
+    if (ws.active) document.getElementById(`tab-${ws.active}`)?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  })
 
-  // Per-tab actions live in a context menu (right-click, Menu key or Shift+F10) so tabs stay narrow.
-  function tabMenu(t: Tab, x: number, y: number) {
-    const cwd = termStatus[t.key]?.cwd
-    const items: MenuItem[] = [{ label: 'Rename', hint: 'F2', run: () => (renaming = t.key) }]
-    if (t.type === 'term')
-      items.push(
-        { label: 'Broadcast input', checked: broadcast.keys.includes(t.key), run: () => toggleBroadcast(t.key) },
-        { label: cwd ? `Files in ${cwd}` : 'Files here (directory unknown)', disabled: !cwd, run: () => open('files', t.hostId, { cwd }) },
-      )
-    items.push({ label: 'Show next to the focused pane', disabled: !focus || t.key === focus, run: () => splitPane('row', t.key) })
-    if (shown.includes(t.key) && shown.length > 1) items.push({ label: 'Close pane, keep the tab', hint: 'Alt+Shift+X', run: () => closePane(t.key) })
-    items.push('-', { label: 'Close tab', run: () => close(t) })
-    menu = { x, y, label: `${name(t)} actions`, items }
+  // Per-tab and per-pane actions live in context menus (right-click, Menu key or Shift+F10).
+  function layoutItems(s: Space): MenuItem[] {
+    if (leaves(s.layout).length < 2) return []
+    return [
+      ...presets.map((p) => ({ label: `Layout: ${presetNames[p]}`, checked: s.preset === p, run: () => applyPreset(p, s) })),
+      { label: 'Even out panes', run: () => (s.layout = equalizeAll(s.layout)) },
+      { label: 'Arrange (resize, swap)…', hint: 'Alt+Shift+R', run: () => ((ws.active = s.key), (arranging = true)) },
+      '-',
+    ]
+  }
+
+  function tabMenu(s: Space, x: number, y: number) {
+    const n = leaves(s.layout).length
+    menu = {
+      x,
+      y,
+      label: `${spaceName(s)} actions`,
+      items: [
+        { label: 'Rename', hint: 'F2', run: () => (renaming = s.key) },
+        { label: 'Sync input to all its terminals', hint: 'Alt+Shift+S', checked: !!s.sync, run: () => (s.sync = !s.sync) },
+        '-',
+        ...layoutItems(s),
+        { label: 'Save as layout…', run: () => saveAs(s) },
+        '-',
+        { label: n > 1 ? `Close workspace (${n} panes)` : 'Close', run: () => closeWs(s) },
+      ],
+    }
+  }
+
+  function paneMenu(p: Pane, x: number, y: number) {
+    const s = spaceOf(p.key)
+    if (!s) return
+    const cwd = termStatus[p.key]?.cwd
+    const others = ws.spaces.filter((t) => t !== s)
+    const items: MenuItem[] = [{ label: 'Rename', run: () => (renaming = p.key) }]
+    if (p.type === 'term')
+      items.push({ label: cwd ? `Files in ${cwd}` : 'Files here (directory unknown)', disabled: !cwd, run: () => splitPane(p.key, undefined, 'files', { cwd }) })
+    items.push(
+      { label: 'Move to a new workspace', hint: 'Alt+Shift+X', run: () => breakOut(p.key) },
+      ...others.map((t) => ({ label: `Move to ${spaceName(t)}`, run: () => moveTo(p.key, t.key) })),
+      '-',
+      ...layoutItems(s),
+      { label: 'Close pane', run: () => closePane(p.key) },
+    )
+    menu = { x, y, label: `${paneName(p)} actions`, items }
   }
 
   function listMenu(e: MouseEvent) {
     const r = (e.currentTarget as HTMLElement).getBoundingClientRect()
-    const items = tabs.map((t) => ({ label: `${t.type === 'term' ? '>_' : '▤'}  ${fullName(t)}`, checked: shown.includes(t.key), run: () => show(t.key) }))
-    menu = { x: r.right, y: r.bottom + 2, label: 'All tabs', items }
+    const items: MenuItem[] = ws.spaces.flatMap((s) => {
+      const ks = leaves(s.layout)
+      const head = { label: `${ks.length > 1 ? '⊞' : icon(paneOf(ks[0]))}  ${spaceName(s)}`, checked: s.key === ws.active, run: () => (ws.active = s.key) }
+      if (ks.length < 2) return [head]
+      return [
+        head,
+        ...ks.map((k) => {
+          const p = paneOf(k)!
+          return { label: `      ${icon(p)}  ${fullName(p)}`, run: () => ((s.focus = k), (ws.active = s.key)) }
+        }),
+      ]
+    })
+    menu = { x: r.right, y: r.bottom + 2, label: 'All workspaces', items }
+  }
+
+  function commands(): Command[] {
+    const c: Command[] = []
+    const add = (label: string, run: () => void, hint?: string) => c.push({ label, run, hint })
+    const s = space
+    const p = s && paneOf(s.focus)
+    if (s && p) {
+      add('Split right', () => splitPane(s.focus, 'row'), 'Alt+Shift+=')
+      add('Split down', () => splitPane(s.focus, 'col'), 'Alt+Shift+-')
+      if (shown.length > 1) {
+        add(s.zoom ? 'Unzoom pane' : 'Zoom pane', () => (s.zoom = !s.zoom), 'Alt+Shift+Z')
+        add('Arrange panes (resize, swap)', () => (arranging = true), 'Alt+Shift+R')
+        for (const pr of presets) add(`Layout: ${presetNames[pr]}`, () => applyPreset(pr, s))
+        add('Even out panes', () => (s.layout = equalizeAll(s.layout)))
+        add('Move pane to a new workspace', () => breakOut(s.focus), 'Alt+Shift+X')
+      }
+      ws.spaces.forEach((t, i) => t !== s && add(`Move pane to: ${spaceName(t)}`, () => moveTo(s.focus, t.key), i < 9 ? `Alt+Shift+${i + 1}` : undefined))
+      add(s.sync ? 'Stop syncing input' : 'Sync input to all terminals in this workspace', () => (s.sync = !s.sync), 'Alt+Shift+S')
+      add('Rename pane', () => promptRename(p, 'Pane'))
+      add('Rename workspace', () => promptRename(s, 'Workspace'))
+      add('Save workspace as a layout…', () => saveAs(s))
+      add('Close pane', () => closePane(s.focus))
+      add('Close workspace', () => closeWs(s))
+    }
+    add('New workspace', newSpace, 'Alt+Shift+N')
+    ws.spaces.forEach((t, i) => add(`Go to: ${spaceName(t)}`, () => (ws.active = t.key), i < 9 ? `Alt+${i + 1}` : undefined))
+    for (const t of ws.templates) add(`Open layout: ${t.name}`, () => openTemplate(t))
+    for (const h of ui.hosts) {
+      add(`Terminal: ${h.name}`, () => open('term', h.id))
+      add(`Files: ${h.name}`, () => open('files', h.id))
+    }
+    for (const d of detached) add(`Reattach: ${hostName(d.hostId)} · ${d.title}`, () => open('term', d.hostId, { sessionId: d.id }))
+    add('Add host', () => (modal = { kind: 'host', host: null }))
+    add('Tunnels', () => (modal = { kind: 'tunnels' }))
+    add('Settings', () => (modal = { kind: 'settings' }))
+    return c
+  }
+
+  // --- drag and drop ---
+  // Pointer events, not HTML5 drag and drop (which failed in Firefox): the same code path in every browser.
+
+  // Starts tracking a press on a drag source; it becomes a drag once the pointer moves 6px. Escape cancels.
+  function dragStart(e: PointerEvent, item: DragItem, label: string) {
+    if (e.button !== 0 || (e.target as Element).closest('input, .icon')) return
+    const el = e.currentTarget as HTMLElement
+    const id = e.pointerId
+    const move = (ev: PointerEvent) => {
+      if (ev.pointerId !== id) return
+      if (!drag) {
+        if (Math.hypot(ev.clientX - e.clientX, ev.clientY - e.clientY) < 6) return
+        drag = item
+        el.setPointerCapture(id) // terminals under the pointer (mouse-reporting apps) never see the moves
+      }
+      ghost = { label, x: ev.clientX, y: ev.clientY }
+      aim(ev.clientX, ev.clientY)
+    }
+    const stop = (land: boolean) => {
+      removeEventListener('pointermove', move, true)
+      removeEventListener('pointerup', up, true)
+      removeEventListener('pointercancel', cancel, true)
+      removeEventListener('keydown', esc, true)
+      if (!drag) return
+      if (land) dropAt(drag)
+      // The release would also click the dragged tab or host button.
+      const eat = (c: MouseEvent) => (c.preventDefault(), c.stopPropagation())
+      addEventListener('click', eat, true)
+      setTimeout(() => removeEventListener('click', eat, true))
+      dragEnd()
+    }
+    const up = (ev: PointerEvent) => ev.pointerId === id && stop(true)
+    const cancel = (ev: PointerEvent) => ev.pointerId === id && stop(false)
+    const esc = (k: KeyboardEvent) => k.key === 'Escape' && drag && (k.preventDefault(), k.stopPropagation(), stop(false))
+    addEventListener('pointermove', move, true)
+    addEventListener('pointerup', up, true)
+    addEventListener('pointercancel', cancel, true)
+    addEventListener('keydown', esc, true)
+  }
+
+  function dragEnd() {
+    clearTimeout(hoverTimer)
+    hoverKey = null
+    drag = ghost = target = null
+  }
+
+  // What is under the pointer. A workspace tab: a dragged workspace goes before or after it, anything else joins it,
+  // and hovering a moment switches to it so the drop can pick a spot there. A pane: the nearest edge within a quarter
+  // of the pane splits it, else the center.
+  function aim(cx: number, cy: number) {
+    const el = document.elementFromPoint(cx, cy)
+    const tab = el?.closest<HTMLElement>('.tab')
+    const s = tab && ws.spaces.find((x) => x.key === tab.dataset.key)
+    let t: Target | null = null
+    if (s && drag && !(drag.kind === 'space' && drag.key === s.key) && !(drag.kind === 'pane' && spaceOf(drag.key) === s)) {
+      const r = tab!.getBoundingClientRect()
+      t = { kind: 'tab', key: s.key, after: cx > r.left + r.width / 2 }
+    } else if (!tab && el?.closest('.tabs')) t = { kind: 'end' }
+    else if (panesEl && el && panesEl.contains(el)) {
+      const box = panesEl.getBoundingClientRect()
+      const x = (cx - box.left) / box.width
+      const y = (cy - box.top) / box.height
+      const r = geo.leaves.find((l) => x >= l.x && x < l.x + l.w && y >= l.y && y < l.y + l.h)
+      if (!space) t = { kind: 'end' } // nothing open: dropping opens a workspace
+      else if (r && drag && canDrop(drag, r.tab)) {
+        const u = (x - r.x) / r.w
+        const v = (y - r.y) / r.h
+        const [zone, dist] = ([['left', u], ['right', 1 - u], ['up', v], ['down', 1 - v]] as [Zone, number][]).reduce((a, b) => (b[1] < a[1] ? b : a))
+        t = { kind: 'pane', pane: r.tab, zone: dist < 0.25 ? zone : 'center' }
+      }
+    }
+    const k = t?.kind === 'tab' ? t.key : null
+    if (k !== hoverKey) {
+      clearTimeout(hoverTimer)
+      hoverKey = k
+      if (k && drag?.kind !== 'space') hoverTimer = setTimeout(() => (ws.active = k), 600)
+    }
+    target = t
+  }
+
+  function dropAt(item: DragItem) {
+    if (target?.kind === 'end') dropOnStrip(item)
+    else if (target?.kind === 'tab') dropOnTab(item, target.key, target.after)
+    else if (target?.kind === 'pane') drop(item, target.pane, target.zone)
+  }
+
+  function zoneRect(t: { pane: string; zone: Zone }): Rect | undefined {
+    const r = geo.leaves.find((l) => l.tab === t.pane)
+    if (!r) return
+    const { x, y, w, h } = r
+    return { left: { x, y, w: w / 2, h }, right: { x: x + w / 2, y, w: w / 2, h }, up: { x, y, w, h: h / 2 }, down: { x, y: y + h / 2, w, h: h / 2 }, center: r }[t.zone]
   }
 
   // The tab strip scrolls sideways; a plain mouse wheel scrolls it too.
@@ -238,44 +454,11 @@
     return () => node.removeEventListener('wheel', onwheel)
   }
 
-  $effect(() => {
-    if (focus) document.getElementById(`tab-${focus}`)?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
-  })
-
-  // Alt+1…9 / Alt+Shift+[ ] switch tabs. Bubble phase, skipping defaultPrevented: xterm cancels every key it sends to the
-  // shell (readline uses Alt+digit), so inside a terminal these never steal keys and only work where nothing else used them.
-  function onkeydown(e: KeyboardEvent) {
-    if (e.defaultPrevented || !e.altKey || e.ctrlKey || e.metaKey || !tabs.length) return
-    const cur = tabs.findIndex((t) => t.key === focus)
-    let i: number
-    if (!e.shiftKey && /^Digit[1-9]$/.test(e.code)) i = +e.code[5] - 1
-    else if (e.shiftKey && e.code === 'BracketLeft') i = (cur - 1 + tabs.length) % tabs.length
-    else if (e.shiftKey && e.code === 'BracketRight') i = (cur + 1) % tabs.length
-    else return
-    if (!tabs[i]) return
-    e.preventDefault()
-    show(tabs[i].key)
-  }
-
-  function close(t: Tab) {
-    if (t.type === 'term' && t.sessionId) api('DELETE', `/api/sessions/${t.sessionId}`).catch(() => {})
-    delete termStatus[t.key]
-    broadcast.keys = broadcast.keys.filter((k) => k !== t.key)
-    const i = tabs.findIndex((x) => x.key === t.key)
-    tabs = tabs.filter((x) => x.key !== t.key)
-    if (!shown.includes(t.key)) return
-    if (shown.length > 1) return closePane(t.key)
-    // The last pane shows the tab that took the closed one's place in the bar.
-    const next = tabs[Math.min(i, tabs.length - 1)]?.key
-    layout = next ? replace(layout!, t.key, next) : null
-    focus = next ?? null
-  }
-
   async function delHost(h: Host) {
     if (!confirm(`Delete host "${h.name}"? Its sessions and tunnels are closed.`)) return
     try {
       await api('DELETE', `/api/hosts/${h.id}`)
-      for (const t of tabs.filter((t) => t.hostId === h.id)) close(t)
+      for (const p of ws.panes.filter((p) => p.hostId === h.id)) closePane(p.key)
       await refresh()
     } catch (e) {
       fail(e)
@@ -296,9 +479,32 @@
 
 <svelte:window {onkeydown} />
 
-{#snippet tabText(t: Tab)}
-  <span class="ticon">{t.type === 'term' ? '>_' : '▤'}</span><span class="tname">{name(t)}</span>
-  {#if shellTitle(t)}<span class="ttitle">{shellTitle(t)}</span>{/if}
+{#snippet paneText(p: Pane)}
+  <span class="ticon">{icon(p)}</span><span class="tname">{paneName(p)}</span>
+  {#if shellTitle(p)}<span class="ttitle">{shellTitle(p)}</span>{/if}
+{/snippet}
+
+{#snippet badges(s?: TermStatus)}
+  {#if s?.done}<span class="badge {s.done.ok ? 'ok' : 'bad'}">{s.done.ok ? '✓' : '✗'}</span>{/if}
+  {#if s?.bell}<span class="badge warn">!</span>{/if}
+  {#if s?.activity}<span class="badge act"></span>{/if}
+{/snippet}
+
+{#snippet renameInput(item: { name?: string }, key: string, placeholder: string)}
+  <!-- focus a frame later: a terminal made visible by the dblclick's first click focuses itself in a rAF -->
+  <input
+    class="tab-rename"
+    aria-label="Name"
+    value={item.name ?? ''}
+    {placeholder}
+    {@attach (n: HTMLInputElement) => void requestAnimationFrame(() => (n.focus(), n.select()))}
+    onkeydown={(e) => {
+      e.stopPropagation()
+      if (e.key === 'Enter') finishRename(item, key, e.currentTarget.value, true)
+      else if (e.key === 'Escape') finishRename(item, key, null, true)
+    }}
+    onblur={(e) => finishRename(item, key, e.currentTarget.value, false)}
+  />
 {/snippet}
 
 <div class="layout">
@@ -308,8 +514,8 @@
       {#each groups as [g, hs] (g)}
         {#if g}<div class="group">{g}</div>{/if}
         {#each hs as h (h.id)}
-          <div class="host">
-            <button class="host-main" onclick={() => open('term', h.id)} title="{h.username}@{h.hostname}:{h.port}">
+          <div class="host" role="presentation" onpointerdown={(e) => dragStart(e, { kind: 'host', id: h.id }, h.name)}>
+            <button class="host-main" onclick={() => open('term', h.id)} title="{h.username}@{h.hostname}:{h.port} (drag onto a pane to split it)">
               <span class="dot {dot(h)}" title="{h.state}, reach {h.reach}"></span>
               <span class="name">{h.name}</span>
               <Spark values={ui.metrics[h.id]?.samples.map((s) => s.cpu) ?? []} />
@@ -327,16 +533,38 @@
         <p class="muted pad">No hosts yet.</p>
       {/each}
     </nav>
+    {#if ws.templates.length}
+      <div class="detached">
+        <div class="group">Layouts</div>
+        {#each ws.templates as t (t.key)}
+          <div class="host">
+            <button class="host-main" onclick={() => openTemplate(t)} title="Open as a new workspace">
+              <span class="ticon">⊞</span>
+              <span class="name">{t.name}</span>
+              <span class="muted">{leaves(t.layout).length}</span>
+            </button>
+            <span class="actions">
+              <button
+                class="icon"
+                title="Delete layout"
+                aria-label="Delete layout {t.name}"
+                onclick={() => confirm(`Delete layout "${t.name}"?`) && (ws.templates = ws.templates.filter((x) => x !== t))}>✕</button
+              >
+            </span>
+          </div>
+        {/each}
+      </div>
+    {/if}
     {#if detached.length}
       <div class="detached">
         <div class="group">Detached sessions</div>
         {#each detached as s (s.id)}
-          <div class="host">
-            <button class="host-main" onclick={() => open('term', s.hostId, { sessionId: s.id })} title="Reopen">
+          <div class="host" role="presentation" onpointerdown={(e) => dragStart(e, { kind: 'session', id: s.id, hostId: s.hostId }, s.title)}>
+            <button class="host-main" onclick={() => open('term', s.hostId, { sessionId: s.id })} title="Reopen (or drag onto a pane)">
               <span class="ticon">&gt;_</span>
               <span class="name">{hostName(s.hostId)} · {s.title}{s.attached ? ' (attached elsewhere)' : ''}</span>
-              {#if s.persistent}
-                <span class="persist" role="img" aria-label="Survives Jumpdeck restarts (tmux)" title="Survives Jumpdeck restarts (tmux)">∞</span>
+              {#if s.kind !== 'plain'}
+                <span class="persist" role="img" aria-label="Survives Jumpdeck restarts ({s.kind})" title="Survives Jumpdeck restarts ({s.kind})">∞</span>
               {/if}
             </button>
             <span class="actions">
@@ -359,106 +587,115 @@
 
   <main class="main">
     <div class="tabbar">
-      <div class="tabs" role="tablist" {@attach wheelScroll}>
-        {#each tabs as t (t.key)}
-          {@const s = termStatus[t.key]}
-          {@const bc = broadcast.keys.includes(t.key)}
-          {@const st = statusText(s)}
+      <div class="tabs" class:drop-end={target?.kind === 'end'} role="tablist" {@attach wheelScroll}>
+        {#each ws.spaces as s (s.key)}
+          {@const ks = leaves(s.layout)}
+          {@const fp = paneOf(s.focus)}
+          {@const st = spaceStatus(s)}
+          {@const label = s.name || (fp ? fullName(fp) : '')}
+          {@const tt = target?.kind === 'tab' && target.key === s.key ? target : null}
           <div
             class="tab"
-            class:active={t.key === focus}
-            class:shown={t.key !== focus && shown.includes(t.key)}
-            class:bc
+            class:active={s.key === ws.active}
+            class:bc={s.sync}
+            class:drop-into={tt && drag?.kind !== 'space'}
+            class:drop-before={tt && drag?.kind === 'space' && !tt.after}
+            class:drop-after={tt && drag?.kind === 'space' && tt.after}
+            data-key={s.key}
             role="presentation"
-            oncontextmenu={(e) => (e.preventDefault(), tabMenu(t, e.clientX, e.clientY))}
+            onpointerdown={(e) => dragStart(e, { kind: 'space', key: s.key }, spaceName(s))}
+            oncontextmenu={(e) => (e.preventDefault(), tabMenu(s, e.clientX, e.clientY))}
           >
-            {#if renaming === t.key}
-              <!-- focus a frame later: a terminal made visible by the dblclick's first click focuses itself in a rAF -->
-              <input
-                class="tab-rename"
-                aria-label="Tab name"
-                value={t.name ?? ''}
-                placeholder={label(t)}
-                {@attach (n: HTMLInputElement) => void requestAnimationFrame(() => (n.focus(), n.select()))}
-                onkeydown={(e) => {
-                  if (e.key === 'Enter') finishRename(t, e.currentTarget.value, true)
-                  else if (e.key === 'Escape') finishRename(t, null, true)
-                }}
-                onblur={(e) => finishRename(t, e.currentTarget.value, false)}
-              />
+            {#if renaming === s.key}
+              {@render renameInput(s, s.key, fp ? paneName(fp) : '')}
             {:else}
               <button
                 role="tab"
-                id="tab-{t.key}"
-                aria-selected={t.key === focus}
-                aria-label={st ? `${fullName(t)} (${st})` : fullName(t)}
-                title="{fullName(t)} (double-click or F2 to rename, right-click for more)"
-                onclick={() => show(t.key)}
-                ondblclick={() => (renaming = t.key)}
+                id="tab-{s.key}"
+                aria-selected={s.key === ws.active}
+                aria-label="{label}{ks.length > 1 ? `, ${ks.length} panes` : ''}{statusText(st) ? ` (${statusText(st)})` : ''}"
+                title="{label} (double-click or F2 to rename, right-click for more, drag to move)"
+                onclick={() => (ws.active = s.key)}
+                ondblclick={() => (renaming = s.key)}
                 onkeydown={(e) => {
-                  if (e.key === 'F2') renaming = t.key
+                  if (e.key === 'F2') renaming = s.key
                   else if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
                     e.preventDefault()
                     const r = e.currentTarget.getBoundingClientRect()
-                    tabMenu(t, r.left, r.bottom + 2)
+                    tabMenu(s, r.left, r.bottom + 2)
                   }
                 }}
-                onauxclick={(e) => e.button === 1 && close(t)}
+                onauxclick={(e) => e.button === 1 && closeWs(s)}
               >
-                {@render tabText(t)}
-                {#if s?.done}<span class="badge {s.done.ok ? 'ok' : 'bad'}">{s.done.ok ? '✓' : '✗'}</span>{/if}
-                {#if s?.bell}<span class="badge warn">!</span>{/if}
-                {#if s?.activity}<span class="badge act"></span>{/if}
+                <span class="ticon">{ks.length > 1 ? '⊞' : icon(fp)}</span>
+                {#if s.name}<span class="tname">{s.name}</span>{:else if fp}<span class="tname">{paneName(fp)}</span>{#if shellTitle(fp)}<span class="ttitle">{shellTitle(fp)}</span>{/if}{/if}
+                {#if ks.length > 1}<span class="count">{ks.length}</span>{/if}
+                {@render badges(st)}
               </button>
             {/if}
-            <button class="icon tclose" title="Close tab" aria-label="Close {name(t)} tab" onclick={() => close(t)}>×</button>
+            <button class="icon tclose" title="Close workspace" aria-label="Close {spaceName(s)}" onclick={() => closeWs(s)}>×</button>
           </div>
         {/each}
       </div>
       <div class="tools">
-        <button class="icon tool" disabled={!tabs.length} title="All tabs" aria-label="All tabs" aria-haspopup="menu" onclick={listMenu}>☰</button>
+        <button class="icon tool" title="Commands (Alt+Shift+P)" aria-label="Commands" aria-haspopup="dialog" onclick={() => (palette = true)}>⌘</button>
+        <button class="icon tool" disabled={!ws.spaces.length} title="All workspaces" aria-label="All workspaces" aria-haspopup="menu" onclick={listMenu}>☰</button>
         <button
           class="icon tool bc-all"
-          aria-pressed={allBroadcast}
-          disabled={termKeys.length < 2}
-          title="Broadcast: type into all terminal tabs at once"
-          aria-label="Broadcast to all terminals"
-          onclick={() => (broadcast.keys = allBroadcast ? [] : [...termKeys])}>⇉</button
+          aria-pressed={!!space?.sync}
+          disabled={shown.length < 2}
+          title="Sync input: type into every terminal of this workspace at once (Alt+Shift+S)"
+          aria-label="Sync input in this workspace"
+          onclick={() => space && (space.sync = !space.sync)}>⇉</button
         >
-        <button class="icon tool" disabled={!focus} title="Split right: new terminal on the same host (Alt+Shift+=)" aria-label="Split right" onclick={() => splitPane('row')}>◫</button>
-        <button class="icon tool" disabled={!focus} title="Split down: new terminal on the same host (Alt+Shift+-)" aria-label="Split down" onclick={() => splitPane('col')}>⬓</button>
+        <button class="icon tool" disabled={shown.length < 2} title="Next layout: grid, main and stack, side by side, stacked" aria-label="Next layout" onclick={() => space && cyclePreset(space)}>⊞</button>
+        <button class="icon tool" disabled={!focus} title="Split right: new terminal on the same host (Alt+Shift+=)" aria-label="Split right" onclick={() => focus && splitPane(focus, 'row')}>◫</button>
+        <button class="icon tool" disabled={!focus} title="Split down: new terminal on the same host (Alt+Shift+-)" aria-label="Split down" onclick={() => focus && splitPane(focus, 'col')}>⬓</button>
         {#if shown.length > 1 && !narrow}
-          <button class="icon tool" aria-pressed={zoom} title="Show only the focused pane (Alt+Shift+Z)" aria-label="Zoom pane" onclick={() => (zoom = !zoom)}>⤢</button>
+          <button class="icon tool" aria-pressed={!!space?.zoom} title="Show only the focused pane (Alt+Shift+Z)" aria-label="Zoom pane" onclick={() => space && (space.zoom = !space.zoom)}>⤢</button>
         {/if}
       </div>
     </div>
     <div class="panes" bind:this={panesEl}>
-      {#each tabs as t, i (t.key)}
-        {@const r = geo.leaves.find((l) => l.tab === t.key)}
-        <!-- Every tab stays mounted and is only positioned, so moving panes around never reconnects a terminal. -->
+      {#each ws.panes as p, i (p.key)}
+        {@const r = geo.leaves.find((l) => l.tab === p.key)}
+        {@const ps = spaceOf(p.key)}
+        <!-- Every pane stays mounted and is only positioned, so moving panes around never reconnects a terminal. -->
         <div
           class="pane"
           class:on={!!r}
-          class:focused={multi && t.key === focus}
+          class:focused={multi && p.key === focus}
           style:left="{(r?.x ?? 0) * 100}%"
           style:top="{(r?.y ?? 0) * 100}%"
           style:width="{(r?.w ?? 1) * 100}%"
           style:height="{(r?.h ?? 1) * 100}%"
-          onpointerdowncapture={() => r && (focus = t.key)}
+          onpointerdowncapture={() => r && space && (space.focus = p.key)}
         >
           {#if r && multi}
-            <div class="pane-head" title={fullName(t)}>
-              <span class="pane-name">{@render tabText(t)}</span>
-              <button class="icon" title="Split right (Alt+Shift+=)" aria-label="Split {name(t)} right" onclick={() => ((focus = t.key), splitPane('row'))}>◫</button>
-              <button class="icon" title="Split down (Alt+Shift+-)" aria-label="Split {name(t)} down" onclick={() => ((focus = t.key), splitPane('col'))}>⬓</button>
-              <button class="icon" title="Zoom (Alt+Shift+Z)" aria-label="Zoom {name(t)}" onclick={() => ((focus = t.key), (zoom = true))}>⤢</button>
-              <button class="icon" title="Close pane, keep the tab (Alt+Shift+X)" aria-label="Close pane {name(t)}" onclick={() => closePane(t.key)}>✕</button>
+            <div
+              class="pane-head"
+              role="presentation"
+              title="{fullName(p)} (drag to move, double-click to rename, right-click for more)"
+              onpointerdown={(e) => dragStart(e, { kind: 'pane', key: p.key }, paneName(p))}
+              ondblclick={(e) => !(e.target as HTMLElement).closest('button, input') && (renaming = p.key)}
+              oncontextmenu={(e) => (e.preventDefault(), paneMenu(p, e.clientX, e.clientY))}
+            >
+              {#if renaming === p.key}
+                {@render renameInput(p, p.key, paneLabel(p))}
+              {:else}
+                <span class="pane-name">{@render paneText(p)}{@render badges(termStatus[p.key])}</span>
+              {/if}
+              <button class="icon" title="Split right (Alt+Shift+=)" aria-label="Split {paneName(p)} right" onclick={() => splitPane(p.key, 'row')}>◫</button>
+              <button class="icon" title="Split down (Alt+Shift+-)" aria-label="Split {paneName(p)} down" onclick={() => splitPane(p.key, 'col')}>⬓</button>
+              <button class="icon" title="Zoom (Alt+Shift+Z)" aria-label="Zoom {paneName(p)}" onclick={() => space && ((space.focus = p.key), (space.zoom = true))}>⤢</button>
+              <button class="icon" title="Move to a new workspace (Alt+Shift+X)" aria-label="Move {paneName(p)} to a new workspace" onclick={() => breakOut(p.key)}>⇱</button>
+              <button class="icon" title="Close pane (ends its shell)" aria-label="Close pane {paneName(p)}" onclick={() => closePane(p.key)}>✕</button>
             </div>
           {/if}
-          {#if t.type === 'term'}
-            <Terminal bind:tab={tabs[i]} visible={!!r} focused={t.key === focus} />
+          {#if p.type === 'term'}
+            <Terminal bind:pane={ws.panes[i]} visible={!!r} focused={p.key === focus} sync={!!ps?.sync} peers={ps?.sync ? leaves(ps.layout) : []} />
           {:else}
-            <Files bind:tab={tabs[i]} onterminal={(cwd) => open('term', t.hostId, { cwd })} />
+            <Files bind:pane={ws.panes[i]} onterminal={(cwd) => splitPane(p.key, undefined, 'term', { cwd })} />
           {/if}
         </div>
       {/each}
@@ -468,7 +705,7 @@
         <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
         <div
           class="divider {d.dir}"
-          class:dragging={dragging === `${d.path}-${d.i}`}
+          class:dragging={resizing === `${d.path}-${d.i}`}
           role="separator"
           tabindex="0"
           aria-orientation={d.dir === 'row' ? 'vertical' : 'horizontal'}
@@ -480,13 +717,24 @@
           style:top="{d.y * 100}%"
           style:width={d.dir === 'col' ? `${d.w * 100}%` : null}
           style:height={d.dir === 'row' ? `${d.h * 100}%` : null}
-          onpointerdown={(e) => startDrag(e, d)}
-          ondblclick={() => layout && (layout = equalize(layout, d.path))}
+          onpointerdown={(e) => startResize(e, d)}
+          ondblclick={() => space && (space.layout = equalize(space.layout, d.path))}
           onkeydown={(e) => dividerKey(e, d)}
         ></div>
       {/each}
-      {#if !tabs.length}
-        <div class="empty muted">Pick a host on the left to open a terminal.</div>
+      {#if target?.kind === 'pane'}
+        {@const zr = zoneRect(target)}
+        {#if zr}
+          <div class="drop-zone" style:left="{zr.x * 100}%" style:top="{zr.y * 100}%" style:width="{zr.w * 100}%" style:height="{zr.h * 100}%"></div>
+        {/if}
+      {/if}
+      {#if arranging}
+        <div class="arrange-hint" role="status">
+          <b>Arrange</b> ←↑↓→ resize · Shift+arrows swap · Alt+arrows focus · Space next layout · = even out · Esc done
+        </div>
+      {/if}
+      {#if !ws.spaces.length}
+        <div class="empty muted">Pick a host on the left to open a terminal, or press Alt+Shift+P for commands.</div>
       {/if}
     </div>
   </main>
@@ -504,4 +752,12 @@
 
 {#if menu}
   <Menu {...menu} onclose={() => (menu = null)} />
+{/if}
+
+{#if ghost}
+  <div class="drag-ghost" style:left="{ghost.x + 12}px" style:top="{ghost.y + 12}px">{ghost.label}</div>
+{/if}
+
+{#if palette}
+  <Palette commands={commands()} onclose={() => (palette = false)} />
 {/if}

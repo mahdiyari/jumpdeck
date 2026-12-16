@@ -205,15 +205,16 @@ type Host struct {
 	Tags           []string `json:"tags"`
 	Sort           int      `json:"sort"`
 	MetricsEnabled bool     `json:"metricsEnabled"`
+	Persist        string   `json:"persist"` // terminal sessions: agent | tmux | off
 }
 
-const hostCols = "id, name, hostname, port, username, auth, credential_id, jump_host_id, group_name, tags, sort, metrics_enabled"
+const hostCols = "id, name, hostname, port, username, auth, credential_id, jump_host_id, group_name, tags, sort, metrics_enabled, persist"
 
 func scanHost(sc interface{ Scan(...any) error }) (Host, error) {
 	var h Host
 	var tags string
 	err := sc.Scan(&h.ID, &h.Name, &h.Hostname, &h.Port, &h.Username, &h.Auth, &h.CredentialID,
-		&h.JumpHostID, &h.Group, &tags, &h.Sort, &h.MetricsEnabled)
+		&h.JumpHostID, &h.Group, &tags, &h.Sort, &h.MetricsEnabled, &h.Persist)
 	if err == nil {
 		err = json.Unmarshal([]byte(tags), &h.Tags)
 	}
@@ -248,10 +249,10 @@ func (s *Store) SaveHost(h *Host) error {
 	}
 	tags, _ := json.Marshal(h.Tags)
 	args := []any{h.Name, h.Hostname, h.Port, h.Username, h.Auth, h.CredentialID, h.JumpHostID,
-		h.Group, string(tags), h.Sort, h.MetricsEnabled}
+		h.Group, string(tags), h.Sort, h.MetricsEnabled, h.Persist}
 	if h.ID == 0 {
 		res, err := s.db.Exec(`INSERT INTO hosts (name, hostname, port, username, auth, credential_id,
-			jump_host_id, group_name, tags, sort, metrics_enabled) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, args...)
+			jump_host_id, group_name, tags, sort, metrics_enabled, persist) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, args...)
 		if err != nil {
 			return err
 		}
@@ -259,7 +260,7 @@ func (s *Store) SaveHost(h *Host) error {
 		return err
 	}
 	return affected(s.db.Exec(`UPDATE hosts SET name = ?, hostname = ?, port = ?, username = ?, auth = ?,
-		credential_id = ?, jump_host_id = ?, group_name = ?, tags = ?, sort = ?, metrics_enabled = ?
+		credential_id = ?, jump_host_id = ?, group_name = ?, tags = ?, sort = ?, metrics_enabled = ?, persist = ?
 		WHERE id = ?`, append(args, h.ID)...))
 }
 
@@ -376,17 +377,18 @@ func (s *Store) DeleteTunnel(id int64) error {
 	return affected(s.db.Exec("DELETE FROM tunnels WHERE id = ?", id))
 }
 
-// --- terminal sessions (tmux-backed, so they outlive Jumpdeck) ---
+// --- terminal sessions (agent or tmux, so they outlive Jumpdeck) ---
 
 type TermSession struct {
 	ID      string
 	HostID  int64
 	Title   string
 	Created int64
+	Kind    string // agent | tmux
 }
 
 func (s *Store) TermSessions() ([]TermSession, error) {
-	rows, err := s.db.Query("SELECT id, host_id, title, created FROM term_sessions")
+	rows, err := s.db.Query("SELECT id, host_id, title, created, kind FROM term_sessions")
 	if err != nil {
 		return nil, err
 	}
@@ -394,7 +396,7 @@ func (s *Store) TermSessions() ([]TermSession, error) {
 	var out []TermSession
 	for rows.Next() {
 		var t TermSession
-		if err := rows.Scan(&t.ID, &t.HostID, &t.Title, &t.Created); err != nil {
+		if err := rows.Scan(&t.ID, &t.HostID, &t.Title, &t.Created, &t.Kind); err != nil {
 			return nil, err
 		}
 		out = append(out, t)
@@ -403,8 +405,8 @@ func (s *Store) TermSessions() ([]TermSession, error) {
 }
 
 func (s *Store) AddTermSession(t TermSession) error {
-	_, err := s.db.Exec("INSERT INTO term_sessions (id, host_id, title, created) VALUES (?, ?, ?, ?)",
-		t.ID, t.HostID, t.Title, t.Created)
+	_, err := s.db.Exec("INSERT INTO term_sessions (id, host_id, title, created, kind) VALUES (?, ?, ?, ?, ?)",
+		t.ID, t.HostID, t.Title, t.Created, t.Kind)
 	return err
 }
 

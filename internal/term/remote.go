@@ -1,11 +1,14 @@
 package term
 
 import (
+	"bytes"
 	"context"
 	"embed"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path"
 	"regexp"
@@ -22,28 +25,32 @@ var shellFiles embed.FS
 // tmuxCmd runs Jumpdeck's own tmux server, so the user's tmux is untouched. -u: UTF-8 whatever the locale.
 const tmuxCmd = `tmux -u -L jumpdeck -f "$HOME/.jumpdeck/tmux.conf"`
 
-// probeScript runs under sh and prints: tmux -V, login shell, $HOME, 1 if terminfo has tmux-256color.
+// probeScript runs under sh and prints: tmux -V, login shell, $HOME, 1 if terminfo has tmux-256color, uname -sm,
+// and the installed agent's checksum.
 // No backslash pairs or single quotes inside: it is single-quoted for whatever the login shell is (fish too).
 const probeScript = `v=$(tmux -V 2>/dev/null); s=${SHELL:-$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f7)}; t=0; ` +
 	`for f in "$HOME"/.terminfo/*/tmux-256color /etc/terminfo/*/tmux-256color /lib/terminfo/*/tmux-256color ` +
 	`/usr/share/terminfo/*/tmux-256color /usr/lib/terminfo/*/tmux-256color; do [ -e "$f" ] && t=1; done; ` +
-	`infocmp tmux-256color >/dev/null 2>&1 && t=1; printf "%s\n" "$v" "$s" "$HOME" "$t"`
+	`infocmp tmux-256color >/dev/null 2>&1 && t=1; ` +
+	`printf "%s\n" "$v" "$s" "$HOME" "$t" "$(uname -sm)" "$(cat "$HOME/.jumpdeck/jumpdeck-agent.sum" 2>/dev/null)"`
 
 type remote struct {
 	tmux   bool   // tmux >= 2.6
+	agent  bool   // jumpdeck-agent installed and runs
 	launch string // shell command line starting the integrated login shell
 }
 
 var tmuxVersion = regexp.MustCompile(`(\d+)\.(\d+)`)
 
-// prepare probes the host and uploads the shell integration. An error means: plain shell, no integration.
-func (m *Manager) prepare(ctx context.Context, client *ssh.Client, hostID int64) (remote, error) {
+// prepare probes the host and uploads the shell integration, and with wantAgent the agent.
+// An error means: plain shell, no integration.
+func (m *Manager) prepare(ctx context.Context, client *ssh.Client, hostID int64, wantAgent bool) (remote, error) {
 	out, err := output(client, "sh -c "+shellQuote(probeScript))
 	if err != nil {
 		return remote{}, fmt.Errorf("probe: %w", err)
 	}
 	f := strings.Split(string(out), "\n")
-	if len(f) < 4 || !strings.HasPrefix(f[2], "/") {
+	if len(f) < 6 || !strings.HasPrefix(f[2], "/") {
 		return remote{}, errors.New("probe: unexpected output")
 	}
 	ver, sh, home := f[0], f[1], f[2]
@@ -87,7 +94,7 @@ func (m *Manager) prepare(ctx context.Context, client *ssh.Client, hostID int64)
 	if err := sc.Chmod(dir, 0o700); err != nil {
 		return remote{}, err
 	}
-	return r, fs.WalkDir(shellFiles, "shell", func(p string, d fs.DirEntry, err error) error {
+	err = fs.WalkDir(shellFiles, "shell", func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return err
 		}
@@ -98,20 +105,32 @@ func (m *Manager) prepare(ctx context.Context, client *ssh.Client, hostID int64)
 		if p == "shell/tmux.conf" {
 			data = append(data, "set -gq default-terminal "+term+"\n"...)
 		}
-		return upload(sc, dir+strings.TrimPrefix(p, "shell"), data)
+		return upload(sc, dir+strings.TrimPrefix(p, "shell"), bytes.NewReader(data), 0o644)
 	})
+	if err != nil {
+		return remote{}, err
+	}
+	if wantAgent {
+		if err := installAgent(ctx, client, sc, dir, f[4], f[5]); err != nil {
+			slog.Warn("jumpdeck-agent unavailable", "host", hostID, "err", err)
+		} else {
+			r.agent = true
+		}
+	}
+	return r, nil
 }
 
-// upload replaces name atomically, so a shell starting concurrently never reads half a file.
-func upload(sc *sftp.Client, name string, data []byte) error {
+// upload replaces name atomically, so a shell starting concurrently never reads half a file
+// and a running agent keeps its old binary.
+func upload(sc *sftp.Client, name string, r io.Reader, mode os.FileMode) error {
 	tmp := name + ".tmp-" + newID()[:8]
 	f, err := sc.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
 	if err != nil {
 		return err
 	}
-	_, err = f.Write(data)
+	_, err = io.Copy(f, r)
 	if err == nil {
-		err = f.Chmod(0o644)
+		err = f.Chmod(mode)
 	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
@@ -157,12 +176,13 @@ func (m *Manager) tmuxGone(ctx context.Context, s *Session) (bool, error) {
 	return false, err
 }
 
-// prune forgets the host's saved sessions whose tmux session is gone (tmux server crashed, host rebooted),
+// prune forgets the host's saved sessions that are gone (tmux server or agent crashed, host rebooted),
 // so they stop showing as detached. Unstarted and attached sessions are left alone.
 func (m *Manager) prune(client *ssh.Client, hostID int64) {
-	out, err := output(client, tmuxCmd+" list-sessions -F '#{session_name}'")
+	// tmux names are jd-ID, the agent's are bare IDs.
+	out, err := output(client, tmuxCmd+" list-sessions -F '#{session_name}' 2>/dev/null; "+agentCmd+" ls 2>/dev/null")
 	var ee *ssh.ExitError
-	if err != nil && !errors.As(err, &ee) { // exit status 1 = no server, i.e. no sessions
+	if err != nil && !errors.As(err, &ee) { // a failing exit status = no tmux server or no agent, i.e. no sessions
 		return
 	}
 	alive := map[string]bool{}
@@ -173,7 +193,11 @@ func (m *Manager) prune(client *ssh.Client, hostID int64) {
 	m.mu.Lock()
 	for _, s := range m.sessions {
 		s.mu.Lock()
-		if s.HostID == hostID && s.Persistent && s.launch == "" && s.att == nil && !alive[tmuxName(s.ID)] {
+		name := s.ID
+		if s.Kind == kindTmux {
+			name = tmuxName(s.ID)
+		}
+		if s.HostID == hostID && s.Kind != kindPlain && s.launch == "" && s.att == nil && !alive[name] {
 			gone = append(gone, s)
 		}
 		s.mu.Unlock()
@@ -184,11 +208,19 @@ func (m *Manager) prune(client *ssh.Client, hostID int64) {
 	}
 }
 
-// kill ends tmux sessions on a host, best effort.
-func (m *Manager) kill(ctx context.Context, hostID int64, ids ...string) {
+// kill ends agent and tmux sessions on a host, best effort.
+func (m *Manager) kill(ctx context.Context, hostID int64, ss ...*Session) {
 	var b strings.Builder
-	for _, id := range ids {
-		b.WriteString(tmuxCmd + " kill-session -t " + tmuxName(id) + " 2>/dev/null; ")
+	var ids []string
+	for _, s := range ss {
+		if s.Kind == kindAgent {
+			ids = append(ids, s.ID)
+			continue
+		}
+		b.WriteString(tmuxCmd + " kill-session -t " + tmuxName(s.ID) + " 2>/dev/null; ")
+	}
+	if len(ids) > 0 {
+		b.WriteString(agentCmd + " kill " + strings.Join(ids, " ") + " 2>/dev/null; ")
 	}
 	m.run(ctx, hostID, b.String())
 }

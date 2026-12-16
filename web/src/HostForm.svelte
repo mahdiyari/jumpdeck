@@ -16,6 +16,7 @@
     group: h?.group ?? '',
     tags: h?.tags.join(', ') ?? '',
     metricsEnabled: h?.metricsEnabled ?? true,
+    persist: h?.persist ?? 'agent',
   })
   let f = $state(init())
   let creds = $state<Credential[]>([])
@@ -84,6 +85,25 @@
       {#each [...new Set(ui.hosts.map((h) => h.group).filter(Boolean))] as g (g)}<option value={g}></option>{/each}
     </datalist>
     <label>Tags <input bind:value={f.tags} placeholder="comma, separated" /></label>
+    <label>
+      Keep terminals alive
+      <select bind:value={f.persist} aria-describedby="persist-hint">
+        <option value="agent">Jumpdeck agent (recommended)</option>
+        <option value="tmux">tmux</option>
+        <option value="off">Off</option>
+      </select>
+    </label>
+    <p class="muted" id="persist-hint">
+      {#if f.persist === 'agent'}
+        Shells survive Jumpdeck restarts and dropped connections. Jumpdeck copies a small program to ~/.jumpdeck on the host
+        (Linux); elsewhere it uses tmux, else a plain shell.
+      {:else if f.persist === 'tmux'}
+        Shells survive Jumpdeck restarts and dropped connections, using the host's tmux if it has one. Images show as
+        placeholders.
+      {:else}
+        Plain shell: survives page reloads (for 30 minutes), but ends when Jumpdeck restarts or the connection drops.
+      {/if}
+    </p>
     <label class="check"><input type="checkbox" bind:checked={f.metricsEnabled} /> Collect stats (CPU, memory, disk)</label>
     <div class="row end">
       <button type="button" onclick={onclose}>Cancel</button>

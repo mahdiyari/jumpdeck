@@ -19,16 +19,18 @@ const make = (dir: Split['dir'], kids: Node[], sizes: number[]): Node => {
   return { dir, kids, sizes: sizes.map((s) => s / sum) }
 }
 
-// Puts `tab` next to the leaf showing `at`. A split in the parent's direction joins the parent instead of nesting.
-export function split(n: Node, at: string, tab: string, dir: Split['dir']): Node {
-  if (isLeaf(n)) return n.tab === at ? { dir, kids: [n, { tab }], sizes: [0.5, 0.5] } : n
+// Puts `node` (a pane or a whole layout) next to the leaf showing `at`, after it or `before` it. A split in the
+// parent's direction joins the parent instead of nesting.
+export function split(n: Node, at: string, node: Node, dir: Split['dir'], before = false): Node {
+  if (isLeaf(n)) return n.tab === at ? { dir, kids: before ? [node, n] : [n, node], sizes: [0.5, 0.5] } : n
   const i = n.kids.findIndex((k) => isLeaf(k) && k.tab === at)
   if (i >= 0 && n.dir === dir) {
-    const kids = [...n.kids.slice(0, i + 1), { tab }, ...n.kids.slice(i + 1)]
+    const j = before ? i : i + 1
+    const kids = [...n.kids.slice(0, j), node, ...n.kids.slice(j)]
     const sizes = [...n.sizes.slice(0, i), n.sizes[i] / 2, n.sizes[i] / 2, ...n.sizes.slice(i + 1)]
     return { dir, kids, sizes }
   }
-  return { ...n, kids: n.kids.map((k) => split(k, at, tab, dir)) }
+  return { ...n, kids: n.kids.map((k) => split(k, at, node, dir, before)) }
 }
 
 // Drops the leaf showing `tab`; its share goes to the remaining siblings and one-child splits collapse.
@@ -39,8 +41,28 @@ export function remove(n: Node, tab: string): Node | null {
   return make(n.dir, kept.map(([k]) => k!), kept.map(([, s]) => s))
 }
 
-export const replace = (n: Node, at: string, tab: string): Node =>
-  isLeaf(n) ? (n.tab === at ? { tab } : n) : { ...n, kids: n.kids.map((k) => replace(k, at, tab)) }
+// Puts `node` in place of the leaf showing `at`.
+export const replace = (n: Node, at: string, node: Node): Node =>
+  isLeaf(n) ? (n.tab === at ? node : n) : { ...n, kids: n.kids.map((k) => replace(k, at, node)) }
+
+export const swap = (n: Node, a: string, b: string): Node =>
+  isLeaf(n) ? (n.tab === a ? { tab: b } : n.tab === b ? { tab: a } : n) : { ...n, kids: n.kids.map((k) => swap(k, a, b)) }
+
+// Layout presets, as tmux's select-layout. main: the first tab large on the left, the rest stacked on the right.
+export const presets = ['grid', 'main', 'row', 'col'] as const
+export type Preset = (typeof presets)[number]
+export const presetNames: Record<Preset, string> = { grid: 'Grid', main: 'Main and stack', row: 'Side by side', col: 'Stacked' }
+
+export function arrange(tabs: string[], p: Preset): Node {
+  const even = (dir: Split['dir'], kids: Node[]) => make(dir, kids, kids.map(() => 1))
+  const leaf = (tab: string): Node => ({ tab })
+  if (p === 'row' || p === 'col') return even(p, tabs.map(leaf))
+  if (p === 'main') return tabs.length < 2 ? leaf(tabs[0]) : make('row', [leaf(tabs[0]), even('col', tabs.slice(1).map(leaf))], [0.6, 0.4])
+  const cols = Math.ceil(Math.sqrt(tabs.length))
+  const rows: Node[] = []
+  for (let i = 0; i < tabs.length; i += cols) rows.push(even('row', tabs.slice(i, i + cols).map(leaf)))
+  return even('col', rows)
+}
 
 // Keeps only leaves whose tab is in `keep` (e.g. after loading a saved layout).
 export function prune(n: Node | null, keep: Set<string>): Node | null {
@@ -89,6 +111,26 @@ export function resize(n: Node, path: number[], i: number, delta: number): Node 
 
 export const equalize = (n: Node, path: number[]): Node =>
   update(n, path, (s) => ({ ...s, sizes: s.kids.map(() => 1 / s.kids.length) }))
+
+export const equalizeAll = (n: Node): Node =>
+  isLeaf(n) ? n : { ...n, sizes: n.kids.map(() => 1 / n.kids.length), kids: n.kids.map(equalizeAll) }
+
+// Moves a border of the pane showing `tab` toward `dir` by `step` (fraction of the whole area), as tmux's resize-pane:
+// the right (bottom) border if it has one, else the left (top) one.
+export function nudge(n: Node, tab: string, dir: Dir, step = 0.03): Node {
+  const { leaves, dividers } = rects(n)
+  const a = leaves.find((l) => l.tab === tab)
+  if (!a) return n
+  const horiz = dir === 'left' || dir === 'right'
+  const on = (d: Divider, edge: number) =>
+    horiz
+      ? d.dir === 'row' && Math.abs(d.x - edge) < 1e-6 && Math.min(d.y + d.h, a.y + a.h) - Math.max(d.y, a.y) > 1e-6
+      : d.dir === 'col' && Math.abs(d.y - edge) < 1e-6 && Math.min(d.x + d.w, a.x + a.w) - Math.max(d.x, a.x) > 1e-6
+  const d = dividers.find((d) => on(d, horiz ? a.x + a.w : a.y + a.h)) ?? dividers.find((d) => on(d, horiz ? a.x : a.y))
+  if (!d) return n
+  const sign = dir === 'right' || dir === 'down' ? 1 : -1
+  return resize(n, d.path, d.i, (sign * step) / (horiz ? d.extent.w : d.extent.h))
+}
 
 // The pane next to `from` in direction `dir`: touching that edge, with the most overlap, nearest the center on ties.
 export function neighbor(n: Node | null, from: string, dir: Dir): string | undefined {
