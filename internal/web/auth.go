@@ -1,0 +1,334 @@
+package web
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha1"
+	"crypto/subtle"
+	"encoding/base32"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/mahdiyari/jumpdeck/internal/store"
+	"github.com/mahdiyari/jumpdeck/internal/vault"
+)
+
+const (
+	cookieName   = "jd_session"
+	sessionTTL   = 7 * 24 * time.Hour
+	failWindow   = time.Minute
+	maxFailsIP   = 5
+	maxFailsAll  = 30
+	minPassword  = 8
+	totpStep     = 30
+	globalFailIP = "*"
+)
+
+func (s *Server) authed(r *http.Request) bool {
+	c, err := r.Cookie(cookieName)
+	if err != nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	exp, ok := s.sessions[c.Value]
+	return ok && time.Now().Before(exp)
+}
+
+func (s *Server) requireAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.authed(r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "not logged in"})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) startSession(w http.ResponseWriter, r *http.Request) {
+	b := make([]byte, 32)
+	rand.Read(b)
+	token := hex.EncodeToString(b)
+	now := time.Now()
+	s.mu.Lock()
+	for t, exp := range s.sessions {
+		if now.After(exp) {
+			delete(s.sessions, t)
+		}
+	}
+	s.sessions[token] = now.Add(sessionTTL)
+	s.mu.Unlock()
+	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: token, Path: "/", HttpOnly: true,
+		SameSite: http.SameSiteStrictMode, Secure: s.isHTTPS(r), MaxAge: int(sessionTTL.Seconds())})
+}
+
+func (s *Server) fromTrustedProxy(r *http.Request) bool {
+	host, _, _ := net.SplitHostPort(r.RemoteAddr)
+	ip := net.ParseIP(host)
+	return s.cfg.TrustedProxy != nil && ip != nil && s.cfg.TrustedProxy.Contains(ip)
+}
+
+func (s *Server) isHTTPS(r *http.Request) bool {
+	return r.TLS != nil || (s.fromTrustedProxy(r) && r.Header.Get("X-Forwarded-Proto") == "https")
+}
+
+// clientIP honours X-Forwarded-For only from JUMPDECK_TRUSTED_PROXY.
+func (s *Server) clientIP(r *http.Request) string {
+	host, _, _ := net.SplitHostPort(r.RemoteAddr)
+	if s.fromTrustedProxy(r) {
+		parts := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
+		for i := len(parts) - 1; i >= 0; i-- {
+			if ip := net.ParseIP(strings.TrimSpace(parts[i])); ip != nil && !s.cfg.TrustedProxy.Contains(ip) {
+				return ip.String()
+			}
+		}
+	}
+	return host
+}
+
+func (s *Server) limited(ip string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cut := time.Now().Add(-failWindow)
+	for _, k := range []string{ip, globalFailIP} {
+		f := s.fails[k]
+		for len(f) > 0 && f[0].Before(cut) {
+			f = f[1:]
+		}
+		if len(f) == 0 {
+			delete(s.fails, k)
+		} else {
+			s.fails[k] = f
+		}
+	}
+	return len(s.fails[ip]) >= maxFailsIP || len(s.fails[globalFailIP]) >= maxFailsAll
+}
+
+func (s *Server) fail(ip string) {
+	s.mu.Lock()
+	now := time.Now()
+	s.fails[ip] = append(s.fails[ip], now)
+	s.fails[globalFailIP] = append(s.fails[globalFailIP], now)
+	s.mu.Unlock()
+}
+
+// Unlock puts the DEK in memory, starts autostart tunnels on first unlock and
+// writes the optional key file for unattended restarts.
+func (s *Server) Unlock(dek []byte) {
+	if !s.v.Unlocked() {
+		s.v.Unlock(dek)
+		go s.tunnels.StartAutostart()
+	}
+	if kf := s.cfg.KeyFile; kf != "" {
+		if _, err := os.Stat(kf); errors.Is(err, os.ErrNotExist) {
+			if err := os.WriteFile(kf, dek, 0o600); err != nil {
+				slog.Error("write key file", "err", err)
+			}
+		}
+	}
+}
+
+func (s *Server) authState(w http.ResponseWriter, r *http.Request) error {
+	u, err := s.st.User()
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+	writeJSON(w, 200, map[string]bool{"setup": err == nil, "authed": err == nil && s.authed(r),
+		"totp": u.TOTPSecretEnc != nil})
+	return nil
+}
+
+type passwordBody struct {
+	Password string `json:"password"`
+	TOTP     string `json:"totp"`
+}
+
+func (s *Server) setup(w http.ResponseWriter, r *http.Request) error {
+	var b passwordBody
+	if err := readJSON(r, &b); err != nil {
+		return err
+	}
+	if len(b.Password) < minPassword {
+		return errf(400, "password must be at least %d characters", minPassword)
+	}
+	if _, err := s.st.User(); err == nil {
+		return errf(409, "already set up")
+	}
+	dek, wr := vault.Create(b.Password)
+	if err := s.st.CreateUser(store.User{KDFSalt: wr.Salt, WrappedDEK: wr.WrappedDEK, DEKCheck: wr.DEKCheck}); err != nil {
+		return errf(409, "already set up")
+	}
+	s.Unlock(dek)
+	s.startSession(w, r)
+	return ok(w)
+}
+
+func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
+	var b passwordBody
+	if err := readJSON(r, &b); err != nil {
+		return err
+	}
+	ip := s.clientIP(r)
+	if s.limited(ip) {
+		return errf(http.StatusTooManyRequests, "too many attempts")
+	}
+	u, err := s.st.User()
+	if errors.Is(err, store.ErrNotFound) {
+		return errf(400, "not set up")
+	} else if err != nil {
+		return err
+	}
+	dek, err := vault.Unwrap(b.Password, u.KDFSalt, u.WrappedDEK)
+	if err != nil {
+		s.fail(ip)
+		slog.Warn("login failed", "ip", ip)
+		return errf(401, "bad password")
+	}
+	if u.TOTPSecretEnc != nil {
+		secret, err := vault.Open(dek, u.TOTPSecretEnc)
+		if err != nil {
+			return err
+		}
+		if b.TOTP == "" || !s.totpOK(secret, b.TOTP) {
+			if b.TOTP != "" {
+				s.fail(ip)
+			}
+			writeJSON(w, 401, map[string]any{"error": "totp required", "totp": true})
+			return nil
+		}
+	}
+	s.Unlock(dek)
+	s.startSession(w, r)
+	return ok(w)
+}
+
+func (s *Server) logout(w http.ResponseWriter, r *http.Request) error {
+	if c, err := r.Cookie(cookieName); err == nil {
+		s.mu.Lock()
+		delete(s.sessions, c.Value)
+		s.mu.Unlock()
+	}
+	http.SetCookie(w, &http.Cookie{Name: cookieName, Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+	return ok(w)
+}
+
+func (s *Server) checkPassword(pw string) ([]byte, store.User, error) {
+	u, err := s.st.User()
+	if err != nil {
+		return nil, u, err
+	}
+	dek, err := vault.Unwrap(pw, u.KDFSalt, u.WrappedDEK)
+	if err != nil {
+		return nil, u, errf(401, "bad password")
+	}
+	return dek, u, nil
+}
+
+func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) error {
+	var b struct{ Old, New string }
+	if err := readJSON(r, &b); err != nil {
+		return err
+	}
+	if len(b.New) < minPassword {
+		return errf(400, "password must be at least %d characters", minPassword)
+	}
+	dek, _, err := s.checkPassword(b.Old)
+	if err != nil {
+		return err
+	}
+	wr := vault.Rewrap(b.New, dek)
+	if err := s.st.SetPassword(wr.Salt, wr.WrappedDEK); err != nil {
+		return err
+	}
+	return ok(w)
+}
+
+// --- TOTP (RFC 6238, SHA1, 6 digits, 30 s) ---
+
+func totpCode(secret []byte, counter int64) string {
+	var msg [8]byte
+	binary.BigEndian.PutUint64(msg[:], uint64(counter))
+	mac := hmac.New(sha1.New, secret)
+	mac.Write(msg[:])
+	sum := mac.Sum(nil)
+	off := sum[len(sum)-1] & 0xf
+	return fmt.Sprintf("%06d", (binary.BigEndian.Uint32(sum[off:])&0x7fffffff)%1_000_000)
+}
+
+// totpOK accepts ±1 step and refuses reuse of an already used step.
+func (s *Server) totpOK(secret []byte, code string) bool {
+	now := time.Now().Unix() / totpStep
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for c := now - 1; c <= now+1; c++ {
+		if c > s.totpLast && subtle.ConstantTimeCompare([]byte(code), []byte(totpCode(secret, c))) == 1 {
+			s.totpLast = c
+			return true
+		}
+	}
+	return false
+}
+
+var b32 = base32.StdEncoding.WithPadding(base32.NoPadding)
+
+func (s *Server) totpSetup(w http.ResponseWriter, r *http.Request) error {
+	secret := make([]byte, 20)
+	rand.Read(secret)
+	s.mu.Lock()
+	s.totpPending = secret
+	s.mu.Unlock()
+	enc := b32.EncodeToString(secret)
+	uri := "otpauth://totp/Jumpdeck?" + url.Values{"secret": {enc}, "issuer": {"Jumpdeck"}}.Encode()
+	writeJSON(w, 200, map[string]string{"secret": enc, "uri": uri})
+	return nil
+}
+
+func (s *Server) totpEnable(w http.ResponseWriter, r *http.Request) error {
+	var b struct{ Code string }
+	if err := readJSON(r, &b); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	secret := s.totpPending
+	s.mu.Unlock()
+	if secret == nil {
+		return errf(400, "start TOTP setup first")
+	}
+	if !s.totpOK(secret, strings.TrimSpace(b.Code)) {
+		return errf(400, "wrong code")
+	}
+	enc, err := s.v.Seal(secret)
+	if err != nil {
+		return err
+	}
+	if err := s.st.SetTOTP(enc); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.totpPending = nil
+	s.mu.Unlock()
+	return ok(w)
+}
+
+func (s *Server) totpDisable(w http.ResponseWriter, r *http.Request) error {
+	var b passwordBody
+	if err := readJSON(r, &b); err != nil {
+		return err
+	}
+	if _, _, err := s.checkPassword(b.Password); err != nil {
+		return err
+	}
+	if err := s.st.SetTOTP(nil); err != nil {
+		return err
+	}
+	return ok(w)
+}

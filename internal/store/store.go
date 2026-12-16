@@ -1,0 +1,377 @@
+// Package store is the SQLite persistence layer.
+package store
+
+import (
+	"database/sql"
+	"embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+//go:embed migrations/*.sql
+var migrations embed.FS
+
+var ErrNotFound = errors.New("not found")
+
+type Store struct{ db *sql.DB }
+
+func Open(dir string) (*Store, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	dsn := "file:" + filepath.Join(dir, "jumpdeck.db") +
+		"?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	s := &Store{db}
+	if err := s.migrate(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) Close() error { return s.db.Close() }
+
+func (s *Store) migrate() error {
+	names, err := migrations.ReadDir("migrations")
+	if err != nil {
+		return err
+	}
+	sort.Slice(names, func(i, j int) bool { return names[i].Name() < names[j].Name() })
+	var version int
+	if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		return err
+	}
+	for i := version; i < len(names); i++ {
+		q, err := migrations.ReadFile("migrations/" + names[i].Name())
+		if err != nil {
+			return err
+		}
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(string(q)); err != nil {
+			tx.Rollback()
+			return fmt.Errorf("migration %s: %w", names[i].Name(), err)
+		}
+		if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", i+1)); err != nil {
+			tx.Rollback()
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func notFound(err error) error {
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	return err
+}
+
+func affected(res sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// --- user ---
+
+type User struct {
+	KDFSalt, WrappedDEK, DEKCheck, TOTPSecretEnc []byte
+}
+
+// User returns ErrNotFound before first-run setup.
+func (s *Store) User() (User, error) {
+	var u User
+	err := s.db.QueryRow("SELECT kdf_salt, wrapped_dek, dek_check, totp_secret_enc FROM user WHERE id = 1").
+		Scan(&u.KDFSalt, &u.WrappedDEK, &u.DEKCheck, &u.TOTPSecretEnc)
+	return u, notFound(err)
+}
+
+// CreateUser fails if the user already exists.
+func (s *Store) CreateUser(u User) error {
+	_, err := s.db.Exec("INSERT INTO user (id, kdf_salt, wrapped_dek, dek_check) VALUES (1, ?, ?, ?)",
+		u.KDFSalt, u.WrappedDEK, u.DEKCheck)
+	return err
+}
+
+func (s *Store) SetPassword(salt, wrapped []byte) error {
+	return affected(s.db.Exec("UPDATE user SET kdf_salt = ?, wrapped_dek = ? WHERE id = 1", salt, wrapped))
+}
+
+func (s *Store) SetTOTP(enc []byte) error {
+	return affected(s.db.Exec("UPDATE user SET totp_secret_enc = ? WHERE id = 1", enc))
+}
+
+// --- credentials ---
+
+type Credential struct {
+	ID        int64  `json:"id"`
+	Name      string `json:"name"`
+	Kind      string `json:"kind"`
+	PublicKey string `json:"publicKey"`
+	SecretEnc []byte `json:"-"`
+}
+
+const credCols = "id, name, kind, public_key, secret_enc"
+
+func scanCred(sc interface{ Scan(...any) error }) (Credential, error) {
+	var c Credential
+	err := sc.Scan(&c.ID, &c.Name, &c.Kind, &c.PublicKey, &c.SecretEnc)
+	return c, err
+}
+
+func (s *Store) Credentials() ([]Credential, error) {
+	rows, err := s.db.Query("SELECT " + credCols + " FROM credentials ORDER BY name")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Credential{}
+	for rows.Next() {
+		c, err := scanCred(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) Credential(id int64) (Credential, error) {
+	c, err := scanCred(s.db.QueryRow("SELECT "+credCols+" FROM credentials WHERE id = ?", id))
+	return c, notFound(err)
+}
+
+func (s *Store) SaveCredential(c *Credential) error {
+	if c.ID == 0 {
+		res, err := s.db.Exec("INSERT INTO credentials (name, kind, public_key, secret_enc) VALUES (?, ?, ?, ?)",
+			c.Name, c.Kind, c.PublicKey, c.SecretEnc)
+		if err != nil {
+			return err
+		}
+		c.ID, err = res.LastInsertId()
+		return err
+	}
+	return affected(s.db.Exec("UPDATE credentials SET name = ?, kind = ?, public_key = ?, secret_enc = ? WHERE id = ?",
+		c.Name, c.Kind, c.PublicKey, c.SecretEnc, c.ID))
+}
+
+var ErrInUse = errors.New("in use")
+
+func (s *Store) DeleteCredential(id int64) error {
+	var n int
+	if err := s.db.QueryRow("SELECT count(*) FROM hosts WHERE credential_id = ?", id).Scan(&n); err != nil {
+		return err
+	}
+	if n > 0 {
+		return ErrInUse
+	}
+	return affected(s.db.Exec("DELETE FROM credentials WHERE id = ?", id))
+}
+
+// --- hosts ---
+
+type Host struct {
+	ID             int64    `json:"id"`
+	Name           string   `json:"name"`
+	Hostname       string   `json:"hostname"`
+	Port           int      `json:"port"`
+	Username       string   `json:"username"`
+	Auth           string   `json:"auth"`
+	CredentialID   *int64   `json:"credentialId"`
+	JumpHostID     *int64   `json:"jumpHostId"`
+	Group          string   `json:"group"`
+	Tags           []string `json:"tags"`
+	Sort           int      `json:"sort"`
+	MetricsEnabled bool     `json:"metricsEnabled"`
+}
+
+const hostCols = "id, name, hostname, port, username, auth, credential_id, jump_host_id, group_name, tags, sort, metrics_enabled"
+
+func scanHost(sc interface{ Scan(...any) error }) (Host, error) {
+	var h Host
+	var tags string
+	err := sc.Scan(&h.ID, &h.Name, &h.Hostname, &h.Port, &h.Username, &h.Auth, &h.CredentialID,
+		&h.JumpHostID, &h.Group, &tags, &h.Sort, &h.MetricsEnabled)
+	if err == nil {
+		err = json.Unmarshal([]byte(tags), &h.Tags)
+	}
+	return h, err
+}
+
+func (s *Store) Hosts() ([]Host, error) {
+	rows, err := s.db.Query("SELECT " + hostCols + " FROM hosts ORDER BY group_name, sort, name")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Host{}
+	for rows.Next() {
+		h, err := scanHost(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, h)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) Host(id int64) (Host, error) {
+	h, err := scanHost(s.db.QueryRow("SELECT "+hostCols+" FROM hosts WHERE id = ?", id))
+	return h, notFound(err)
+}
+
+func (s *Store) SaveHost(h *Host) error {
+	if h.Tags == nil {
+		h.Tags = []string{}
+	}
+	tags, _ := json.Marshal(h.Tags)
+	args := []any{h.Name, h.Hostname, h.Port, h.Username, h.Auth, h.CredentialID, h.JumpHostID,
+		h.Group, string(tags), h.Sort, h.MetricsEnabled}
+	if h.ID == 0 {
+		res, err := s.db.Exec(`INSERT INTO hosts (name, hostname, port, username, auth, credential_id,
+			jump_host_id, group_name, tags, sort, metrics_enabled) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, args...)
+		if err != nil {
+			return err
+		}
+		h.ID, err = res.LastInsertId()
+		return err
+	}
+	return affected(s.db.Exec(`UPDATE hosts SET name = ?, hostname = ?, port = ?, username = ?, auth = ?,
+		credential_id = ?, jump_host_id = ?, group_name = ?, tags = ?, sort = ?, metrics_enabled = ?
+		WHERE id = ?`, append(args, h.ID)...))
+}
+
+func (s *Store) DeleteHost(id int64) error {
+	return affected(s.db.Exec("DELETE FROM hosts WHERE id = ?", id))
+}
+
+// --- known hosts ---
+
+type KnownHost struct {
+	Host        string `json:"host"`
+	Port        int    `json:"port"`
+	KeyType     string `json:"keyType"`
+	KeyB64      string `json:"-"`
+	Fingerprint string `json:"fingerprint"`
+	FirstSeen   int64  `json:"firstSeen"`
+}
+
+func (s *Store) KnownHosts() ([]KnownHost, error) {
+	rows, err := s.db.Query("SELECT host, port, key_type, key_b64, fingerprint_sha256, first_seen FROM known_hosts ORDER BY host, port")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []KnownHost{}
+	for rows.Next() {
+		var k KnownHost
+		if err := rows.Scan(&k.Host, &k.Port, &k.KeyType, &k.KeyB64, &k.Fingerprint, &k.FirstSeen); err != nil {
+			return nil, err
+		}
+		out = append(out, k)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) KnownHost(host string, port int) (KnownHost, error) {
+	k := KnownHost{Host: host, Port: port}
+	err := s.db.QueryRow("SELECT key_type, key_b64, fingerprint_sha256, first_seen FROM known_hosts WHERE host = ? AND port = ?",
+		host, port).Scan(&k.KeyType, &k.KeyB64, &k.Fingerprint, &k.FirstSeen)
+	return k, notFound(err)
+}
+
+// AddKnownHost never replaces an existing key: a changed key must be deleted explicitly first.
+func (s *Store) AddKnownHost(k KnownHost) error {
+	_, err := s.db.Exec(`INSERT INTO known_hosts (host, port, key_type, key_b64, fingerprint_sha256, first_seen)
+		VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (host, port) DO NOTHING`,
+		k.Host, k.Port, k.KeyType, k.KeyB64, k.Fingerprint, time.Now().Unix())
+	return err
+}
+
+func (s *Store) DeleteKnownHost(host string, port int) error {
+	return affected(s.db.Exec("DELETE FROM known_hosts WHERE host = ? AND port = ?", host, port))
+}
+
+// --- tunnels ---
+
+type Tunnel struct {
+	ID        int64  `json:"id"`
+	HostID    int64  `json:"hostId"`
+	Kind      string `json:"kind"`
+	BindAddr  string `json:"bindAddr"`
+	BindPort  int    `json:"bindPort"`
+	DestHost  string `json:"destHost"`
+	DestPort  int    `json:"destPort"`
+	Autostart bool   `json:"autostart"`
+}
+
+const tunnelCols = "id, host_id, kind, bind_addr, bind_port, dest_host, dest_port, autostart"
+
+func scanTunnel(sc interface{ Scan(...any) error }) (Tunnel, error) {
+	var t Tunnel
+	err := sc.Scan(&t.ID, &t.HostID, &t.Kind, &t.BindAddr, &t.BindPort, &t.DestHost, &t.DestPort, &t.Autostart)
+	return t, err
+}
+
+func (s *Store) Tunnels() ([]Tunnel, error) {
+	rows, err := s.db.Query("SELECT " + tunnelCols + " FROM tunnels ORDER BY id")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Tunnel{}
+	for rows.Next() {
+		t, err := scanTunnel(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) Tunnel(id int64) (Tunnel, error) {
+	t, err := scanTunnel(s.db.QueryRow("SELECT "+tunnelCols+" FROM tunnels WHERE id = ?", id))
+	return t, notFound(err)
+}
+
+func (s *Store) SaveTunnel(t *Tunnel) error {
+	args := []any{t.HostID, t.Kind, t.BindAddr, t.BindPort, t.DestHost, t.DestPort, t.Autostart}
+	if t.ID == 0 {
+		res, err := s.db.Exec(`INSERT INTO tunnels (host_id, kind, bind_addr, bind_port, dest_host, dest_port, autostart)
+			VALUES (?, ?, ?, ?, ?, ?, ?)`, args...)
+		if err != nil {
+			return err
+		}
+		t.ID, err = res.LastInsertId()
+		return err
+	}
+	return affected(s.db.Exec(`UPDATE tunnels SET host_id = ?, kind = ?, bind_addr = ?, bind_port = ?,
+		dest_host = ?, dest_port = ?, autostart = ? WHERE id = ?`, append(args, t.ID)...))
+}
+
+func (s *Store) DeleteTunnel(id int64) error {
+	return affected(s.db.Exec("DELETE FROM tunnels WHERE id = ?", id))
+}

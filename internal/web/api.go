@@ -1,0 +1,452 @@
+package web
+
+import (
+	"crypto/ed25519"
+	"encoding/pem"
+	"errors"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"golang.org/x/crypto/ssh"
+
+	"github.com/mahdiyari/jumpdeck/internal/sshpool"
+	"github.com/mahdiyari/jumpdeck/internal/store"
+)
+
+// --- credentials ---
+
+func (s *Server) listCredentials(w http.ResponseWriter, r *http.Request) error {
+	cs, err := s.st.Credentials()
+	if err != nil {
+		return err
+	}
+	writeJSON(w, 200, cs)
+	return nil
+}
+
+func (s *Server) saveCredential(w http.ResponseWriter, r *http.Request) error {
+	var b struct{ Name, Kind, Secret, Passphrase string }
+	if err := readJSON(r, &b); err != nil {
+		return err
+	}
+	var c store.Credential
+	if r.Method == http.MethodPut {
+		id, err := pathID(r)
+		if err != nil {
+			return err
+		}
+		if c, err = s.st.Credential(id); err != nil {
+			return err
+		}
+	} else if b.Secret == "" {
+		return errf(400, "secret required")
+	}
+	if c.Name = strings.TrimSpace(b.Name); c.Name == "" {
+		return errf(400, "name required")
+	}
+	if b.Kind != "" {
+		c.Kind = b.Kind
+	}
+	if b.Secret != "" {
+		secret, pub := []byte(b.Secret), ""
+		switch c.Kind {
+		case "key":
+			var err error
+			if secret, pub, err = normalizeKey(secret, b.Passphrase); err != nil {
+				return err
+			}
+		case "password":
+		default:
+			return errf(400, "kind must be key or password")
+		}
+		enc, err := s.v.Seal(secret)
+		if err != nil {
+			return err
+		}
+		c.SecretEnc, c.PublicKey = enc, pub
+	}
+	if err := s.st.SaveCredential(&c); err != nil {
+		return err
+	}
+	writeJSON(w, 200, c)
+	return nil
+}
+
+// normalizeKey decrypts a passphrase-protected key once so it can be stored sealed
+// without its passphrase, and returns the authorized_keys line.
+func normalizeKey(pemBytes []byte, passphrase string) ([]byte, string, error) {
+	signer, err := ssh.ParsePrivateKey(pemBytes)
+	var missing *ssh.PassphraseMissingError
+	if errors.As(err, &missing) {
+		if passphrase == "" {
+			return nil, "", errf(400, "passphrase required")
+		}
+		raw, err := ssh.ParseRawPrivateKeyWithPassphrase(pemBytes, []byte(passphrase))
+		if err != nil {
+			return nil, "", errf(400, "key: %v", err)
+		}
+		if p, ok := raw.(*ed25519.PrivateKey); ok {
+			raw = *p
+		}
+		block, err := ssh.MarshalPrivateKey(raw, "")
+		if err != nil {
+			return nil, "", errf(400, "key: %v", err)
+		}
+		pemBytes = pem.EncodeToMemory(block)
+		if signer, err = ssh.ParsePrivateKey(pemBytes); err != nil {
+			return nil, "", errf(400, "key: %v", err)
+		}
+	} else if err != nil {
+		return nil, "", errf(400, "key: %v", err)
+	}
+	return pemBytes, strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey()))), nil
+}
+
+func (s *Server) deleteCredential(w http.ResponseWriter, r *http.Request) error {
+	id, err := pathID(r)
+	if err != nil {
+		return err
+	}
+	if err := s.st.DeleteCredential(id); err != nil {
+		return err
+	}
+	return ok(w)
+}
+
+// --- hosts ---
+
+type hostView struct {
+	store.Host
+	State string `json:"state"`
+	Reach string `json:"reach"`
+}
+
+func (s *Server) view(h store.Host) hostView {
+	v := hostView{Host: h, State: s.pool.State(h.ID), Reach: s.metrics.Reach(h.ID)}
+	if v.State == "connected" {
+		v.Reach = "up"
+	}
+	return v
+}
+
+func (s *Server) listHosts(w http.ResponseWriter, r *http.Request) error {
+	hs, err := s.st.Hosts()
+	if err != nil {
+		return err
+	}
+	out := make([]hostView, len(hs))
+	for i, h := range hs {
+		out[i] = s.view(h)
+	}
+	writeJSON(w, 200, out)
+	return nil
+}
+
+func (s *Server) saveHost(w http.ResponseWriter, r *http.Request) error {
+	var h store.Host
+	if err := readJSON(r, &h); err != nil {
+		return err
+	}
+	h.ID = 0
+	if r.Method == http.MethodPut {
+		id, err := pathID(r)
+		if err != nil {
+			return err
+		}
+		if _, err := s.st.Host(id); err != nil {
+			return err
+		}
+		h.ID = id
+	}
+	h.Name, h.Hostname, h.Username = strings.TrimSpace(h.Name), strings.TrimSpace(h.Hostname), strings.TrimSpace(h.Username)
+	if h.Hostname == "" || h.Username == "" {
+		return errf(400, "hostname and username required")
+	}
+	if h.Name == "" {
+		h.Name = h.Hostname
+	}
+	if h.Port == 0 {
+		h.Port = 22
+	}
+	if h.Port < 1 || h.Port > 65535 {
+		return errf(400, "bad port")
+	}
+	switch h.Auth {
+	case "agent":
+		h.CredentialID = nil
+	case "credential":
+		if h.CredentialID == nil {
+			return errf(400, "choose a credential")
+		}
+		if _, err := s.st.Credential(*h.CredentialID); err != nil {
+			return errf(400, "unknown credential")
+		}
+	default:
+		return errf(400, "auth must be agent or credential")
+	}
+	if h.JumpHostID != nil {
+		if *h.JumpHostID == h.ID {
+			return errf(400, "a host cannot be its own jump host")
+		}
+		if _, err := s.st.Host(*h.JumpHostID); err != nil {
+			return errf(400, "unknown jump host")
+		}
+	}
+	tags := h.Tags[:0]
+	for _, t := range h.Tags {
+		if t = strings.TrimSpace(t); t != "" {
+			tags = append(tags, t)
+		}
+	}
+	h.Tags = tags
+	h.Group = strings.TrimSpace(h.Group)
+	if err := s.st.SaveHost(&h); err != nil {
+		return err
+	}
+	writeJSON(w, 200, s.view(h))
+	return nil
+}
+
+func (s *Server) deleteHost(w http.ResponseWriter, r *http.Request) error {
+	id, err := pathID(r)
+	if err != nil {
+		return err
+	}
+	ts, err := s.st.Tunnels()
+	if err != nil {
+		return err
+	}
+	for _, t := range ts {
+		if t.HostID == id {
+			s.tunnels.Stop(t.ID)
+		}
+	}
+	s.terms.CloseHost(id)
+	if err := s.st.DeleteHost(id); err != nil {
+		return err
+	}
+	s.pool.Close(id)
+	return ok(w)
+}
+
+func (s *Server) connectHost(w http.ResponseWriter, r *http.Request) error {
+	id, err := pathID(r)
+	if err != nil {
+		return err
+	}
+	_, release, err := s.pool.Get(r.Context(), id)
+	if err != nil {
+		return upstream(err)
+	}
+	release()
+	return ok(w)
+}
+
+// --- known hosts ---
+
+func (s *Server) listKnownHosts(w http.ResponseWriter, r *http.Request) error {
+	ks, err := s.st.KnownHosts()
+	if err != nil {
+		return err
+	}
+	writeJSON(w, 200, ks)
+	return nil
+}
+
+func (s *Server) trustKnownHost(w http.ResponseWriter, r *http.Request) error {
+	var b struct {
+		Host    string `json:"host"`
+		Port    int    `json:"port"`
+		KeyType string `json:"keyType"`
+		Key     string `json:"key"`
+	}
+	if err := readJSON(r, &b); err != nil {
+		return err
+	}
+	if b.Host == "" || b.Port == 0 || b.Key == "" {
+		return errf(400, "host, port and key required")
+	}
+	if err := s.pool.Trust(b.Host, b.Port, b.KeyType, b.Key); err != nil {
+		var hk *sshpool.HostKeyError
+		if errors.As(err, &hk) {
+			return err
+		}
+		return errf(400, "%v", err)
+	}
+	return ok(w)
+}
+
+func (s *Server) deleteKnownHost(w http.ResponseWriter, r *http.Request) error {
+	port, err := strconv.Atoi(r.URL.Query().Get("port"))
+	if err != nil {
+		return errf(400, "bad port")
+	}
+	if err := s.st.DeleteKnownHost(r.URL.Query().Get("host"), port); err != nil {
+		return err
+	}
+	return ok(w)
+}
+
+// --- terminal sessions ---
+
+func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) error {
+	writeJSON(w, 200, s.terms.List())
+	return nil
+}
+
+func (s *Server) createSession(w http.ResponseWriter, r *http.Request) error {
+	var b struct {
+		HostID     int64 `json:"hostId"`
+		Cols, Rows int
+		Cwd        string
+	}
+	if err := readJSON(r, &b); err != nil {
+		return err
+	}
+	h, err := s.st.Host(b.HostID)
+	if err != nil {
+		return err
+	}
+	info, err := s.terms.Create(r.Context(), h.ID, h.Name, b.Cols, b.Rows, b.Cwd)
+	if err != nil {
+		return upstream(err)
+	}
+	writeJSON(w, 200, info)
+	return nil
+}
+
+func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request) error {
+	if !s.terms.Close(r.PathValue("id")) {
+		return store.ErrNotFound
+	}
+	return ok(w)
+}
+
+// --- tunnels ---
+
+type tunnelView struct {
+	store.Tunnel
+	Status string `json:"status"`
+	Reason string `json:"reason"`
+}
+
+func (s *Server) tview(t store.Tunnel) tunnelView {
+	st, reason := s.tunnels.Status(t.ID)
+	return tunnelView{t, st, reason}
+}
+
+func (s *Server) listTunnels(w http.ResponseWriter, r *http.Request) error {
+	ts, err := s.st.Tunnels()
+	if err != nil {
+		return err
+	}
+	out := make([]tunnelView, len(ts))
+	for i, t := range ts {
+		out[i] = s.tview(t)
+	}
+	writeJSON(w, 200, out)
+	return nil
+}
+
+func (s *Server) saveTunnel(w http.ResponseWriter, r *http.Request) error {
+	var t store.Tunnel
+	if err := readJSON(r, &t); err != nil {
+		return err
+	}
+	t.ID = 0
+	wasRunning := false
+	if r.Method == http.MethodPut {
+		id, err := pathID(r)
+		if err != nil {
+			return err
+		}
+		if _, err := s.st.Tunnel(id); err != nil {
+			return err
+		}
+		t.ID = id
+		st, _ := s.tunnels.Status(id)
+		wasRunning = st != "stopped"
+	}
+	if _, err := s.st.Host(t.HostID); err != nil {
+		return errf(400, "unknown host")
+	}
+	if t.BindAddr = strings.TrimSpace(t.BindAddr); t.BindAddr == "" {
+		t.BindAddr = "127.0.0.1"
+	}
+	if t.BindPort < 1 || t.BindPort > 65535 {
+		return errf(400, "bad bind port")
+	}
+	switch t.Kind {
+	case "L", "R":
+		if t.DestHost = strings.TrimSpace(t.DestHost); t.DestHost == "" || t.DestPort < 1 || t.DestPort > 65535 {
+			return errf(400, "destination host and port required")
+		}
+	case "D":
+		t.DestHost, t.DestPort = "", 0
+	default:
+		return errf(400, "kind must be L, R or D")
+	}
+	if wasRunning {
+		s.tunnels.Stop(t.ID)
+	}
+	if err := s.st.SaveTunnel(&t); err != nil {
+		return err
+	}
+	if wasRunning {
+		s.tunnels.Start(t.ID)
+	}
+	writeJSON(w, 200, s.tview(t))
+	return nil
+}
+
+func (s *Server) deleteTunnel(w http.ResponseWriter, r *http.Request) error {
+	id, err := pathID(r)
+	if err != nil {
+		return err
+	}
+	s.tunnels.Stop(id)
+	if err := s.st.DeleteTunnel(id); err != nil {
+		return err
+	}
+	return ok(w)
+}
+
+func (s *Server) startTunnel(w http.ResponseWriter, r *http.Request) error {
+	id, err := pathID(r)
+	if err != nil {
+		return err
+	}
+	if !s.v.Unlocked() {
+		return errf(http.StatusLocked, "vault locked")
+	}
+	if err := s.tunnels.Start(id); err != nil {
+		return err
+	}
+	return ok(w)
+}
+
+func (s *Server) stopTunnel(w http.ResponseWriter, r *http.Request) error {
+	id, err := pathID(r)
+	if err != nil {
+		return err
+	}
+	s.tunnels.Stop(id)
+	return ok(w)
+}
+
+// --- metrics ---
+
+func (s *Server) allMetrics(w http.ResponseWriter, r *http.Request) error {
+	writeJSON(w, 200, s.metrics.All(60))
+	return nil
+}
+
+func (s *Server) hostMetrics(w http.ResponseWriter, r *http.Request) error {
+	id, err := pathID(r)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, 200, s.metrics.Get(id, 0))
+	return nil
+}

@@ -1,0 +1,239 @@
+// Package web is the HTTP API, auth and the embedded SPA.
+package web
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"path"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/mahdiyari/jumpdeck/internal/metrics"
+	"github.com/mahdiyari/jumpdeck/internal/sshpool"
+	"github.com/mahdiyari/jumpdeck/internal/store"
+	"github.com/mahdiyari/jumpdeck/internal/term"
+	"github.com/mahdiyari/jumpdeck/internal/tunnel"
+	"github.com/mahdiyari/jumpdeck/internal/vault"
+)
+
+type Config struct {
+	KeyFile      string
+	TrustedProxy *net.IPNet
+	SPA          fs.FS
+}
+
+type Server struct {
+	cfg     Config
+	st      *store.Store
+	v       *vault.Vault
+	pool    *sshpool.Pool
+	terms   *term.Manager
+	tunnels *tunnel.Supervisor
+	metrics *metrics.Poller
+
+	mu          sync.Mutex
+	sessions    map[string]time.Time // auth token -> expiry
+	fails       map[string][]time.Time
+	totpPending []byte
+	totpLast    int64
+}
+
+func New(cfg Config, st *store.Store, v *vault.Vault, pool *sshpool.Pool, terms *term.Manager,
+	tunnels *tunnel.Supervisor, met *metrics.Poller) *Server {
+	return &Server{cfg: cfg, st: st, v: v, pool: pool, terms: terms, tunnels: tunnels, metrics: met,
+		sessions: map[string]time.Time{}, fails: map[string][]time.Time{}}
+}
+
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	open := func(p string, fn handlerFunc) { mux.Handle(p, s.h(fn)) }
+	authed := func(p string, fn handlerFunc) { mux.Handle(p, s.requireAuth(s.h(fn))) }
+
+	open("GET /api/auth/state", s.authState)
+	open("POST /api/auth/setup", s.setup)
+	open("POST /api/auth/login", s.login)
+	open("POST /api/auth/logout", s.logout)
+	authed("POST /api/auth/password", s.changePassword)
+	authed("POST /api/auth/totp/setup", s.totpSetup)
+	authed("POST /api/auth/totp/enable", s.totpEnable)
+	authed("POST /api/auth/totp/disable", s.totpDisable)
+
+	authed("GET /api/credentials", s.listCredentials)
+	authed("POST /api/credentials", s.saveCredential)
+	authed("PUT /api/credentials/{id}", s.saveCredential)
+	authed("DELETE /api/credentials/{id}", s.deleteCredential)
+
+	authed("GET /api/hosts", s.listHosts)
+	authed("POST /api/hosts", s.saveHost)
+	authed("PUT /api/hosts/{id}", s.saveHost)
+	authed("DELETE /api/hosts/{id}", s.deleteHost)
+	authed("POST /api/hosts/{id}/connect", s.connectHost)
+	authed("GET /api/hosts/{id}/metrics", s.hostMetrics)
+
+	authed("GET /api/hosts/{id}/fs", s.fsList)
+	authed("GET /api/hosts/{id}/fs/download", s.fsDownload)
+	authed("POST /api/hosts/{id}/fs/upload", s.fsUpload)
+	authed("POST /api/hosts/{id}/fs/mkdir", s.fsMkdir)
+	authed("POST /api/hosts/{id}/fs/rename", s.fsRename)
+	authed("POST /api/hosts/{id}/fs/delete", s.fsDelete)
+	authed("POST /api/hosts/{id}/fs/chmod", s.fsChmod)
+
+	authed("GET /api/known_hosts", s.listKnownHosts)
+	authed("POST /api/known_hosts", s.trustKnownHost)
+	authed("DELETE /api/known_hosts", s.deleteKnownHost)
+
+	authed("GET /api/sessions", s.listSessions)
+	authed("POST /api/sessions", s.createSession)
+	authed("DELETE /api/sessions/{id}", s.deleteSession)
+	mux.Handle("GET /ws/sessions/{id}", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.terms.ServeWS(w, r, r.PathValue("id"))
+	})))
+
+	authed("GET /api/tunnels", s.listTunnels)
+	authed("POST /api/tunnels", s.saveTunnel)
+	authed("PUT /api/tunnels/{id}", s.saveTunnel)
+	authed("DELETE /api/tunnels/{id}", s.deleteTunnel)
+	authed("POST /api/tunnels/{id}/start", s.startTunnel)
+	authed("POST /api/tunnels/{id}/stop", s.stopTunnel)
+
+	authed("GET /api/metrics", s.allMetrics)
+
+	open("/api/", func(http.ResponseWriter, *http.Request) error { return errf(404, "no such endpoint") })
+	mux.Handle("/", spa(s.cfg.SPA))
+	return securityHeaders(sameOrigin(mux))
+}
+
+// --- plumbing ---
+
+type handlerFunc func(http.ResponseWriter, *http.Request) error
+
+type httpError struct {
+	code int
+	msg  string
+}
+
+func (e httpError) Error() string { return e.msg }
+
+func errf(code int, format string, a ...any) error { return httpError{code, fmt.Sprintf(format, a...)} }
+
+// upstream marks SSH/SFTP connection failures as 502 while keeping host-key and lock errors.
+func upstream(err error) error {
+	var hk *sshpool.HostKeyError
+	if err == nil || errors.As(err, &hk) || errors.Is(err, vault.ErrLocked) {
+		return err
+	}
+	return errf(http.StatusBadGateway, "%v", err)
+}
+
+func (s *Server) h(fn handlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := fn(w, r); err != nil {
+			writeErr(w, r, err)
+		}
+	})
+}
+
+func writeErr(w http.ResponseWriter, r *http.Request, err error) {
+	var he httpError
+	var hk *sshpool.HostKeyError
+	switch {
+	case errors.As(err, &hk):
+		writeJSON(w, http.StatusConflict, struct {
+			Error string `json:"error"`
+			*sshpool.HostKeyError
+		}{"hostkey", hk})
+	case errors.As(err, &he):
+		writeJSON(w, he.code, map[string]string{"error": he.msg})
+	case errors.Is(err, store.ErrNotFound), errors.Is(err, fs.ErrNotExist):
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+	case errors.Is(err, fs.ErrPermission):
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "permission denied"})
+	case errors.Is(err, vault.ErrLocked):
+		writeJSON(w, http.StatusLocked, map[string]string{"error": "vault locked"})
+	case errors.Is(err, store.ErrInUse):
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "still in use by a host"})
+	default:
+		slog.Error("request failed", "method", r.Method, "path", r.URL.Path, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(v)
+}
+
+func ok(w http.ResponseWriter) error {
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func readJSON(r *http.Request, v any) error {
+	if err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20)).Decode(v); err != nil {
+		return errf(http.StatusBadRequest, "bad request body: %v", err)
+	}
+	return nil
+}
+
+func pathID(r *http.Request) (int64, error) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		return 0, errf(http.StatusBadRequest, "bad id")
+	}
+	return id, nil
+}
+
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "+
+			"connect-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("X-Frame-Options", "DENY")
+		next.ServeHTTP(w, r)
+	})
+}
+
+// sameOrigin rejects cross-site state-changing requests (defense in depth next to SameSite=Strict).
+func sameOrigin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			if o := r.Header.Get("Origin"); o != "" {
+				if u, err := url.Parse(o); err != nil || u.Host != r.Host {
+					writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin request"})
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func spa(fsys fs.FS) http.Handler {
+	files := http.FileServerFS(fsys)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
+		if strings.HasPrefix(p, "assets/") {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		} else if _, err := fs.Stat(fsys, p); p == "" || err != nil {
+			r2 := *r
+			u := *r.URL
+			u.Path = "/"
+			r2.URL = &u
+			w.Header().Set("Cache-Control", "no-cache")
+			files.ServeHTTP(w, &r2)
+			return
+		}
+		files.ServeHTTP(w, r)
+	})
+}

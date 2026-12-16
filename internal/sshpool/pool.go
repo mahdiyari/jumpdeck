@@ -1,0 +1,405 @@
+// Package sshpool keeps one multiplexed SSH connection per host.
+package sshpool
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"os"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/pkg/sftp"
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
+
+	"github.com/mahdiyari/jumpdeck/internal/store"
+	"github.com/mahdiyari/jumpdeck/internal/vault"
+)
+
+const (
+	keepaliveEvery = 15 * time.Second
+	idleClose      = 5 * time.Minute
+	dialTimeout    = 20 * time.Second
+	maxJumpDepth   = 5
+)
+
+// HostKeyError is returned when a host key is unknown or differs from the trusted one.
+type HostKeyError struct {
+	Kind             string `json:"kind"` // "unknown" | "changed"
+	Host             string `json:"host"`
+	Port             int    `json:"port"`
+	KeyType          string `json:"keyType"`
+	Key              string `json:"key"`
+	Fingerprint      string `json:"fingerprint"`
+	KnownFingerprint string `json:"knownFingerprint,omitempty"`
+}
+
+func (e *HostKeyError) Error() string {
+	return fmt.Sprintf("host key %s for %s:%d (%s)", e.Kind, e.Host, e.Port, e.Fingerprint)
+}
+
+type Pool struct {
+	st *store.Store
+	v  *vault.Vault
+
+	mu    sync.Mutex
+	conns map[int64]*conn
+}
+
+type conn struct {
+	ready  chan struct{} // closed once dialing finished
+	err    error
+	client *ssh.Client
+	refs   int
+	last   time.Time
+
+	sftpMu sync.Mutex
+	sftp   *sftp.Client
+}
+
+func New(st *store.Store, v *vault.Vault) *Pool {
+	p := &Pool{st: st, v: v, conns: map[int64]*conn{}}
+	go p.janitor()
+	return p
+}
+
+// Get returns a shared client for the host. Call release when done with it.
+func (p *Pool) Get(ctx context.Context, hostID int64) (*ssh.Client, func(), error) {
+	c, release, err := p.get(ctx, hostID)
+	if err != nil {
+		return nil, nil, err
+	}
+	return c.client, release, nil
+}
+
+// SFTP returns the host's shared SFTP client.
+func (p *Pool) SFTP(ctx context.Context, hostID int64) (*sftp.Client, func(), error) {
+	c, release, err := p.get(ctx, hostID)
+	if err != nil {
+		return nil, nil, err
+	}
+	c.sftpMu.Lock()
+	defer c.sftpMu.Unlock()
+	if c.sftp == nil {
+		c.sftp, err = sftp.NewClient(c.client, sftp.UseConcurrentWrites(true))
+		if err != nil {
+			release()
+			return nil, nil, fmt.Errorf("sftp: %w", err)
+		}
+	}
+	return c.sftp, release, nil
+}
+
+func (p *Pool) get(ctx context.Context, hostID int64) (*conn, func(), error) {
+	p.mu.Lock()
+	c := p.conns[hostID]
+	dialer := c == nil
+	if dialer {
+		c = &conn{ready: make(chan struct{})}
+		p.conns[hostID] = c
+	}
+	c.refs++
+	p.mu.Unlock()
+
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			p.mu.Lock()
+			c.refs--
+			c.last = time.Now()
+			p.mu.Unlock()
+		})
+	}
+
+	if dialer {
+		// Detached from the caller: other waiters share this dial.
+		dctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
+		client, err := p.dial(dctx, hostID)
+		cancel()
+		p.mu.Lock()
+		c.client, c.err, c.last = client, err, time.Now()
+		if err != nil {
+			delete(p.conns, hostID)
+		}
+		p.mu.Unlock()
+		close(c.ready)
+		if err == nil {
+			go p.watch(hostID, c)
+		}
+	}
+
+	select {
+	case <-c.ready:
+	case <-ctx.Done():
+		release()
+		return nil, nil, ctx.Err()
+	}
+	if c.err != nil {
+		release()
+		return nil, nil, c.err
+	}
+	return c, release, nil
+}
+
+func (p *Pool) watch(hostID int64, c *conn) {
+	done := make(chan struct{})
+	go func() {
+		t := time.NewTicker(keepaliveEvery)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+				ok := make(chan error, 1)
+				go func() { _, _, err := c.client.SendRequest("keepalive@openssh.com", true, nil); ok <- err }()
+				select {
+				case err := <-ok:
+					if err == nil {
+						continue
+					}
+				case <-time.After(10 * time.Second):
+				case <-done:
+					return
+				}
+				c.client.Close()
+				return
+			}
+		}
+	}()
+	c.client.Wait()
+	close(done)
+	p.mu.Lock()
+	if p.conns[hostID] == c {
+		delete(p.conns, hostID)
+	}
+	p.mu.Unlock()
+	c.sftpMu.Lock()
+	if c.sftp != nil {
+		c.sftp.Close()
+	}
+	c.sftpMu.Unlock()
+}
+
+func (p *Pool) janitor() {
+	for range time.Tick(30 * time.Second) {
+		p.mu.Lock()
+		for _, c := range p.conns {
+			if c.client != nil && c.refs == 0 && time.Since(c.last) > idleClose {
+				c.client.Close() // watch() removes it
+			}
+		}
+		p.mu.Unlock()
+	}
+}
+
+// State is the sidebar dot: disconnected | connecting | connected.
+func (p *Pool) State(hostID int64) string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	c := p.conns[hostID]
+	switch {
+	case c == nil:
+		return "disconnected"
+	case c.client == nil:
+		return "connecting"
+	default:
+		return "connected"
+	}
+}
+
+// Close drops the host's connection (e.g. host deleted).
+func (p *Pool) Close(hostID int64) {
+	p.mu.Lock()
+	c := p.conns[hostID]
+	p.mu.Unlock()
+	if c != nil {
+		<-c.ready
+		if c.client != nil {
+			c.client.Close()
+		}
+	}
+}
+
+func (p *Pool) dial(ctx context.Context, hostID int64) (*ssh.Client, error) {
+	h, err := p.st.Host(hostID)
+	if err != nil {
+		return nil, err
+	}
+	// A loop would make get() wait on its own in-flight dial.
+	for id, n := h.JumpHostID, 0; id != nil; n++ {
+		if *id == hostID || n >= maxJumpDepth {
+			return nil, errors.New("jump host chain loops or is too deep")
+		}
+		jh, err := p.st.Host(*id)
+		if err != nil {
+			return nil, fmt.Errorf("jump host: %w", err)
+		}
+		id = jh.JumpHostID
+	}
+	addr := net.JoinHostPort(h.Hostname, strconv.Itoa(h.Port))
+	cfg, cleanup, err := p.config(h)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+
+	var nc net.Conn
+	jumpRelease := func() {}
+	if h.JumpHostID != nil {
+		jc, rel, err := p.get(ctx, *h.JumpHostID)
+		if err != nil {
+			return nil, fmt.Errorf("jump host: %w", err)
+		}
+		if nc, err = jc.client.DialContext(ctx, "tcp", addr); err != nil {
+			rel()
+			return nil, fmt.Errorf("via jump host: %w", err)
+		}
+		jumpRelease = rel
+	} else {
+		var d net.Dialer
+		if nc, err = d.DialContext(ctx, "tcp", addr); err != nil {
+			return nil, err
+		}
+	}
+	if dl, ok := ctx.Deadline(); ok {
+		nc.SetDeadline(dl)
+	}
+	cc, chans, reqs, err := ssh.NewClientConn(nc, addr, cfg)
+	if err != nil {
+		nc.Close()
+		jumpRelease()
+		var hk *HostKeyError
+		if errors.As(err, &hk) {
+			return nil, hk
+		}
+		return nil, err
+	}
+	nc.SetDeadline(time.Time{})
+	client := ssh.NewClient(cc, chans, reqs)
+	go func() { client.Wait(); jumpRelease() }()
+	slog.Info("ssh connected", "host", h.Name, "addr", addr)
+	return client, nil
+}
+
+func (p *Pool) config(h store.Host) (*ssh.ClientConfig, func(), error) {
+	cfg := &ssh.ClientConfig{
+		User:            h.Username,
+		HostKeyCallback: p.hostKeyCallback(h.Hostname, h.Port),
+		Timeout:         dialTimeout,
+	}
+	if k, err := p.st.KnownHost(h.Hostname, h.Port); err == nil {
+		// Ask for the key type we trust, so a server with several keys stays consistent.
+		cfg.HostKeyAlgorithms = algosFor(k.KeyType)
+	}
+	cleanup := func() {}
+	switch h.Auth {
+	case "agent":
+		sock := os.Getenv("SSH_AUTH_SOCK")
+		if sock == "" {
+			return nil, nil, errors.New("ssh-agent auth selected but SSH_AUTH_SOCK is not set")
+		}
+		ac, err := net.Dial("unix", sock)
+		if err != nil {
+			return nil, nil, fmt.Errorf("ssh-agent: %w", err)
+		}
+		cleanup = func() { ac.Close() }
+		cfg.Auth = []ssh.AuthMethod{ssh.PublicKeysCallback(agent.NewClient(ac).Signers)}
+	case "credential":
+		if h.CredentialID == nil {
+			return nil, nil, errors.New("host has no credential")
+		}
+		cred, err := p.st.Credential(*h.CredentialID)
+		if err != nil {
+			return nil, nil, fmt.Errorf("credential: %w", err)
+		}
+		secret, err := p.v.Open(cred.SecretEnc)
+		if err != nil {
+			return nil, nil, err
+		}
+		if cred.Kind == "key" {
+			signer, err := ssh.ParsePrivateKey(secret)
+			if err != nil {
+				return nil, nil, fmt.Errorf("credential key: %w", err)
+			}
+			cfg.Auth = []ssh.AuthMethod{ssh.PublicKeys(signer)}
+		} else {
+			pw := string(secret)
+			cfg.Auth = []ssh.AuthMethod{
+				ssh.Password(pw),
+				ssh.KeyboardInteractive(func(_, _ string, qs []string, echos []bool) ([]string, error) {
+					ans := make([]string, len(qs))
+					for i := range qs {
+						if !echos[i] {
+							ans[i] = pw
+						}
+					}
+					return ans, nil
+				}),
+			}
+		}
+	default:
+		return nil, nil, fmt.Errorf("unknown auth %q", h.Auth)
+	}
+	return cfg, cleanup, nil
+}
+
+func algosFor(keyType string) []string {
+	if keyType == ssh.KeyAlgoRSA {
+		return []string{ssh.KeyAlgoRSASHA512, ssh.KeyAlgoRSASHA256, ssh.KeyAlgoRSA}
+	}
+	return []string{keyType}
+}
+
+func (p *Pool) hostKeyCallback(host string, port int) ssh.HostKeyCallback {
+	return func(_ string, _ net.Addr, key ssh.PublicKey) error {
+		e := &HostKeyError{
+			Host:        host,
+			Port:        port,
+			KeyType:     key.Type(),
+			Key:         base64.StdEncoding.EncodeToString(key.Marshal()),
+			Fingerprint: ssh.FingerprintSHA256(key),
+		}
+		k, err := p.st.KnownHost(host, port)
+		if errors.Is(err, store.ErrNotFound) {
+			e.Kind = "unknown"
+			return e
+		}
+		if err != nil {
+			return err
+		}
+		if k.KeyType != e.KeyType || subtle.ConstantTimeCompare([]byte(k.KeyB64), []byte(e.Key)) != 1 {
+			e.Kind = "changed"
+			e.KnownFingerprint = k.Fingerprint
+			return e
+		}
+		return nil
+	}
+}
+
+// Trust records a host key the user confirmed. It refuses to overwrite a different key.
+func (p *Pool) Trust(host string, port int, keyType, keyB64 string) error {
+	raw, err := base64.StdEncoding.DecodeString(keyB64)
+	if err != nil {
+		return err
+	}
+	key, err := ssh.ParsePublicKey(raw)
+	if err != nil {
+		return err
+	}
+	if key.Type() != keyType {
+		return errors.New("key type mismatch")
+	}
+	if k, err := p.st.KnownHost(host, port); err == nil && k.KeyB64 != keyB64 {
+		return &HostKeyError{Kind: "changed", Host: host, Port: port, KeyType: keyType, Key: keyB64,
+			Fingerprint: ssh.FingerprintSHA256(key), KnownFingerprint: k.Fingerprint}
+	}
+	return p.st.AddKnownHost(store.KnownHost{Host: host, Port: port, KeyType: keyType, KeyB64: keyB64,
+		Fingerprint: ssh.FingerprintSHA256(key)})
+}

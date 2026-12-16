@@ -1,0 +1,107 @@
+// Command jumpdeck is a self-hosted web workspace for your SSH servers.
+package main
+
+import (
+	"context"
+	"errors"
+	"io/fs"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/mahdiyari/jumpdeck/internal/metrics"
+	"github.com/mahdiyari/jumpdeck/internal/sshpool"
+	"github.com/mahdiyari/jumpdeck/internal/store"
+	"github.com/mahdiyari/jumpdeck/internal/term"
+	"github.com/mahdiyari/jumpdeck/internal/tunnel"
+	"github.com/mahdiyari/jumpdeck/internal/vault"
+	"github.com/mahdiyari/jumpdeck/internal/web"
+	spa "github.com/mahdiyari/jumpdeck/web"
+)
+
+func env(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
+}
+
+func main() {
+	if err := run(); err != nil {
+		slog.Error("fatal", "err", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	addr := env("JUMPDECK_ADDR", "127.0.0.1:8080")
+	cfg := web.Config{KeyFile: os.Getenv("JUMPDECK_KEY_FILE")}
+	if c := os.Getenv("JUMPDECK_TRUSTED_PROXY"); c != "" {
+		_, n, err := net.ParseCIDR(c)
+		if err != nil {
+			return err
+		}
+		cfg.TrustedProxy = n
+	}
+	dist, err := fs.Sub(spa.Dist, "dist")
+	if err != nil {
+		return err
+	}
+	cfg.SPA = dist
+
+	st, err := store.Open(env("JUMPDECK_DATA", "./data"))
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	v := &vault.Vault{}
+	pool := sshpool.New(st, v)
+	terms := term.NewManager(pool)
+	tunnels := tunnel.New(pool, st)
+	met := metrics.New(pool, st, v)
+	srv := web.New(cfg, st, v, pool, terms, tunnels, met)
+
+	if cfg.KeyFile != "" {
+		unlockFromKeyFile(st, srv, cfg.KeyFile)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go met.Run(ctx)
+
+	hs := &http.Server{Addr: addr, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	errc := make(chan error, 1)
+	go func() { errc <- hs.ListenAndServe() }()
+	slog.Info("jumpdeck listening", "addr", addr)
+	select {
+	case err := <-errc:
+		return err
+	case <-ctx.Done():
+	}
+	sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := hs.Shutdown(sctx); err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	return nil
+}
+
+func unlockFromKeyFile(st *store.Store, srv *web.Server, path string) {
+	dek, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		slog.Info("key file will be written at next login", "path", path)
+		return
+	}
+	u, uerr := st.User()
+	if err != nil || uerr != nil || !vault.Check(dek, u.DEKCheck) {
+		slog.Warn("key file present but does not unlock the vault", "path", path)
+		return
+	}
+	srv.Unlock(dek)
+	slog.Info("vault unlocked from key file")
+}
