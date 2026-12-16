@@ -1,7 +1,7 @@
 # jumpdeck
 The best SSH workspace
 
-Self-hosted, single-user web workspace for your own servers: host list, terminals that survive reloads, SFTP file browser, tunnels (L/R/SOCKS), live stats. See [PLAN.md](PLAN.md).
+Self-hosted, single-user web workspace for your own servers: host list, terminals that survive reloads, SFTP file browser, tunnels (L/R/SOCKS), live stats.
 
 ## Run
 
