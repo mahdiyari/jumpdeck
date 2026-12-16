@@ -1,0 +1,67 @@
+# Jumpdeck runs bash --rcfile with this file: behave like a login shell, then add shell integration.
+[ -r /etc/profile ] && . /etc/profile
+for __jd_f in ~/.bash_profile ~/.bash_login ~/.profile; do
+	if [ -r "$__jd_f" ]; then
+		. "$__jd_f"
+		break
+	fi
+done
+unset __jd_f
+
+# OSC 7 (cwd), OSC 133 (prompt/command marks), OSC 2 (title). Inside Jumpdeck's tmux (JUMPDECK_TMUX, set at
+# launch in place of TMUX), OSC 7/133 go through DCS passthrough because tmux would swallow them; titles
+# reach the browser via set-titles.
+if [[ -n $JUMPDECK_TMUX ]]; then
+	__jd_osc() { printf '\ePtmux;\e\e]%s\a\e\\' "$1"; }
+else
+	__jd_osc() { printf '\e]%s\a' "$1"; }
+fi
+unset JUMPDECK_TMUX
+
+__jd_url() {
+	local LC_ALL=C s=$1 c i
+	__jd_u=
+	for ((i = 0; i < ${#s}; i++)); do
+		c=${s:i:1}
+		case $c in
+		[a-zA-Z0-9/._~-]) __jd_u+=$c ;;
+		*)
+			printf -v c '%d' "'$c"
+			printf -v c '%%%02X' $((c & 255))
+			__jd_u+=$c
+			;;
+		esac
+	done
+}
+
+# First in PROMPT_COMMAND: sees the command's exit status.
+__jd_precmd() {
+	local ec=$?
+	[ -n "$__jd_ran" ] && __jd_osc "133;D;$ec"
+	__jd_ran=
+	return $ec
+}
+
+# Last in PROMPT_COMMAND: right before PS1 is drawn.
+__jd_postcmd() {
+	__jd_url "$PWD"
+	__jd_osc "7;file://$HOSTNAME$__jd_u"
+	printf '\e]2;%s\a' "$USER@${HOSTNAME%%.*}: ${PWD/#"$HOME"/\~}"
+	__jd_osc '133;A'
+	[[ $PS1 == *"$__jd_b"* ]] || PS1+=$__jd_b
+	__jd_armed=1
+}
+
+__jd_preexec() {
+	[ -n "$__jd_armed" ] || return
+	__jd_armed=
+	[ "$1" = __jd_precmd ] && return # empty command line: this is PROMPT_COMMAND starting
+	__jd_ran=1
+	__jd_osc '133;C'
+	printf '\e]2;%s\a' "$1"
+}
+
+__jd_b=$(__jd_osc '133;B')
+__jd_b="\[${__jd_b//\\/\\\\}\]"
+PROMPT_COMMAND="__jd_precmd${PROMPT_COMMAND:+;$PROMPT_COMMAND};__jd_postcmd"
+[ -z "$(trap -p DEBUG)" ] && trap '__jd_preexec "$BASH_COMMAND"' DEBUG

@@ -375,3 +375,40 @@ func (s *Store) SaveTunnel(t *Tunnel) error {
 func (s *Store) DeleteTunnel(id int64) error {
 	return affected(s.db.Exec("DELETE FROM tunnels WHERE id = ?", id))
 }
+
+// --- terminal sessions (tmux-backed, so they outlive Jumpdeck) ---
+
+type TermSession struct {
+	ID      string
+	HostID  int64
+	Title   string
+	Created int64
+}
+
+func (s *Store) TermSessions() ([]TermSession, error) {
+	rows, err := s.db.Query("SELECT id, host_id, title, created FROM term_sessions")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []TermSession
+	for rows.Next() {
+		var t TermSession
+		if err := rows.Scan(&t.ID, &t.HostID, &t.Title, &t.Created); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) AddTermSession(t TermSession) error {
+	_, err := s.db.Exec("INSERT INTO term_sessions (id, host_id, title, created) VALUES (?, ?, ?, ?)",
+		t.ID, t.HostID, t.Title, t.Created)
+	return err
+}
+
+func (s *Store) DeleteTermSession(id string) error {
+	_, err := s.db.Exec("DELETE FROM term_sessions WHERE id = ?", id)
+	return err
+}

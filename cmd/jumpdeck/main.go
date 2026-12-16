@@ -61,7 +61,10 @@ func run() error {
 
 	v := &vault.Vault{}
 	pool := sshpool.New(st, v)
-	terms := term.NewManager(pool)
+	terms, err := term.NewManager(pool, st)
+	if err != nil {
+		return err
+	}
 	tunnels := tunnel.New(pool, st)
 	met := metrics.New(pool, st, v)
 	srv := web.New(cfg, st, v, pool, terms, tunnels, met)
