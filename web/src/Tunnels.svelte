@@ -1,0 +1,141 @@
+<script lang="ts">
+  import { onMount } from 'svelte'
+  import Modal from './Modal.svelte'
+  import { ui, api, fail, hostName } from './state.svelte'
+
+  type Tunnel = {
+    id: number
+    hostId: number
+    kind: 'L' | 'R' | 'D'
+    bindAddr: string
+    bindPort: number
+    destHost: string
+    destPort: number
+    autostart: boolean
+    status: 'up' | 'retrying' | 'stopped'
+    reason: string
+  }
+  type Form = Omit<Tunnel, 'id' | 'status' | 'reason' | 'bindPort' | 'destPort'> & { id?: number; bindPort: number | null; destPort: number | null }
+
+  let { onclose }: { onclose: () => void } = $props()
+
+  const kinds = {
+    L: 'Local: the Jumpdeck server listens on the bind port and forwards to destination via the host.',
+    R: 'Remote: the remote host listens on the bind port and forwards back to destination as seen from the Jumpdeck server.',
+    D: 'Dynamic: a SOCKS5 proxy on the Jumpdeck server that exits through the host.',
+  }
+
+  let list = $state<Tunnel[]>([])
+  let form = $state<Form | null>(null)
+
+  const load = () => api<Tunnel[]>('GET', '/api/tunnels').then((r) => (list = r), fail)
+  onMount(() => {
+    load()
+    const iv = setInterval(load, 3000)
+    return () => clearInterval(iv)
+  })
+
+  const blank = (): Form => ({ hostId: ui.hosts[0]?.id ?? 0, kind: 'L', bindAddr: '127.0.0.1', bindPort: null, destHost: '127.0.0.1', destPort: null, autostart: true })
+
+  async function run(p: Promise<unknown>) {
+    await p.catch(fail)
+    load()
+  }
+
+  async function save(e: SubmitEvent) {
+    e.preventDefault()
+    const { id, hostId, kind, bindAddr, bindPort, destHost, destPort, autostart } = form!
+    const body = { hostId, kind, bindAddr, bindPort, destHost, destPort, autostart }
+    try {
+      await api(id ? 'PUT' : 'POST', id ? `/api/tunnels/${id}` : '/api/tunnels', body)
+      form = null
+      load()
+    } catch (e) {
+      fail(e)
+    }
+  }
+
+  function del(t: Tunnel) {
+    if (confirm(`Delete tunnel ${describe(t)}?`)) run(api('DELETE', `/api/tunnels/${t.id}`))
+  }
+
+  const describe = (t: Tunnel) =>
+    `${t.kind} ${t.bindAddr}:${t.bindPort}${t.kind === 'D' ? ' (SOCKS)' : ` → ${t.destHost}:${t.destPort}`} via ${hostName(t.hostId)}`
+</script>
+
+<Modal title="Tunnels" {onclose} wide>
+  <p class="note">L and D tunnels listen on the Jumpdeck server, not your laptop. R listens on the remote host.</p>
+  {#if list.length}
+    <table class="tunnels">
+      <tbody>
+        {#each list as t (t.id)}
+          <tr>
+            <td>
+              <span class="dot {t.status === 'up' ? 'ok' : t.status === 'retrying' ? 'warn' : ''}"></span>
+              {t.status}{#if t.status === 'retrying' && t.reason}: <span class="muted">{t.reason}</span>{/if}
+            </td>
+            <td class="mono">{describe(t)}</td>
+            <td>{t.autostart ? 'autostart' : ''}</td>
+            <td class="row-actions always">
+              {#if t.status === 'stopped'}
+                <button onclick={() => run(api('POST', `/api/tunnels/${t.id}/start`))}>Start</button>
+              {:else}
+                <button onclick={() => run(api('POST', `/api/tunnels/${t.id}/stop`))}>Stop</button>
+              {/if}
+              <button onclick={() => (form = { ...t })}>Edit</button>
+              <button onclick={() => del(t)}>Delete</button>
+            </td>
+          </tr>
+        {/each}
+      </tbody>
+    </table>
+  {:else}
+    <p class="muted">No tunnels.</p>
+  {/if}
+
+  {#if form}
+    <form class="form boxed" onsubmit={save}>
+      <h3>{form.id ? 'Edit tunnel' : 'New tunnel'}</h3>
+      <label>
+        Host
+        <select bind:value={form.hostId} required>
+          {#each ui.hosts as h (h.id)}<option value={h.id}>{h.name}</option>{/each}
+        </select>
+      </label>
+      <fieldset>
+        <legend>Kind</legend>
+        {#each Object.entries(kinds) as [k, text] (k)}
+          <label class="check"><input type="radio" bind:group={form.kind} value={k} /> <strong>{k}</strong> <span class="muted">{text}</span></label>
+        {/each}
+      </fieldset>
+      <div class="row">
+        <label class="grow">Bind address <input bind:value={form.bindAddr} required spellcheck="false" /></label>
+        <label class="narrow">Bind port <input type="number" bind:value={form.bindPort} min="1" max="65535" required /></label>
+      </div>
+      <label class="check">
+        <input
+          type="checkbox"
+          checked={form.bindAddr === '0.0.0.0'}
+          onchange={(e) => (form!.bindAddr = e.currentTarget.checked ? '0.0.0.0' : '127.0.0.1')}
+        />
+        Expose on all interfaces (0.0.0.0)
+      </label>
+      {#if form.bindAddr === '0.0.0.0'}
+        <p class="warning">Anyone who can reach {form.kind === 'R' ? 'the remote host' : 'the Jumpdeck server'} on this port can use the tunnel, with no authentication.</p>
+      {/if}
+      {#if form.kind !== 'D'}
+        <div class="row">
+          <label class="grow">Destination host <input bind:value={form.destHost} required spellcheck="false" /></label>
+          <label class="narrow">Destination port <input type="number" bind:value={form.destPort} min="1" max="65535" required /></label>
+        </div>
+      {/if}
+      <label class="check"><input type="checkbox" bind:checked={form.autostart} /> Start automatically</label>
+      <div class="row end">
+        <button type="button" onclick={() => (form = null)}>Cancel</button>
+        <button class="primary">Save</button>
+      </div>
+    </form>
+  {:else}
+    <div class="row end"><button class="primary" disabled={!ui.hosts.length} onclick={() => (form = blank())}>+ New tunnel</button></div>
+  {/if}
+</Modal>

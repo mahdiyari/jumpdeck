@@ -1,0 +1,20 @@
+export function fmtBytes(n: number): string {
+  const u = ['B', 'K', 'M', 'G', 'T', 'P']
+  let i = 0
+  while (n >= 1024 && i < u.length - 1) (n /= 1024), i++
+  return `${i && n < 10 ? n.toFixed(1) : Math.round(n)}${u[i]}`
+}
+
+export const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2)
+
+// navigator.clipboard only exists in secure contexts; plain http on a LAN IP needs the execCommand fallback.
+export function copyText(text: string) {
+  if (navigator.clipboard) return void navigator.clipboard.writeText(text)
+  const ta = document.createElement('textarea')
+  ta.value = text
+  // a modal <dialog> makes the rest of the page inert, so the helper must live inside it
+  ;(document.activeElement?.closest('dialog') ?? document.body).append(ta)
+  ta.select()
+  document.execCommand('copy')
+  ta.remove()
+}
