@@ -1,0 +1,18 @@
+services:
+  jumpdeck:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: jumpdeck:latest
+    restart: unless-stopped
+    ports:
+      # Localhost only. Reach it remotely through Tailscale/WireGuard or an HTTPS reverse proxy.
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - jumpdeck-data:/data
+    # environment:
+    #   JUMPDECK_KEY_FILE: /data/key            # unattended unlock (file reader = secret reader)
+    #   JUMPDECK_TRUSTED_PROXY: 172.16.0.0/12   # reverse proxy CIDR, for real client IPs
+
+volumes:
+  jumpdeck-data:
