@@ -7,6 +7,29 @@ export function fmtBytes(n: number): string {
 
 export const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2)
 
+let audio: AudioContext | undefined
+// Two-note chime, synthesized (no audio file). ok=false plays it falling instead of rising.
+export function chime(ok = true) {
+  audio ??= new AudioContext()
+  void audio.resume() // suspended until the page had a user gesture; typing in a terminal counts
+  const t = audio.currentTime
+  ;(ok ? [660, 880] : [660, 440]).forEach((f, i) => {
+    const o = audio!.createOscillator()
+    const g = audio!.createGain()
+    o.frequency.value = f
+    g.gain.setValueAtTime(0, t + i * 0.15)
+    g.gain.linearRampToValueAtTime(0.15, t + i * 0.15 + 0.01)
+    g.gain.exponentialRampToValueAtTime(0.001, t + i * 0.15 + 0.4)
+    o.connect(g).connect(audio!.destination)
+    o.start(t + i * 0.15)
+    o.stop(t + i * 0.15 + 0.4)
+  })
+}
+
+// Terminal font stack: the chosen font, then the bundled Nerd Font icons for what it lacks.
+export const NERD_SYMBOLS = 'Symbols Nerd Font Mono'
+export const fontStack = (family: string) => `${family}, "${NERD_SYMBOLS}"`
+
 // navigator.clipboard only exists in secure contexts; plain http on a LAN IP needs the execCommand fallback.
 export function copyText(text: string) {
   if (navigator.clipboard) return void navigator.clipboard.writeText(text)

@@ -1,22 +1,90 @@
+<script lang="ts" module>
+  // Survives closing the dialog, so Settings reopens where you left it.
+  let lastSection = 'appearance'
+</script>
+
 <script lang="ts">
   import { onMount } from 'svelte'
   import Modal from './Modal.svelte'
-  import { ui, api, fail, toast, type Credential } from './state.svelte'
-  import { copyText } from './util'
+  import { ui, api, fail, toast, prefs, defaultPrefs, themes, type Credential, type TermPrefs } from './state.svelte'
+  import { chime, copyText, fontStack } from './util'
 
   type Known = { host: string; port: number; keyType: string; fingerprint: string; firstSeen: number }
   type CredForm = { id?: number; name: string; kind: 'key' | 'password'; secret: string; passphrase: string }
+  type ThemeKey = keyof typeof themes
 
   let { onclose }: { onclose: () => void } = $props()
+
+  const sections = [
+    { id: 'appearance', label: 'Appearance', icon: '◐' },
+    { id: 'terminal', label: 'Terminal', icon: '>_' },
+    { id: 'security', label: 'Security', icon: '⚿' },
+    { id: 'credentials', label: 'Credentials', icon: '⚷' },
+    { id: 'known', label: 'Known hosts', icon: '⛨' },
+  ]
+  let section = $state(lastSection)
+  $effect(() => void (lastSection = section))
 
   let totp = $state(ui.totp)
   let creds = $state<Credential[]>([])
   let known = $state<Known[]>([])
+  let knownFilter = $state('')
   let pw = $state({ old: '', new: '', confirm: '' })
   let totpSetup = $state<{ secret: string; uri: string } | null>(null)
   let totpCode = $state('')
   let totpPw = $state('')
   let cf = $state<CredForm | null>(null)
+  let notifyPerm = $state(typeof Notification === 'undefined' ? 'denied' : Notification.permission)
+
+  const themeNames: Record<ThemeKey, string> = { jumpdeck: 'Jumpdeck', dracula: 'Dracula', solarizedDark: 'Solarized Dark', light: 'Light' }
+  // xterm's built-in ANSI colors, for themes that only set background/foreground.
+  const ansi = { red: '#cd3131', green: '#0dbc79', yellow: '#e5e510', blue: '#2472c8', magenta: '#bc3fbc', cyan: '#11a8cd' }
+  const palette = (k: ThemeKey) => ({ ...ansi, ...themes[k] })
+
+  const fonts = [
+    { label: 'System monospace', value: defaultPrefs.fontFamily },
+    { label: 'JetBrains Mono', value: '"JetBrains Mono", monospace' },
+    { label: 'Fira Code', value: '"Fira Code", monospace' },
+    { label: 'Cascadia Code', value: '"Cascadia Code", monospace' },
+    { label: 'Source Code Pro', value: '"Source Code Pro", monospace' },
+    { label: 'Ubuntu Mono', value: '"Ubuntu Mono", monospace' },
+    { label: 'Menlo', value: 'Menlo, monospace' },
+    { label: 'Consolas', value: 'Consolas, monospace' },
+    { label: 'JetBrainsMono Nerd Font', value: '"JetBrainsMono Nerd Font", "JetBrainsMono NF", monospace' },
+    { label: 'FiraCode Nerd Font', value: '"FiraCode Nerd Font", "FiraCode NF", monospace' },
+    { label: 'MesloLGS NF (powerlevel10k)', value: '"MesloLGS NF", "MesloLGS Nerd Font", monospace' },
+    { label: 'Hack Nerd Font', value: '"Hack Nerd Font", "Hack NF", monospace' },
+    { label: 'CaskaydiaCove Nerd Font', value: '"CaskaydiaCove Nerd Font", "CaskaydiaCove NF", monospace' },
+  ]
+  let customFont = $state(!fonts.some((f) => f.value === prefs.fontFamily))
+  const p = $derived(palette(prefs.theme))
+  const filteredKnown = $derived(known.filter((k) => `${k.host}:${k.port} ${k.keyType} ${k.fingerprint}`.toLowerCase().includes(knownFilter.toLowerCase())))
+
+  // Number inputs apply on change (not per keystroke) and clamp, so half-typed values never reach the terminals.
+  function num(input: HTMLInputElement, min: number, max: number, def: number) {
+    const v = input.valueAsNumber
+    return (input.valueAsNumber = Number.isFinite(v) ? Math.min(max, Math.max(min, Math.round(v))) : def)
+  }
+
+  function pickFont(v: string) {
+    customFont = v === ''
+    if (!customFont) prefs.fontFamily = v
+  }
+
+  async function setNotify(on: boolean) {
+    prefs.notifyLongCommands = on
+    if (on && typeof Notification !== 'undefined' && Notification.permission === 'default') notifyPerm = await Notification.requestPermission()
+  }
+
+  async function testNotify() {
+    if (notifyPerm === 'default') notifyPerm = await Notification.requestPermission()
+    if (notifyPerm === 'granted') new Notification('Jumpdeck', { body: 'Test notification: long commands will look like this.' })
+  }
+
+  function reset(keys: (keyof TermPrefs)[]) {
+    for (const k of keys) (prefs as Record<string, unknown>)[k] = defaultPrefs[k]
+    customFont = !fonts.some((f) => f.value === prefs.fontFamily)
+  }
 
   const loadCreds = () => api<Credential[]>('GET', '/api/credentials').then((r) => (creds = r), fail)
   const loadKnown = () => api<Known[]>('GET', '/api/known_hosts').then((r) => (known = r), fail)
@@ -99,127 +167,408 @@
   }
 </script>
 
-<Modal title="Settings" {onclose} wide>
-  <section>
-    <h3>Password</h3>
-    <form class="form" onsubmit={changePassword}>
-      <label>Current password <input type="password" bind:value={pw.old} required autocomplete="current-password" /></label>
-      <div class="row">
-        <label class="grow">New password <input type="password" bind:value={pw.new} required minlength="8" autocomplete="new-password" /></label>
-        <label class="grow">Confirm <input type="password" bind:value={pw.confirm} required autocomplete="new-password" /></label>
-      </div>
-      <div class="row end"><button class="primary">Change password</button></div>
-    </form>
-  </section>
+{#snippet segmented(name: string, value: string, options: [string, string][], set: (v: string) => void)}
+  <div class="seg" role="radiogroup" aria-label={name}>
+    {#each options as [v, label] (v)}
+      <label class:on={value === v}><input type="radio" {name} value={v} checked={value === v} onchange={() => set(v)} />{label}</label>
+    {/each}
+  </div>
+{/snippet}
 
-  <section>
-    <h3>Two-factor authentication (TOTP)</h3>
-    {#if totp}
-      <form class="form" onsubmit={disableTotp}>
-        <p class="muted">Enabled. Enter your password to disable it.</p>
-        <div class="row">
-          <label class="grow">Password <input type="password" bind:value={totpPw} required autocomplete="current-password" /></label>
-          <button>Disable TOTP</button>
-        </div>
-      </form>
-    {:else if totpSetup}
-      <form class="form" onsubmit={enableTotp}>
-        <p class="muted">Add this to your authenticator app, then enter the code it shows.</p>
-        <dl class="kv">
-          <dt>Secret</dt>
-          <dd><code>{totpSetup.secret}</code> <button type="button" class="icon" aria-label="Copy secret" onclick={() => copyText(totpSetup!.secret)}>⧉</button></dd>
-          <dt>URI</dt>
-          <dd><code class="wrap">{totpSetup.uri}</code> <button type="button" class="icon" aria-label="Copy URI" onclick={() => copyText(totpSetup!.uri)}>⧉</button></dd>
-        </dl>
-        <div class="row">
-          <label class="grow">Code <input bind:value={totpCode} inputmode="numeric" autocomplete="one-time-code" pattern={'[0-9]{6}'} maxlength="6" required /></label>
-          <button type="button" onclick={() => (totpSetup = null)}>Cancel</button>
-          <button class="primary">Enable</button>
-        </div>
-      </form>
-    {:else}
-      <p class="muted">Disabled. <button onclick={startTotp}>Set up TOTP</button></p>
-    {/if}
-  </section>
+{#snippet toggle(checked: boolean, label: string, set: (on: boolean) => void)}
+  <input type="checkbox" role="switch" class="switch" aria-label={label} {checked} onchange={(e) => set(e.currentTarget.checked)} />
+{/snippet}
 
-  <section>
-    <h3>Credentials</h3>
-    {#if creds.length}
-      <table>
-        <tbody>
-          {#each creds as c (c.id)}
-            <tr>
-              <td>{c.name}</td>
-              <td class="muted">{c.kind}</td>
-              <td class="pubkey">
-                {#if c.publicKey}
-                  <code title={c.publicKey}>{c.publicKey}</code>
-                  <button class="icon" title="Copy public key" aria-label="Copy public key of {c.name}" onclick={() => copyText(c.publicKey)}>⧉</button>
-                {/if}
-              </td>
-              <td class="row-actions always">
-                <button onclick={() => (cf = { id: c.id, name: c.name, kind: c.kind, secret: '', passphrase: '' })}>Edit</button>
-                <button onclick={() => delCred(c)}>Delete</button>
-              </td>
-            </tr>
-          {/each}
-        </tbody>
-      </table>
-    {:else}
-      <p class="muted">No credentials.</p>
-    {/if}
-    {#if cf}
-      <form class="form boxed" onsubmit={saveCred}>
-        <div class="row">
-          <label class="grow">Name <input bind:value={cf.name} required /></label>
-          <label>
-            Kind
-            <select bind:value={cf.kind} disabled={!!cf.id}>
-              <option value="key">Private key</option>
-              <option value="password">Password</option>
-            </select>
-          </label>
+<Modal title="Settings" {onclose} full>
+  <div class="settings">
+    <nav aria-label="Settings sections">
+      {#each sections as s (s.id)}
+        <button class:on={section === s.id} aria-current={section === s.id ? 'page' : undefined} onclick={() => (section = s.id)}>
+          <span class="ico" aria-hidden="true">{s.icon}</span>{s.label}
+        </button>
+      {/each}
+    </nav>
+
+    <div class="content">
+      {#if section === 'appearance'}
+        <div class="head"><h3>Appearance</h3><p class="muted">How terminals look. Changes apply to open terminals right away and are saved in this browser.</p></div>
+
+        <div class="preview" style:background={p.background} style:color={p.foreground} style:font-family={fontStack(prefs.fontFamily)} style:font-size="{prefs.fontSize}px" aria-hidden="true">
+          <div><span style:color={p.green}>dev@box</span>:<span style:color={p.blue}>~/jumpdeck</span>$ git status --short</div>
+          <div><span style:color={p.red}> M</span> web/src/Settings.svelte</div>
+          <div><span style:color={p.green}>A </span> web/src/term/predict.ts</div>
+          <div><span style:color={p.green}>dev@box</span>:<span style:color={p.blue}>~/jumpdeck</span>$ eza --icons</div>
+          <div><span style:color={p.blue}>{'\uf07b'} cmd</span>  <span style:color={p.blue}>{'\uf07b'} internal</span>  <span style:color={p.yellow}>{'\ue627'}</span> go.mod  <span style:color={p.cyan}>{'\ue73e'}</span> README.md  <span style:color={p.blue}>{'\uf07b'} web</span></div>
+          <div><span style:background={p.blue} style:color={p.background}> {'\uf07c'} ~/jumpdeck </span><span style:color={p.blue} style:background={p.green}>{'\ue0b0'}</span><span style:background={p.green} style:color={p.background}> {'\ue0a0'} main </span><span style:color={p.green}>{'\ue0b0'}</span></div>
+          <div>
+            <span style:color={p.green}>❯</span> <span
+              class="cursor {prefs.cursorStyle}"
+              class:blink={prefs.cursorBlink}
+              style:--c={p.cursor}>&nbsp;</span
+            >
+          </div>
         </div>
-        {#if cf.kind === 'key'}
-          <label>
-            Private key (PEM){cf.id ? ', leave empty to keep' : ''}
-            <textarea bind:value={cf.secret} rows="6" required={!cf.id} spellcheck="false" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
-          </label>
-          <label>Passphrase (only for encrypted keys) <input type="password" bind:value={cf.passphrase} autocomplete="off" /></label>
-        {:else}
-          <label>
-            Password{cf.id ? ', leave empty to keep' : ''}
-            <input type="password" bind:value={cf.secret} required={!cf.id} autocomplete="off" />
-          </label>
+
+        <div class="box">
+          <div class="item stack">
+            <div class="text"><strong>Theme</strong></div>
+            <div class="themes" role="radiogroup" aria-label="Theme">
+              {#each Object.keys(themes) as k (k)}
+                {@const t = palette(k as ThemeKey)}
+                <label class="theme" class:on={prefs.theme === k}>
+                  <input type="radio" name="theme" value={k} bind:group={prefs.theme} />
+                  <span class="swatch" style:background={t.background} style:color={t.foreground}>
+                    <span>Aa</span>
+                    {#each [t.red, t.green, t.yellow, t.blue, t.magenta, t.cyan] as c, i (i)}<i style:background={c}></i>{/each}
+                  </span>
+                  {themeNames[k as ThemeKey]}
+                </label>
+              {/each}
+            </div>
+          </div>
+
+          <div class="item">
+            <div class="text">
+              <strong>Font</strong>
+              <span class="muted">Must be installed on this computer. Nerd Font icons (prompts, file icons) work with any font: Jumpdeck ships them.</span>
+            </div>
+            <div class="ctl col">
+              <select aria-label="Font" value={customFont ? '' : prefs.fontFamily} onchange={(e) => pickFont(e.currentTarget.value)}>
+                {#each fonts as f (f.value)}<option value={f.value}>{f.label}</option>{/each}
+                <option value="">Custom…</option>
+              </select>
+              {#if customFont}<input aria-label="Custom font family" bind:value={prefs.fontFamily} spellcheck="false" placeholder={'"My Font", monospace'} />{/if}
+            </div>
+          </div>
+
+          <div class="item">
+            <div class="text"><strong>Font size</strong><span class="muted">Ctrl+= and Ctrl+- in a terminal, Ctrl+0 resets.</span></div>
+            <div class="ctl">
+              <input type="range" min="8" max="32" aria-label="Font size" bind:value={prefs.fontSize} />
+              <span class="val">{prefs.fontSize}px</span>
+            </div>
+          </div>
+
+          <div class="item">
+            <div class="text"><strong>Cursor</strong></div>
+            <div class="ctl">
+              {@render segmented('cursor', prefs.cursorStyle, [['block', 'Block'], ['bar', 'Bar'], ['underline', 'Underline']], (v) => (prefs.cursorStyle = v as TermPrefs['cursorStyle']))}
+            </div>
+          </div>
+
+          <div class="item">
+            <div class="text"><strong>Blinking cursor</strong></div>
+            <div class="ctl">{@render toggle(prefs.cursorBlink, 'Blinking cursor', (on) => (prefs.cursorBlink = on))}</div>
+          </div>
+
+          <div class="item">
+            <div class="text"><strong>Font ligatures</strong><span class="muted">Joins sequences like <code>=&gt;</code> and <code>!=</code> in fonts that support it.</span></div>
+            <div class="ctl">{@render toggle(prefs.ligatures, 'Font ligatures', (on) => (prefs.ligatures = on))}</div>
+          </div>
+        </div>
+        <div class="foot"><button onclick={() => reset(['theme', 'fontFamily', 'fontSize', 'cursorStyle', 'cursorBlink', 'ligatures'])}>Reset appearance</button></div>
+      {:else if section === 'terminal'}
+        <div class="head"><h3>Terminal</h3><p class="muted">Behavior of terminals in this browser.</p></div>
+
+        <div class="box">
+          <div class="item">
+            <div class="text">
+              <strong>Predictive echo</strong>
+              <span class="muted">Shows your typing immediately instead of waiting for the server. Auto turns it on when latency is above 30 ms.</span>
+            </div>
+            <div class="ctl">
+              {@render segmented('echo', prefs.predictiveEcho, [['auto', 'Auto'], ['on', 'On'], ['off', 'Off']], (v) => (prefs.predictiveEcho = v as TermPrefs['predictiveEcho']))}
+            </div>
+          </div>
+
+          <div class="item">
+            <div class="text"><strong>Scrollback</strong><span class="muted">Lines kept per terminal in this browser.</span></div>
+            <div class="ctl">
+              <input
+                class="short"
+                type="number"
+                min="1000"
+                max="100000"
+                step="1000"
+                aria-label="Scrollback lines"
+                value={prefs.scrollback}
+                onchange={(e) => (prefs.scrollback = num(e.currentTarget, 1000, 100000, defaultPrefs.scrollback))}
+              />
+              <span class="val">lines</span>
+            </div>
+          </div>
+
+          <div class="item">
+            <div class="text">
+              <strong>Notify when long commands finish</strong>
+              <span class="muted">A desktop notification when a command running 10 s or more finishes while Jumpdeck is in the background.</span>
+              {#if notifyPerm === 'denied'}<span class="warn-text">Notifications are blocked for this site; allow them in the browser's site settings.</span>{/if}
+            </div>
+            <div class="ctl">
+              <button onclick={testNotify} disabled={notifyPerm === 'denied'} title={notifyPerm === 'denied' ? 'Notifications are blocked for this site' : undefined}>Test</button>
+              {@render toggle(prefs.notifyLongCommands, 'Notify when long commands finish', setNotify)}
+            </div>
+          </div>
+
+          <div class="item">
+            <div class="text">
+              <strong>Play a sound</strong>
+              <span class="muted">A short chime when a long command finishes in a tab you're not looking at; lower when it failed.</span>
+            </div>
+            <div class="ctl">
+              <button onclick={() => chime()}>Test</button>
+              {@render toggle(prefs.notifySound, 'Play a sound when long commands finish', (on) => (prefs.notifySound = on))}
+            </div>
+          </div>
+        </div>
+
+        <h4>Clipboard</h4>
+        <div class="box">
+          <div class="item">
+            <div class="text"><strong>Copy on select</strong><span class="muted">Selected text goes to the clipboard right away.</span></div>
+            <div class="ctl">{@render toggle(prefs.copyOnSelect, 'Copy on select', (on) => (prefs.copyOnSelect = on))}</div>
+          </div>
+          <div class="item">
+            <div class="text"><strong>Right-click pastes</strong><span class="muted">Instead of opening the browser menu.</span></div>
+            <div class="ctl">{@render toggle(prefs.rightClickPaste, 'Right-click pastes', (on) => (prefs.rightClickPaste = on))}</div>
+          </div>
+          <div class="item">
+            <div class="text">
+              <strong>Confirm multi-line paste</strong>
+              <span class="muted">Asks before pasting several lines into a program that would run each one.</span>
+            </div>
+            <div class="ctl">{@render toggle(prefs.confirmMultilinePaste, 'Confirm multi-line paste', (on) => (prefs.confirmMultilinePaste = on))}</div>
+          </div>
+        </div>
+        <div class="foot">
+          <button onclick={() => reset(['predictiveEcho', 'scrollback', 'notifyLongCommands', 'notifySound', 'copyOnSelect', 'rightClickPaste', 'confirmMultilinePaste'])}>Reset terminal settings</button>
+        </div>
+      {:else if section === 'security'}
+        <div class="head"><h3>Security</h3><p class="muted">Your Jumpdeck password also unlocks the stored keys and passwords.</p></div>
+
+        <h4>Password</h4>
+        <form class="box form-group" onsubmit={changePassword}>
+          <label>Current password <input type="password" bind:value={pw.old} required autocomplete="current-password" /></label>
+          <div class="two">
+            <label>New password <input type="password" bind:value={pw.new} required minlength="8" autocomplete="new-password" /></label>
+            <label>Confirm new password <input type="password" bind:value={pw.confirm} required autocomplete="new-password" /></label>
+          </div>
+          <div class="actions"><button class="primary">Change password</button></div>
+        </form>
+
+        <h4>Two-factor authentication <span class="pill" class:ok={totp}>{totp ? 'On' : 'Off'}</span></h4>
+        <div class="box form-group">
+          {#if totp}
+            <form onsubmit={disableTotp} class="col-form">
+              <p class="muted">Logins ask for a code from your authenticator app. Enter your password to turn it off.</p>
+              <div class="inline">
+                <label class="grow">Password <input type="password" bind:value={totpPw} required autocomplete="current-password" /></label>
+                <button class="danger">Turn off</button>
+              </div>
+            </form>
+          {:else if totpSetup}
+            <form onsubmit={enableTotp} class="col-form">
+              <p class="muted">Add this secret to your authenticator app, then enter the 6-digit code it shows.</p>
+              <dl class="kv">
+                <dt>Secret</dt>
+                <dd><code>{totpSetup.secret}</code> <button type="button" class="icon" aria-label="Copy secret" onclick={() => copyText(totpSetup!.secret)}>⧉</button></dd>
+                <dt>URI</dt>
+                <dd><code class="wrap">{totpSetup.uri}</code> <button type="button" class="icon" aria-label="Copy URI" onclick={() => copyText(totpSetup!.uri)}>⧉</button></dd>
+              </dl>
+              <div class="inline">
+                <label class="grow">Code <input bind:value={totpCode} inputmode="numeric" autocomplete="one-time-code" pattern={'[0-9]{6}'} maxlength="6" required /></label>
+                <button type="button" onclick={() => (totpSetup = null)}>Cancel</button>
+                <button class="primary">Turn on</button>
+              </div>
+            </form>
+          {:else}
+            <div class="inline between">
+              <p class="muted">Ask for a code from an authenticator app at every login.</p>
+              <button class="primary" onclick={startTotp}>Set up</button>
+            </div>
+          {/if}
+        </div>
+      {:else if section === 'credentials'}
+        <div class="head with-action">
+          <div><h3>Credentials</h3><p class="muted">Private keys and passwords hosts log in with. Stored encrypted.</p></div>
+          {#if !cf}<button class="primary" onclick={() => (cf = { name: '', kind: 'key', secret: '', passphrase: '' })}>+ Add credential</button>{/if}
+        </div>
+
+        {#if cf}
+          <form class="box form-group" onsubmit={saveCred}>
+            <h4 class="in">{cf.id ? `Edit ${cf.name}` : 'New credential'}</h4>
+            <div class="two">
+              <label>Name <input bind:value={cf.name} required /></label>
+              <label>
+                Kind
+                <select bind:value={cf.kind} disabled={!!cf.id}>
+                  <option value="key">Private key</option>
+                  <option value="password">Password</option>
+                </select>
+              </label>
+            </div>
+            {#if cf.kind === 'key'}
+              <label>
+                Private key (PEM){cf.id ? ', leave empty to keep' : ''}
+                <textarea bind:value={cf.secret} rows="6" required={!cf.id} spellcheck="false" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
+              </label>
+              <label>Passphrase (only for encrypted keys) <input type="password" bind:value={cf.passphrase} autocomplete="off" /></label>
+            {:else}
+              <label>
+                Password{cf.id ? ', leave empty to keep' : ''}
+                <input type="password" bind:value={cf.secret} required={!cf.id} autocomplete="off" />
+              </label>
+            {/if}
+            <div class="actions">
+              <button type="button" onclick={() => (cf = null)}>Cancel</button>
+              <button class="primary">Save</button>
+            </div>
+          </form>
         {/if}
-        <div class="row end">
-          <button type="button" onclick={() => (cf = null)}>Cancel</button>
-          <button class="primary">Save</button>
-        </div>
-      </form>
-    {:else}
-      <div class="row end"><button onclick={() => (cf = { name: '', kind: 'key', secret: '', passphrase: '' })}>+ Add credential</button></div>
-    {/if}
-  </section>
 
-  <section>
-    <h3>Known hosts</h3>
-    {#if known.length}
-      <table>
-        <tbody>
-          {#each known as k (`${k.host}:${k.port}`)}
-            <tr>
-              <td class="mono">{k.host}:{k.port}</td>
-              <td class="muted">{k.keyType}</td>
-              <td class="mono">{k.fingerprint}</td>
-              <td class="muted">{new Date(k.firstSeen * 1000).toLocaleDateString()}</td>
-              <td class="row-actions always"><button onclick={() => delKnown(k)}>Delete</button></td>
-            </tr>
-          {/each}
-        </tbody>
-      </table>
-    {:else}
-      <p class="muted">No trusted host keys yet.</p>
-    {/if}
-  </section>
+        {#if creds.length}
+          <ul class="list">
+            {#each creds as c (c.id)}
+              <li>
+                <span class="kind" title={c.kind === 'key' ? 'Private key' : 'Password'}>{c.kind === 'key' ? '⚷' : '***'}</span>
+                <div class="info">
+                  <strong>{c.name}</strong>
+                  {#if c.publicKey}
+                    <span class="pub">
+                      <code title={c.publicKey}>{c.publicKey}</code>
+                      <button class="icon" title="Copy public key" aria-label="Copy public key of {c.name}" onclick={() => copyText(c.publicKey)}>⧉ Copy public key</button>
+                    </span>
+                  {:else}
+                    <span class="muted">Password</span>
+                  {/if}
+                </div>
+                <button onclick={() => (cf = { id: c.id, name: c.name, kind: c.kind, secret: '', passphrase: '' })}>Edit</button>
+                <button class="danger" onclick={() => delCred(c)}>Delete</button>
+              </li>
+            {/each}
+          </ul>
+        {:else if !cf}
+          <p class="blank muted">No credentials yet. Hosts can also use your ssh-agent.</p>
+        {/if}
+      {:else}
+        <div class="head with-action">
+          <div><h3>Known hosts</h3><p class="muted">Host keys you trusted. A changed key blocks the connection until you confirm it.</p></div>
+          {#if known.length > 5}<input type="search" placeholder="Filter" aria-label="Filter known hosts" bind:value={knownFilter} />{/if}
+        </div>
+        {#if filteredKnown.length}
+          <ul class="list">
+            {#each filteredKnown as k (`${k.host}:${k.port}`)}
+              <li>
+                <div class="info">
+                  <strong class="mono">{k.host}:{k.port}</strong>
+                  <span class="muted"><span class="mono">{k.keyType}</span> · trusted {new Date(k.firstSeen * 1000).toLocaleDateString()}</span>
+                  <code class="fp" title={k.fingerprint}>{k.fingerprint}</code>
+                </div>
+                <button class="danger" onclick={() => delKnown(k)}>Forget</button>
+              </li>
+            {/each}
+          </ul>
+        {:else}
+          <p class="blank muted">{known.length ? 'No matches.' : 'No trusted host keys yet.'}</p>
+        {/if}
+      {/if}
+    </div>
+  </div>
 </Modal>
+
+<style>
+  .settings { display: grid; grid-template-columns: 190px minmax(0, 1fr); height: 100%; }
+  nav { display: flex; flex-direction: column; gap: 2px; padding: 12px 8px; border-right: 1px solid var(--line); background: var(--bg); }
+  nav button { display: flex; align-items: center; gap: 10px; text-align: left; background: none; border: 0; padding: 7px 10px; border-radius: 6px; color: var(--muted); }
+  nav button:hover:not(:disabled) { background: var(--bg3); color: var(--fg); }
+  nav button.on { background: var(--bg3); color: var(--fg); box-shadow: inset 2px 0 var(--accent); }
+  .ico { width: 18px; text-align: center; font-family: var(--mono); font-size: 12px; }
+
+  .content { overflow: auto; padding: 20px 28px 28px; }
+  .head { margin-bottom: 16px; }
+  .head h3 { font-size: 16px; color: var(--fg); text-transform: none; letter-spacing: 0; margin: 0 0 4px; }
+  .head p { margin: 0; }
+  .head.with-action { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+  h4 { margin: 22px 0 8px; font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; display: flex; align-items: center; gap: 8px; }
+  h4.in { margin: 0 0 4px; }
+
+  .box { border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
+  .item { display: flex; align-items: center; justify-content: space-between; gap: 24px; padding: 12px 16px; }
+  .item + .item { border-top: 1px solid var(--line); }
+  .item.stack { flex-direction: column; align-items: stretch; gap: 10px; }
+  .text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .text .muted { font-size: 12px; }
+  .ctl { display: flex; align-items: center; gap: 8px; flex: none; }
+  .ctl.col { flex-direction: column; align-items: stretch; width: 240px; }
+  .val { color: var(--muted); font-variant-numeric: tabular-nums; min-width: 36px; }
+  .short { width: 100px; }
+  .warn-text { color: var(--warn); font-size: 12px; }
+  .foot { display: flex; justify-content: flex-end; margin-top: 12px; }
+
+  .form-group { display: flex; flex-direction: column; gap: 10px; padding: 16px; }
+  .form-group label, .col-form label { display: flex; flex-direction: column; gap: 4px; color: var(--muted); }
+  .col-form { display: flex; flex-direction: column; gap: 10px; }
+  .col-form p, .inline p { margin: 0; }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .actions { display: flex; justify-content: flex-end; gap: 8px; }
+  .inline { display: flex; align-items: flex-end; gap: 8px; }
+  .inline.between { align-items: center; justify-content: space-between; }
+  .pill { font-size: 11px; padding: 1px 7px; border-radius: 10px; background: var(--bg3); color: var(--muted); letter-spacing: 0; }
+  .pill.ok { background: #4cc26b26; color: var(--ok); }
+  button.danger { color: var(--bad); }
+  button.danger:hover:not(:disabled) { background: #ef5f5f1f; border-color: var(--bad); }
+
+  .preview { border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; margin-bottom: 16px; line-height: 1.35; overflow: hidden; }
+  .preview div { white-space: pre; }
+  .cursor { display: inline-block; width: 0.6em; }
+  .cursor.block { background: var(--c); }
+  .cursor.bar { box-shadow: inset 2px 0 var(--c); }
+  .cursor.underline { box-shadow: inset 0 -2px var(--c); }
+  .cursor.blink { animation: blink 1s step-end infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+  @media (prefers-reduced-motion: reduce) { .cursor.blink { animation: none; } }
+
+  .themes { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; }
+  .theme { display: flex; flex-direction: column; gap: 6px; padding: 6px; border: 1px solid var(--line); border-radius: 8px; cursor: pointer; color: var(--muted); }
+  .theme:hover { border-color: var(--muted); }
+  .theme.on { border-color: var(--accent); color: var(--fg); box-shadow: 0 0 0 1px var(--accent); }
+  .theme:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .theme input, .seg input { position: absolute; opacity: 0; pointer-events: none; }
+  .swatch { display: flex; align-items: center; gap: 4px; height: 44px; padding: 0 10px; border-radius: 5px; font-family: var(--mono); }
+  .swatch span { margin-right: auto; font-weight: 600; }
+  .swatch i { width: 8px; height: 8px; border-radius: 50%; }
+
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+  .seg label { padding: 4px 12px; cursor: pointer; color: var(--muted); background: var(--bg3); }
+  .seg label + label { border-left: 1px solid var(--line); }
+  .seg label:hover { color: var(--fg); }
+  .seg label.on { background: #2a5d8f; color: var(--fg); }
+  .seg label:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+  .switch { appearance: none; position: relative; width: 34px; height: 20px; padding: 0; border-radius: 10px; background: var(--bg3); border: 1px solid var(--line); cursor: pointer; transition: background 0.15s; }
+  .switch::after { content: ''; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: var(--muted); transition: transform 0.15s, background 0.15s; }
+  .switch:checked { background: #2a5d8f; border-color: #3570aa; }
+  .switch:checked::after { transform: translateX(14px); background: #fff; }
+  .switch:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  .list { list-style: none; margin: 0; padding: 0; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
+  .list li { display: flex; align-items: center; gap: 12px; padding: 10px 14px; }
+  .list li + li { border-top: 1px solid var(--line); }
+  .list .info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+  .kind { width: 32px; height: 32px; flex: none; display: grid; place-items: center; border-radius: 6px; background: var(--bg3); color: var(--muted); font-family: var(--mono); font-size: 12px; }
+  .pub { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .pub code, .fp { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+  .blank { padding: 28px; text-align: center; border: 1px dashed var(--line); border-radius: 8px; margin: 0; }
+  input[type='search'] { width: 200px; }
+
+  @media (max-width: 700px) {
+    .settings { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
+    nav { flex-direction: row; overflow-x: auto; border-right: 0; border-bottom: 1px solid var(--line); padding: 6px; }
+    nav button { flex: none; }
+    nav button.on { box-shadow: inset 0 -2px var(--accent); }
+    .content { padding: 16px; }
+    .item { flex-direction: column; align-items: stretch; gap: 8px; }
+    .ctl.col { width: auto; }
+    .two { grid-template-columns: 1fr; }
+  }
+</style>

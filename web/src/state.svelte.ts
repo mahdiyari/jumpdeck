@@ -21,10 +21,12 @@ export type HostMetrics = {
   samples: Sample[]
   disks: { mount: string; fs: string; size: number; used: number }[]
 }
-export type Session = { id: string; hostId: number; title: string; created: number; attached: boolean }
+// persistent: backed by tmux on the host (survives Jumpdeck restarts and SSH drops).
+export type Session = { id: string; hostId: number; title: string; created: number; attached: boolean; persistent: boolean }
 export type Credential = { id: number; name: string; kind: 'key' | 'password'; publicKey: string }
 // n: per-host terminal number, stable for the tab's lifetime; absent on tabs saved before it existed (= 1).
-export type Tab = { key: string; type: 'term' | 'files'; hostId: number; sessionId?: string; cwd?: string; n?: number }
+// name: user-chosen tab name (rename), overrides the shell-set title.
+export type Tab = { key: string; type: 'term' | 'files'; hostId: number; sessionId?: string; cwd?: string; n?: number; name?: string }
 export type HostKey = {
   kind: 'unknown' | 'changed'
   host: string
@@ -34,6 +36,76 @@ export type HostKey = {
   fingerprint: string
   knownFingerprint?: string
 }
+
+// Live per-terminal-tab state, keyed by Tab.key. Written by Terminal.svelte, read by the tab bar. Not persisted.
+export type TermStatus = {
+  title?: string // last OSC 0/2 title from the shell
+  cwd?: string // last OSC 7 directory
+  activity?: boolean // output while not visible
+  bell?: boolean // BEL while not visible
+  done?: { ok: boolean } // long command finished while not visible
+}
+export const termStatus = $state<Record<string, TermStatus>>({})
+
+// Tab keys whose terminals receive typed input from any of them (broadcast).
+export const broadcast = $state<{ keys: string[] }>({ keys: [] })
+
+export type TermPrefs = {
+  fontFamily: string
+  fontSize: number
+  theme: keyof typeof themes
+  cursorStyle: 'block' | 'bar' | 'underline'
+  cursorBlink: boolean
+  ligatures: boolean
+  copyOnSelect: boolean
+  rightClickPaste: boolean
+  confirmMultilinePaste: boolean
+  predictiveEcho: 'auto' | 'on' | 'off'
+  notifyLongCommands: boolean
+  notifySound: boolean
+  scrollback: number
+}
+
+export const themes = {
+  jumpdeck: { background: '#111318', foreground: '#d4d7dd', cursor: '#d4d7dd', selectionBackground: '#3a4a66' },
+  dracula: {
+    background: '#282a36', foreground: '#f8f8f2', cursor: '#f8f8f2', selectionBackground: '#44475a',
+    black: '#21222c', red: '#ff5555', green: '#50fa7b', yellow: '#f1fa8c', blue: '#bd93f9', magenta: '#ff79c6', cyan: '#8be9fd', white: '#f8f8f2',
+    brightBlack: '#6272a4', brightRed: '#ff6e6e', brightGreen: '#69ff94', brightYellow: '#ffffa5', brightBlue: '#d6acff', brightMagenta: '#ff92df', brightCyan: '#a4ffff', brightWhite: '#ffffff',
+  },
+  solarizedDark: {
+    background: '#002b36', foreground: '#839496', cursor: '#93a1a1', selectionBackground: '#073642',
+    black: '#073642', red: '#dc322f', green: '#859900', yellow: '#b58900', blue: '#268bd2', magenta: '#d33682', cyan: '#2aa198', white: '#eee8d5',
+    brightBlack: '#586e75', brightRed: '#cb4b16', brightGreen: '#586e75', brightYellow: '#657b83', brightBlue: '#839496', brightMagenta: '#6c71c4', brightCyan: '#93a1a1', brightWhite: '#fdf6e3',
+  },
+  light: {
+    background: '#fafafa', foreground: '#383a42', cursor: '#383a42', selectionBackground: '#cfd8e6',
+    black: '#383a42', red: '#e45649', green: '#50a14f', yellow: '#c18401', blue: '#4078f2', magenta: '#a626a4', cyan: '#0184bc', white: '#a0a1a7',
+    brightBlack: '#696c77', brightRed: '#e45649', brightGreen: '#50a14f', brightYellow: '#c18401', brightBlue: '#4078f2', brightMagenta: '#a626a4', brightCyan: '#0184bc', brightWhite: '#ffffff',
+  },
+}
+
+export const defaultPrefs: TermPrefs = {
+  fontFamily: 'ui-monospace, "Cascadia Mono", "JetBrains Mono", "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace',
+  fontSize: 13,
+  theme: 'jumpdeck',
+  cursorStyle: 'block',
+  cursorBlink: true,
+  ligatures: false,
+  copyOnSelect: false,
+  rightClickPaste: false,
+  confirmMultilinePaste: true,
+  predictiveEcho: 'auto',
+  notifyLongCommands: true,
+  notifySound: false,
+  scrollback: 10000,
+}
+
+// Terminal preferences, per browser (localStorage 'jd.prefs'). Mutate fields directly; saved automatically.
+export const prefs = $state<TermPrefs>({ ...defaultPrefs, ...(() => { try { return JSON.parse(localStorage.getItem('jd.prefs') || '{}') } catch { return {} } })() })
+$effect.root(() => {
+  $effect(() => localStorage.setItem('jd.prefs', JSON.stringify(prefs)))
+})
 
 export const ui = $state({
   view: 'boot' as 'boot' | 'setup' | 'login' | 'main',
