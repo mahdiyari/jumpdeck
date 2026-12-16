@@ -25,3 +25,6 @@ jobs:
           go-version-file: go.mod
       # After the web build: the Go binary embeds web/dist.
       - run: go vet ./...
+      - name: Agent check
+        working-directory: agent
+        run: cargo clippy --locked -- -D warnings

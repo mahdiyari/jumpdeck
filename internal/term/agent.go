@@ -22,11 +22,9 @@ import (
 	"github.com/mahdiyari/jumpdeck/internal/termio"
 )
 
-// Builds of cmd/jumpdeck-agent for the hosts, embedded into Jumpdeck. Without them (plain `go build`) sessions
-// fall back to tmux or a plain shell.
-//go:generate env CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath "-ldflags=-s -w" -o agents/jumpdeck-agent-amd64 github.com/mahdiyari/jumpdeck/cmd/jumpdeck-agent
-//go:generate env CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath "-ldflags=-s -w" -o agents/jumpdeck-agent-arm64 github.com/mahdiyari/jumpdeck/cmd/jumpdeck-agent
-//go:generate env CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=6 go build -trimpath "-ldflags=-s -w" -o agents/jumpdeck-agent-arm github.com/mahdiyari/jumpdeck/cmd/jumpdeck-agent
+// Builds of the agent (agent/, Rust) for the hosts, embedded into Jumpdeck. Without them (plain `go build`)
+// sessions fall back to tmux or a plain shell.
+//go:generate sh ../../agent/build.sh agents
 
 //go:embed all:agents
 var agents embed.FS

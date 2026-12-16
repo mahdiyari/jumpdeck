@@ -1,5 +1,6 @@
-// Package termio is terminal plumbing shared by Jumpdeck and jumpdeck-agent: the scrollback ring and DEC mode
-// tracker replayed on reattach, and the frames the agent speaks over SSH.
+// Package termio is terminal plumbing for terminal sessions: the scrollback ring and DEC mode tracker replayed
+// on reattach, and the frames jumpdeck-agent speaks over SSH. The agent (agent/, Rust) has its own copy of all
+// three in agent/src/frame.rs and agent/src/replay.rs: keep them in step.
 package termio
 
 import (

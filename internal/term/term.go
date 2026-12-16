@@ -1,7 +1,7 @@
 // Package term runs server-side shell sessions that outlive the browser.
 //
 // A session is one of three kinds, chosen per host (store.Host.Persist):
-//   - agent: jumpdeck-agent on the host owns the shell (cmd/jumpdeck-agent). Survives Jumpdeck restarts and SSH
+//   - agent: jumpdeck-agent on the host owns the shell (agent/, Rust). Survives Jumpdeck restarts and SSH
 //     drops; output passes through untouched and the exit status is reported.
 //   - tmux: Jumpdeck's own tmux server on the host. Survives the same, but tmux filters the output.
 //   - plain: one SSH channel kept here, with a scrollback ring replayed on reattach.

@@ -6,6 +6,14 @@ RUN --mount=type=cache,target=/root/.npm npm ci
 COPY web/ ./
 RUN npm run build
 
+# jumpdeck-agent for the hosts (Rust, static musl, linked by rust-lld).
+FROM rust:1-alpine AS agent
+RUN rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl arm-unknown-linux-musleabihf
+WORKDIR /src/agent
+COPY agent/ ./
+RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/src/agent/target \
+    mkdir /agents && sh build.sh /agents
+
 FROM golang:1.27-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
@@ -15,10 +23,9 @@ COPY cmd cmd
 COPY internal internal
 COPY web/embed.go web/
 COPY --from=ui /src/web/dist web/dist
-# go generate builds jumpdeck-agent for the hosts; Jumpdeck embeds it.
+COPY --from=agent /agents/ internal/term/agents/
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
-    go generate ./internal/term \
-    && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /jumpdeck ./cmd/jumpdeck && mkdir -p /data
+    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /jumpdeck ./cmd/jumpdeck && mkdir -p /data
 
 FROM scratch
 COPY --from=build /jumpdeck /jumpdeck
