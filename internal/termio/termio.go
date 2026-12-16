@@ -46,7 +46,11 @@ func (r *Ring) Bytes() []byte {
 	out := make([]byte, 0, len(r.buf))
 	out = append(append(out, r.buf[r.pos:]...), r.buf[:r.pos]...)
 	if r.wrapped {
-		out = out[bytes.IndexByte(out, '\n')+1:] // no newline at all: replay nothing
+		i := bytes.IndexByte(out, '\n')
+		if i < 0 {
+			return nil // no newline at all: replay nothing
+		}
+		out = out[i+1:]
 	}
 	return out
 }
