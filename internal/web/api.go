@@ -2,8 +2,10 @@ package web
 
 import (
 	"crypto/ed25519"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -432,6 +434,29 @@ func (s *Server) stopTunnel(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	s.tunnels.Stop(id)
+	return ok(w)
+}
+
+// --- UI state (workspaces, saved layouts) ---
+
+func (s *Server) getState(w http.ResponseWriter, r *http.Request) error {
+	data, err := s.st.UIState()
+	if err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, err = io.WriteString(w, data)
+	return err
+}
+
+func (s *Server) putState(w http.ResponseWriter, r *http.Request) error {
+	var data json.RawMessage
+	if err := readJSON(r, &data); err != nil {
+		return err
+	}
+	if err := s.st.SetUIState(string(data)); err != nil {
+		return err
+	}
 	return ok(w)
 }
 

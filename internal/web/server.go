@@ -106,6 +106,9 @@ func (s *Server) Handler() http.Handler {
 
 	authed("GET /api/metrics", s.allMetrics)
 
+	authed("GET /api/state", s.getState)
+	authed("PUT /api/state", s.putState)
+
 	open("/api/", func(http.ResponseWriter, *http.Request) error { return errf(404, "no such endpoint") })
 	mux.Handle("/", spa(s.cfg.SPA))
 	return securityHeaders(sameOrigin(mux))

@@ -408,6 +408,23 @@ func (s *Store) AddTermSession(t TermSession) error {
 	return err
 }
 
+// --- UI state: the browser's workspaces and saved layouts, JSON the server doesn't interpret ---
+
+// UIState returns "{}" before the first save.
+func (s *Store) UIState() (string, error) {
+	var data string
+	err := s.db.QueryRow("SELECT data FROM ui_state WHERE id = 1").Scan(&data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "{}", nil
+	}
+	return data, err
+}
+
+func (s *Store) SetUIState(data string) error {
+	_, err := s.db.Exec("INSERT INTO ui_state (id, data) VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET data = excluded.data", data)
+	return err
+}
+
 func (s *Store) DeleteTermSession(id string) error {
 	_, err := s.db.Exec("DELETE FROM term_sessions WHERE id = ?", id)
 	return err
