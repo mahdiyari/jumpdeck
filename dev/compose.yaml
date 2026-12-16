@@ -1,0 +1,17 @@
+# Throwaway Jumpdeck + SSH targets to try changes against: `docker compose -f dev/compose.yaml up -d --build && dev/seed.sh`.
+# Tear down with `down -v`.
+services:
+  jumpdeck:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: jumpdeck:dev
+    ports:
+      - "127.0.0.1:18080:8080"
+  sshd:
+    build: sshd
+  sshd-notmux:
+    build:
+      context: sshd
+      args:
+        TMUX: "0"
