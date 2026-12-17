@@ -158,17 +158,17 @@ func (m *Manager) Create(ctx context.Context, hostID int64, title, persist strin
 		m.prune(client, hostID)
 		release()
 		if s.Kind == kindAgent {
-			s.launch = shellQuote(cwd) + " " + shellQuote(r.launch)
+			s.launch = ShellQuote(cwd) + " " + ShellQuote(r.launch)
 		} else {
 			// Re-source first: the config may have changed while the server kept running.
 			s.launch = tmuxCmd + ` source-file "$HOME/.jumpdeck/tmux.conf" 2>/dev/null; ` +
 				tmuxCmd + " new-session -A -s " + tmuxName(s.ID)
 			if cwd != "" {
-				s.launch += " -c " + shellQuote(cwd)
+				s.launch += " -c " + ShellQuote(cwd)
 			}
 			// No TMUX in the shell: Jumpdeck's tmux is invisible, so `tmux` and tmux-aware tools act as over plain SSH.
 			// JUMPDECK_TMUX tells the shell integration to use tmux passthrough instead.
-			s.launch += " " + shellQuote("env -u TMUX -u TMUX_PANE JUMPDECK_TMUX=1 "+r.launch)
+			s.launch += " " + ShellQuote("env -u TMUX -u TMUX_PANE JUMPDECK_TMUX=1 "+r.launch)
 		}
 		if err := m.st.AddTermSession(store.TermSession{ID: s.ID, HostID: hostID, Title: title, Created: s.Created.Unix(), Kind: s.Kind}); err != nil {
 			return Info{}, err
@@ -205,7 +205,7 @@ func (m *Manager) Create(ctx context.Context, hostID int64, title, persist strin
 	} else {
 		cmd := "exec " + r.launch
 		if cwd != "" {
-			cmd = "cd -- " + shellQuote(cwd) + " 2>/dev/null; " + cmd
+			cmd = "cd -- " + ShellQuote(cwd) + " 2>/dev/null; " + cmd
 		}
 		err = ss.Start(cmd)
 	}
@@ -662,4 +662,4 @@ func newID() string {
 	return hex.EncodeToString(b)
 }
 
-func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+func ShellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }

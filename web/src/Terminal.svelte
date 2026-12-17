@@ -18,7 +18,7 @@
   import { ImageAddon } from '@xterm/addon-image'
   import type { LigaturesAddon } from '@xterm/addon-ligatures'
   import '@xterm/xterm/css/xterm.css'
-  import { api, upload, dropped, uploadLabel, fail, toast, hostName, ui, termStatus, prefs, termTheme, defaultPrefs, type Session } from './state.svelte'
+  import { api, uploadInto, dropped, uploadLabel, fail, toast, hostName, ui, termStatus, prefs, termTheme, defaultPrefs, type Session } from './state.svelte'
   import Icon from './Icon.svelte'
   import { closePane, type Pane } from './workspace.svelte'
   import { chime, copyText, fontStack, NERD_SYMBOLS } from './util'
@@ -522,8 +522,8 @@
       if (!items.length) return
       const label = uploadLabel(items)
       uploading = `Uploading ${label}…`
-      await upload(`/api/hosts/${pane.hostId}/fs/upload?path=${encodeURIComponent(dir)}`, items, (f) => (uploading = `Uploading ${label}… ${Math.round(f * 100)}%`))
-      toast(`Uploaded ${label} to ${dir === '.' ? 'home' : dir}`)
+      if (await uploadInto(pane.hostId, dir, items, (f) => (uploading = `Uploading ${label}… ${Math.round(f * 100)}%`)))
+        toast(`Uploaded ${label} to ${dir === '.' ? 'home' : dir}`)
     } catch (err) {
       fail(err)
     } finally {

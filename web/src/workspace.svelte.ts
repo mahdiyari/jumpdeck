@@ -1,25 +1,29 @@
 // Workspaces are the tab bar's tabs; each holds a tiling layout of panes (terminals, file browsers, stats). The state is
 // saved on the server, so another browser or device reopens the same workspaces on the same live sessions.
-import { api, fail, ui, termStatus, hostName } from './state.svelte'
+import { api, fail, ui, termStatus, hostName, askOk } from './state.svelte'
 import { uid } from './util'
 import { leaves, split, remove, replace, prune, swap, arrange, rects, neighbor, presets, type Node, type Preset, type Split, type Dir } from './layout'
 
 // n: per-host terminal number, stable for the pane's lifetime (absent = 1). name: user-chosen, overrides the shell title.
-// range: a stats pane's time range. An overview pane shows every host; its hostId is 0.
+// range: a stats pane's time range. An overview pane shows every host; its hostId is 0. path: an edit pane's file.
 export type Pane = {
   key: string
-  type: 'term' | 'files' | 'stats' | 'overview'
+  type: 'term' | 'files' | 'stats' | 'overview' | 'edit'
   hostId: number
   sessionId?: string
   cwd?: string
   n?: number
   name?: string
   range?: '1h' | '24h' | '7d' | '30d'
+  path?: string
+  sort?: 'name' | 'size' | 'mtime'
+  desc?: boolean
+  hideDot?: boolean
 }
 // sync: typed input goes to every terminal of the workspace. preset: the last layout preset applied (for cycling).
 export type Space = { key: string; name?: string; layout: Node; focus: string; zoom?: boolean; sync?: boolean; preset?: Preset }
 // A saved layout: a workspace's arrangement and what each pane opens, reopened in one go.
-export type Template = { key: string; name: string; layout: Node; panes: Record<string, { type: Pane['type']; hostId: number; cwd?: string }>; sync?: boolean }
+export type Template = { key: string; name: string; layout: Node; panes: Record<string, { type: Pane['type']; hostId: number; cwd?: string; path?: string }>; sync?: boolean }
 
 export type DragItem =
   | { kind: 'pane'; key: string }
@@ -36,7 +40,7 @@ export const view = { aspect: 1.6 }
 export const paneOf = (key: string) => ws.panes.find((p) => p.key === key)
 export const spaceOf = (pane: string) => ws.spaces.find((s) => leaves(s.layout).includes(pane))
 export const paneLabel = (p: Pane) =>
-  p.type === 'overview' ? 'All hosts' : (p.n ?? 1) > 1 ? `${hostName(p.hostId)} (${p.n})` : hostName(p.hostId)
+  p.type === 'overview' ? 'All hosts' : p.type === 'edit' ? p.path!.split('/').pop()! : (p.n ?? 1) > 1 ? `${hostName(p.hostId)} (${p.n})` : hostName(p.hostId)
 export const paneName = (p: Pane) => p.name || paneLabel(p)
 export function spaceName(s: Space) {
   const p = paneOf(s.focus)
@@ -101,8 +105,31 @@ export function splitPane(at: string, dir?: Split['dir'], type: Pane['type'] = '
   if (s && p && (type === 'overview' || ui.hosts.some((h) => h.id === hostId))) place(s, at, { tab: newPane(type, hostId!, extra) }, dir)
 }
 
-// Closes a pane for good: its terminal session ends.
-export function closePane(key: string) {
+// Opens `path` (absolute) of pane `from`'s host in an editor pane next to `from`, or focuses the one already open on that file.
+export function editFile(from: string, path: string) {
+  const hostId = paneOf(from)?.hostId
+  const p = ws.panes.find((x) => x.type === 'edit' && x.hostId === hostId && x.path === path)
+  const s = p && spaceOf(p.key)
+  if (!p || !s) return splitPane(from, undefined, 'edit', { path })
+  s.focus = p.key
+  ws.active = s.key
+}
+
+// Editor panes with unsaved changes (kept by Editor.svelte): closing one asks first, leaving the page warns.
+export const dirty = new Set<string>()
+addEventListener('beforeunload', (e) => dirty.size && e.preventDefault())
+
+async function discard(keys: string[]) {
+  const d = keys.filter((k) => dirty.has(k)).map((k) => paneOf(k)!.path!)
+  return !d.length || askOk('Discard unsaved changes?', d.length > 1 ? 'These files have unsaved changes:' : `${d[0]} has unsaved changes.`, 'Discard', true, d.length > 1 ? d : undefined)
+}
+
+// Closes a pane for good: its terminal session ends, an editor's unsaved changes are dropped once confirmed.
+export async function closePane(key: string) {
+  if (await discard([key])) end(key)
+}
+
+function end(key: string) {
   const p = paneOf(key)
   if (p?.sessionId) api('DELETE', `/api/sessions/${p.sessionId}`).catch(() => {})
   delete termStatus[key]
@@ -110,8 +137,9 @@ export function closePane(key: string) {
   ws.panes = ws.panes.filter((x) => x.key !== key)
 }
 
-export function closeSpace(s: Space) {
-  for (const k of leaves(s.layout)) closePane(k)
+export async function closeSpace(s: Space) {
+  const ks = leaves(s.layout)
+  if (await discard(ks)) for (const k of ks) end(k)
 }
 
 // Moves a pane into a new workspace right after its own; the view stays where it is.
@@ -209,7 +237,7 @@ export function saveTemplate(s: Space, name: string) {
   const panes: Template['panes'] = {}
   for (const k of leaves(s.layout)) {
     const p = paneOf(k)!
-    panes[k] = { type: p.type, hostId: p.hostId, cwd: termStatus[k]?.cwd ?? p.cwd }
+    panes[k] = { type: p.type, hostId: p.hostId, cwd: termStatus[k]?.cwd ?? p.cwd, path: p.path }
   }
   const t = { key: uid(), name, layout: $state.snapshot(s.layout), panes, sync: s.sync }
   ws.templates = [...ws.templates.filter((x) => x.name !== name), t]
@@ -222,7 +250,7 @@ export function openTemplate(t: Template) {
     const spec = t.panes[k]
     if (!layout) break
     layout = spec && (spec.type === 'overview' || ui.hosts.some((h) => h.id === spec.hostId))
-      ? replace(layout, k, { tab: newPane(spec.type, spec.hostId, spec.cwd ? { cwd: spec.cwd } : {}) })
+      ? replace(layout, k, { tab: newPane(spec.type, spec.hostId, { cwd: spec.cwd, path: spec.path }) })
       : remove(layout, k)
   }
   if (!layout) return fail(new Error(`The hosts of "${t.name}" no longer exist`))

@@ -1,0 +1,51 @@
+<script lang="ts">
+  import Modal from './Modal.svelte'
+  import { ui, type Ask } from './state.svelte'
+
+  let { q }: { q: Ask } = $props()
+  // svelte-ignore state_referenced_locally
+  let value = $state(q.input ?? '')
+  let chosen = ''
+  let form: HTMLFormElement
+
+  function focus(el: HTMLInputElement) {
+    el.focus()
+    el.setSelectionRange(...(q.select ?? [0, el.value.length]))
+  }
+
+  function enter(e: KeyboardEvent) {
+    if (e.key !== 'Enter') return
+    e.preventDefault()
+    form.querySelector<HTMLButtonElement>('button.primary, button.danger')?.click()
+  }
+
+  function done() {
+    q.resolve(chosen ? { button: chosen, value } : null)
+    ui.asks.shift()
+  }
+</script>
+
+<Modal title={q.title} danger={q.danger} onclose={done}>
+  {#if q.message}<p class="ask-msg">{q.message}</p>{/if}
+  {#if q.list?.length}
+    <ul class="ask-list">
+      {#each q.list.slice(0, 8) as l, i (i)}<li class="mono">{l}</li>{/each}
+      {#if q.list.length > 8}<li class="muted">and {q.list.length - 8} more</li>{/if}
+    </ul>
+  {/if}
+  {#if q.input !== undefined}
+    <input class="ask-input" bind:value aria-label={q.title} spellcheck="false" autocomplete="off" use:focus onkeydown={enter} />
+  {/if}
+  <form method="dialog" class="row end" bind:this={form}>
+    {#each q.buttons as b (b.value)}
+      <button class:primary={b.primary} class:danger={b.danger} onclick={() => (chosen = b.value)}>{b.label}</button>
+    {/each}
+  </form>
+</Modal>
+
+<style>
+  .ask-msg { margin: 0 0 8px; overflow-wrap: anywhere; }
+  .ask-list { margin: 0 0 8px; padding-left: 18px; max-height: 40vh; overflow: auto; }
+  .ask-input { width: 100%; margin-bottom: 8px; }
+  button.danger { background: var(--bad); border-color: var(--bad); color: #fff; }
+</style>

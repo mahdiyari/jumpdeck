@@ -45,7 +45,7 @@ var tmuxVersion = regexp.MustCompile(`(\d+)\.(\d+)`)
 // prepare probes the host and uploads the shell integration, and with wantAgent the agent.
 // An error means: plain shell, no integration.
 func (m *Manager) prepare(ctx context.Context, client *ssh.Client, hostID int64, wantAgent bool) (remote, error) {
-	out, err := output(client, "sh -c "+shellQuote(probeScript))
+	out, err := output(client, "sh -c "+ShellQuote(probeScript))
 	if err != nil {
 		return remote{}, fmt.Errorf("probe: %w", err)
 	}

@@ -10,6 +10,7 @@
   } from './workspace.svelte'
   import Terminal from './Terminal.svelte'
   import Files from './Files.svelte'
+  import Editor from './Editor.svelte'
   import Spark from './Spark.svelte'
   import Stats from './Stats.svelte'
   import Overview from './Overview.svelte'
@@ -104,7 +105,7 @@
   const dot = (h: Host) =>
     h.state === 'connected' ? 'ok' : h.state === 'connecting' ? 'warn' : h.reach === 'down' ? 'bad' : ''
 
-  const icons: Record<Pane['type'], IconName> = { term: 'terminal', files: 'folder', stats: 'activity', overview: 'gauge' }
+  const icons: Record<Pane['type'], IconName> = { term: 'terminal', files: 'folder', stats: 'activity', overview: 'gauge', edit: 'file' }
   const icon = (p?: Pane): IconName => icons[p?.type ?? 'term']
   const shellTitle = (p: Pane) => (p.name ? '' : (termStatus[p.key]?.title ?? ''))
   const fullName = (p: Pane) => (shellTitle(p) ? `${paneName(p)}: ${shellTitle(p)}` : paneName(p))
@@ -291,7 +292,7 @@
     const items: MenuItem[] = [{ label: 'Rename', run: () => (renaming = p.key) }]
     if (p.type === 'term')
       items.push({ label: cwd ? `Files in ${cwd}` : 'Files here (directory unknown)', disabled: !cwd, run: () => splitPane(p.key, undefined, 'files', { cwd }) })
-    if (p.type === 'term' || p.type === 'files') items.push({ label: `Stats for ${hostName(p.hostId)}`, run: () => splitPane(p.key, undefined, 'stats') })
+    if (p.type === 'term' || p.type === 'files' || p.type === 'edit') items.push({ label: `Stats for ${hostName(p.hostId)}`, run: () => splitPane(p.key, undefined, 'stats') })
     items.push(
       { label: 'Move to a new workspace', hint: 'Alt+Shift+X', run: () => breakOut(p.key) },
       ...others.map((t) => ({ label: `Move to ${spaceName(t)}`, run: () => moveTo(p.key, t.key) })),
@@ -708,9 +709,11 @@
           {#if p.type === 'term'}
             <Terminal bind:pane={ws.panes[i]} visible={!!r} focused={p.key === focus} sync={!!ps?.sync} peers={ps?.sync ? leaves(ps.layout) : []} />
           {:else if p.type === 'files'}
-            <Files bind:pane={ws.panes[i]} onterminal={(cwd) => splitPane(p.key, undefined, 'term', { cwd })} />
+            <Files bind:pane={ws.panes[i]} visible={!!r} onterminal={(cwd) => splitPane(p.key, undefined, 'term', { cwd })} />
           {:else if p.type === 'stats'}
             <Stats bind:pane={ws.panes[i]} visible={!!r} />
+          {:else if p.type === 'edit'}
+            <Editor bind:pane={ws.panes[i]} visible={!!r} focused={p.key === focus} />
           {:else}
             <Overview pane={p} />
           {/if}

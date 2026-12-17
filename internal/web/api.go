@@ -10,13 +10,11 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"golang.org/x/crypto/ssh"
 
 	"github.com/mahdiyari/jumpdeck/internal/metrics"
-	"github.com/mahdiyari/jumpdeck/internal/progress"
 	"github.com/mahdiyari/jumpdeck/internal/sshpool"
 	"github.com/mahdiyari/jumpdeck/internal/store"
 )
@@ -324,42 +322,11 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	// Connecting and setting up a host can take a while, so the steps stream as NDJSON lines {"step", "ms"} once the
-	// first one starts, then {"result"} or {"status", "body"} (what the plain response would have been).
-	start := time.Now()
-	enc := json.NewEncoder(w)
-	var mu sync.Mutex
-	streaming, finished := false, false
-	ctx := progress.With(r.Context(), func(step string) {
-		mu.Lock()
-		defer mu.Unlock()
-		if finished {
-			return // a shared dial outlives this request
-		}
-		if !streaming {
-			w.Header().Set("Content-Type", "application/x-ndjson")
-			w.Header().Set("X-Accel-Buffering", "no") // nginx would hold the lines back
-			streaming = true
-		}
-		enc.Encode(map[string]any{"step": step, "ms": time.Since(start).Milliseconds()})
-		http.NewResponseController(w).Flush()
+	// Connecting and setting up a host can take a while.
+	return streamSteps(w, r, func(ctx context.Context) (any, error) {
+		info, err := s.terms.Create(ctx, h.ID, h.Name, h.Persist, b.Cols, b.Rows, b.Cwd)
+		return info, upstream(err)
 	})
-	info, err := s.terms.Create(ctx, h.ID, h.Name, h.Persist, b.Cols, b.Rows, b.Cwd)
-	mu.Lock()
-	defer mu.Unlock()
-	finished = true
-	switch {
-	case !streaming && err != nil:
-		return upstream(err)
-	case !streaming:
-		writeJSON(w, 200, info)
-	case err != nil:
-		code, body := errResponse(r, upstream(err))
-		enc.Encode(map[string]any{"status": code, "body": body})
-	default:
-		enc.Encode(map[string]any{"result": info})
-	}
-	return nil
 }
 
 func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request) error {

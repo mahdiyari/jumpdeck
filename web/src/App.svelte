@@ -3,6 +3,7 @@
   import Login from './Login.svelte'
   import Workspace from './Workspace.svelte'
   import HostKeyDialog from './HostKeyDialog.svelte'
+  import AskDialog from './AskDialog.svelte'
   import Toasts from './Toasts.svelte'
 
   let bootError = $state('')
@@ -35,5 +36,7 @@
 
 {#if ui.hostkeys[0]}
   {#key ui.hostkeys[0]}<HostKeyDialog item={ui.hostkeys[0]} />{/key}
+{:else if ui.asks[0]}
+  {#key ui.asks[0]}<AskDialog q={ui.asks[0]} />{/key}
 {/if}
 <Toasts />

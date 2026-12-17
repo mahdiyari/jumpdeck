@@ -145,7 +145,37 @@ export const ui = $state({
   sessions: [] as Session[],
   toasts: [] as { id: number; msg: string }[],
   hostkeys: [] as { info: HostKey; resolve: (ok: boolean) => void }[],
+  asks: [] as Ask[],
 })
+
+// A question in the house dialog (AskDialog.svelte), instead of prompt() / confirm(). input: a text field with this
+// initial value (select: the range preselected in it). The primary button answers Enter.
+export type AskButton = { label: string; value: string; primary?: boolean; danger?: boolean }
+export type Ask = {
+  title: string
+  message?: string
+  list?: string[]
+  input?: string
+  select?: [number, number]
+  danger?: boolean
+  buttons: AskButton[]
+  resolve: (r: { button: string; value: string } | null) => void
+}
+export function ask(q: Omit<Ask, 'resolve'>): Promise<{ button: string; value: string } | null> {
+  const { promise, resolve } = Promise.withResolvers<{ button: string; value: string } | null>()
+  ui.asks.push({ ...q, resolve })
+  return promise
+}
+// A text answer, or null on cancel.
+export async function askText(title: string, input: string, ok: string, select?: [number, number], message?: string): Promise<string | null> {
+  const r = await ask({ title, message, input, select, buttons: [{ label: 'Cancel', value: '' }, { label: ok, value: 'ok', primary: true }] })
+  return r?.button === 'ok' ? r.value : null
+}
+// true once the user chose ok (a destructive action when danger).
+export async function askOk(title: string, message: string, ok: string, danger = false, list?: string[]): Promise<boolean> {
+  const r = await ask({ title, message, list, danger, buttons: [{ label: 'Cancel', value: '' }, { label: ok, value: 'ok', primary: !danger, danger }] })
+  return r?.button === 'ok'
+}
 
 export class ApiError extends Error {
   status: number
@@ -192,7 +222,7 @@ function confirmHostKey(info: HostKey): Promise<boolean> {
   return p
 }
 
-async function handleError<T>(path: string, status: number, data: Record<string, any>, retry: () => Promise<T>): Promise<T> {
+export async function handleError<T>(path: string, status: number, data: Record<string, any>, retry: () => Promise<T>): Promise<T> {
   if (status === 401 && !credPaths.includes(path)) ui.view = 'login'
   if (status === 409 && data.error === 'hostkey') {
     if (await confirmHostKey(data as HostKey)) return retry()
@@ -260,8 +290,9 @@ export function uploadLabel(items: UploadItem[]): string {
   return top.size === 1 ? [...top][0] : `${top.size} items`
 }
 
-export function upload(url: string, items: UploadItem[], onprogress: (frac: number) => void): Promise<void> {
-  const { promise, resolve, reject } = Promise.withResolvers<void>()
+// skipped: files left alone because they existed (with ?skip=1). An abort rejects with an AbortError.
+export function upload(url: string, items: UploadItem[], onprogress: (frac: number) => void, signal?: AbortSignal): Promise<{ skipped: string[] }> {
+  const { promise, resolve, reject } = Promise.withResolvers<{ skipped: string[] }>()
   const fd = new FormData()
   // Go's multipart strips folders from file names, so the relative path goes in a field before its file
   for (const i of items) i.file ? (fd.append('path', i.path), fd.append('file', i.file)) : fd.append('dir', i.path)
@@ -269,18 +300,56 @@ export function upload(url: string, items: UploadItem[], onprogress: (frac: numb
   x.open('POST', url)
   x.upload.onprogress = (e) => e.lengthComputable && onprogress(e.loaded / e.total)
   x.onload = () => {
-    if (x.status < 300) return resolve()
     let data
     try {
       data = JSON.parse(x.responseText)
     } catch {
       data = { error: x.statusText || `HTTP ${x.status}` }
     }
-    handleError(url.split('?')[0], x.status, data, () => upload(url, items, onprogress)).then(resolve, reject)
+    if (x.status < 300) return resolve({ skipped: data.skipped ?? [] })
+    handleError(url.split('?')[0], x.status, data, () => upload(url, items, onprogress, signal)).then(resolve, reject)
   }
   x.onerror = () => reject(new Error('upload failed'))
+  x.onabort = () => reject(new DOMException('upload cancelled', 'AbortError'))
+  signal?.addEventListener('abort', () => x.abort())
   x.send(fd)
   return promise
 }
+
+// Uploads into dir of the host, asking first when names at the top already exist there (names: the folder's entries,
+// when the caller has them). Resolves false when the user cancelled.
+export async function uploadInto(hostId: number, dir: string, items: UploadItem[], onprogress: (frac: number) => void, signal?: AbortSignal, names?: string[]): Promise<boolean> {
+  const base = `/api/hosts/${hostId}/fs`
+  names ??= (await api<{ entries: { name: string }[] }>('GET', `${base}?path=${encodeURIComponent(dir)}`)).entries.map((e) => e.name)
+  const taken = new Set(names)
+  const clash = [...new Set(items.map((i) => i.path.split('/')[0]))].filter((n) => taken.has(n))
+  let skip = false
+  if (clash.length) {
+    const r = await ask({
+      title: clash.length === 1 ? `"${clash[0]}" already exists` : `${clash.length} items already exist`,
+      message: 'Folders are merged. Replace the files that exist, or keep them and upload only the new ones?',
+      list: clash.length > 1 ? clash : undefined,
+      buttons: [
+        { label: 'Cancel', value: '' },
+        { label: 'Keep existing', value: 'skip' },
+        { label: 'Replace', value: 'replace', primary: true },
+      ],
+    })
+    if (!r?.button) return false
+    skip = r.button === 'skip'
+  }
+  const { skipped } = await upload(`${base}/upload?path=${encodeURIComponent(dir)}${skip ? '&skip=1' : ''}`, items, onprogress, signal)
+  if (skipped.length) toast(`Kept ${skipped.length} existing ${skipped.length === 1 ? 'file' : 'files'}`)
+  return true
+}
+
+// Bumped after a change to folders of a host (absolute paths), so every Files pane showing one of them reloads.
+export const fsChanged = $state({ n: 0, hostId: 0, dirs: [] as string[] })
+export function touched(hostId: number, dirs: string[]) {
+  fsChanged.hostId = hostId
+  fsChanged.dirs = dirs
+  fsChanged.n++
+}
+export const dirOf = (p: string) => p.replace(/\/[^/]+\/?$/, '') || '/'
 
 export const hostName = (id: number) => ui.hosts.find((h) => h.id === id)?.name ?? `#${id}`

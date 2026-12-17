@@ -2,6 +2,7 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/mahdiyari/jumpdeck/internal/metrics"
+	"github.com/mahdiyari/jumpdeck/internal/progress"
 	"github.com/mahdiyari/jumpdeck/internal/sshpool"
 	"github.com/mahdiyari/jumpdeck/internal/store"
 	"github.com/mahdiyari/jumpdeck/internal/term"
@@ -88,6 +90,9 @@ func (s *Server) Handler() http.Handler {
 	authed("POST /api/hosts/{id}/fs/rename", s.fsRename)
 	authed("POST /api/hosts/{id}/fs/delete", s.fsDelete)
 	authed("POST /api/hosts/{id}/fs/chmod", s.fsChmod)
+	authed("POST /api/hosts/{id}/fs/paste", s.fsPaste)
+	authed("GET /api/hosts/{id}/fs/file", s.fsReadFile)
+	authed("PUT /api/hosts/{id}/fs/file", s.fsWriteFile)
 
 	authed("GET /api/known_hosts", s.listKnownHosts)
 	authed("POST /api/known_hosts", s.trustKnownHost)
@@ -176,6 +181,45 @@ func errResponse(r *http.Request, err error) (int, any) {
 		slog.Error("request failed", "method", r.Method, "path", r.URL.Path, "err", err)
 		return http.StatusInternalServerError, map[string]string{"error": err.Error()}
 	}
+}
+
+// streamSteps runs slow work fn, streaming its progress.Step lines as NDJSON {"step", "ms"} once the first one starts,
+// then {"result"} or {"status", "body"} (what the plain response would have been). Without steps it answers plainly.
+func streamSteps(w http.ResponseWriter, r *http.Request, fn func(ctx context.Context) (any, error)) error {
+	start := time.Now()
+	enc := json.NewEncoder(w)
+	var mu sync.Mutex
+	streaming, finished := false, false
+	ctx := progress.With(r.Context(), func(step string) {
+		mu.Lock()
+		defer mu.Unlock()
+		if finished {
+			return // a shared dial outlives this request
+		}
+		if !streaming {
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			w.Header().Set("X-Accel-Buffering", "no") // nginx would hold the lines back
+			streaming = true
+		}
+		enc.Encode(map[string]any{"step": step, "ms": time.Since(start).Milliseconds()})
+		http.NewResponseController(w).Flush()
+	})
+	res, err := fn(ctx)
+	mu.Lock()
+	defer mu.Unlock()
+	finished = true
+	switch {
+	case !streaming && err != nil:
+		return err
+	case !streaming:
+		writeJSON(w, 200, res)
+	case err != nil:
+		code, body := errResponse(r, err)
+		enc.Encode(map[string]any{"status": code, "body": body})
+	default:
+		enc.Encode(map[string]any{"result": res})
+	}
+	return nil
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
