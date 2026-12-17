@@ -1,25 +1,28 @@
 <script lang="ts" module>
   // What Cut / Copy put aside, for a paste in any Files pane, also one on another host.
-  const clip = $state({ hostId: 0, paths: [] as string[], move: false })
+  const clip = $state({ hostId: 0, root: false, paths: [] as string[], move: false })
+  // A drag of rows, seen by every Files pane: target is the data-drop key under the pointer.
+  const dnd = $state({ on: false, owner: '', hostId: 0, root: false, paths: [] as string[], label: '', x: 0, y: 0, target: '', copy: false })
   const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
 </script>
 
 <script lang="ts">
   import { onMount, untrack, tick } from 'svelte'
   import { SvelteSet } from 'svelte/reactivity'
-  import { api, fail, toast, askOk, askText, dropped, asUploads, uploadLabel, uploadInto, hostName, fsChanged, touched, dirOf, type UploadItem } from './state.svelte'
-  import { editFile, type Pane } from './workspace.svelte'
+  import { api, fail, toast, askOk, askText, dropped, asUploads, uploadLabel, uploadInto, hostName, fsChanged, touched, dirOf, termStatus, type UploadItem } from './state.svelte'
+  import { editFile, paneOf, spaceOf, type Pane } from './workspace.svelte'
+  import { leaves } from './layout'
   import { fmtBytes, copyText } from './util'
   import Icon from './Icon.svelte'
   import Menu, { type MenuItem } from './Menu.svelte'
   import Modal from './Modal.svelte'
 
-  type Entry = { name: string; size: number; mode: string; perm: string; isDir: boolean; isLink: boolean; target?: string; mtime: number }
+  type Entry = { name: string; size: number; mode: string; perm: string; isDir: boolean; isLink: boolean; target?: string; mtime: number; owner: string; group: string }
   type Task = { id: number; label: string; frac?: number; cancel?: () => void }
 
   let { pane = $bindable(), visible = true, onterminal }: { pane: Pane; visible?: boolean; onterminal: (cwd: string) => void } = $props()
 
-  const base = `/api/hosts/${pane.hostId}/fs`
+  const base = $derived(`/api/hosts/${pane.hostId}/${pane.sudo ? 'rootfs' : 'fs'}`)
   const dateFmt = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'short' })
 
   let path = $state('')
@@ -59,6 +62,22 @@
   const chosen = $derived(shown.filter((e) => selected.has(e.name)))
   const hiddenCount = $derived(entries.length - shown.length)
   const cut = $derived(clip.move && clip.hostId === pane.hostId ? new Set(clip.paths) : new Set<string>())
+
+  function toggleRoot() {
+    pane.sudo = !pane.sudo || undefined
+    load(path)
+  }
+
+  // Following a terminal: its cd's move this pane along. Offered for a terminal of this host in the same workspace.
+  const linked = $derived(pane.link && paneOf(pane.link)?.type === 'term' ? pane.link : '')
+  const linkable = $derived.by(() => {
+    const s = spaceOf(pane.key)
+    return s ? leaves(s.layout).find((k) => paneOf(k)?.type === 'term' && paneOf(k)?.hostId === pane.hostId) : undefined
+  })
+  $effect(() => {
+    const cwd = linked && termStatus[linked]?.cwd
+    if (cwd) untrack(() => cwd !== path && load(cwd))
+  })
 
   async function load(p: string) {
     loading = true
@@ -136,7 +155,7 @@
     if (entries.some((e) => e.name === n)) return fail(new Error(`"${n}" already exists`))
     const dir = path
     await act('Creating file', [dir], async () => {
-      await uploadInto(pane.hostId, dir, [{ path: n, file: new File([], n) }], () => {}, undefined, [])
+      await uploadInto(base, dir, [{ path: n, file: new File([], n) }], () => {}, undefined, [])
       editFile(pane.key, abs(n))
     })
     pick(n)
@@ -176,28 +195,96 @@
   function toClip(list: Entry[], move: boolean) {
     if (!list.length) return
     clip.hostId = pane.hostId
+    clip.root = !!pane.sudo
     clip.paths = list.map((e) => abs(e.name))
     clip.move = move
     toast(`${move ? 'Cut' : 'Copied'} ${list.length === 1 ? list[0].name : `${list.length} items`}: paste in any Files pane`)
   }
 
   async function paste(dir = path) {
-    const { hostId: from, move } = clip
-    const paths = [...clip.paths]
-    if (!paths.length) return
+    if (clip.paths.length && (await transfer(clip.hostId, clip.root, [...clip.paths], clip.move, pane.hostId, !!pane.sudo, dir)) && clip.move) clip.paths = []
+  }
+
+  // Copies or moves paths of one host (as root or not) into dir of another (or the same); true when it worked.
+  async function transfer(from: number, fromRoot: boolean, paths: string[], move: boolean, to: number, toRoot: boolean, dir: string) {
     const what = paths.length === 1 ? paths[0].split('/').pop() : `${paths.length} items`
-    const t = $state<Task>({ id: ++taskId, label: `${move ? 'Moving' : 'Copying'} ${what}${from === pane.hostId ? '' : ` from ${hostName(from)}`}` })
+    const ctl = new AbortController()
+    const t = $state<Task>({ id: ++taskId, label: `${move ? 'Moving' : 'Copying'} ${what}${from === to ? '' : ` from ${hostName(from)}`}`, cancel: () => ctl.abort() })
     tasks.push(t)
     try {
-      await api('POST', `${base}/paste?path=${encodeURIComponent(dir)}`, { from, paths, move }, (step) => (t.label = step))
-      if (move) clip.paths = []
+      const url = `/api/hosts/${to}/${toRoot ? 'rootfs' : 'fs'}/paste?path=${encodeURIComponent(dir)}`
+      await api('POST', url, { from, fromRoot, paths, move }, (step) => (t.label = step), ctl.signal)
+      return true
     } catch (e) {
-      fail(e)
+      // what was copied before the cancel stays, as in other file managers
+      if ((e as Error).name !== 'AbortError') fail(e)
+      return false
     } finally {
       tasks = tasks.filter((x) => x.id !== t.id)
-      touched(pane.hostId, [dir])
+      touched(to, [dir])
       if (move) touched(from, [...new Set(paths.map(dirOf))])
     }
+  }
+
+  // Dragging rows (mouse or pen) onto a folder row, a crumb or any Files pane: a move within one host, a copy to
+  // another host (or between root and not), or with Ctrl / Alt held.
+  const dropKey = (dir: string) => `${pane.hostId}|${pane.sudo ? 1 : 0}|${dir}`
+  let press: { x: number; y: number; e: Entry } | null = null
+  let swallowClick = false
+
+  function rowDown(e: Entry, ev: PointerEvent) {
+    if (ev.button !== 0 || ev.pointerType === 'touch' || ev.shiftKey || ev.ctrlKey || ev.metaKey) return
+    press = { x: ev.clientX, y: ev.clientY, e }
+    addEventListener('pointermove', dragMove)
+    addEventListener('pointerup', dragEnd)
+    addEventListener('keydown', dragKey, true)
+  }
+
+  function dragMove(ev: PointerEvent) {
+    if (!press) return
+    if (!dnd.on) {
+      if (Math.hypot(ev.clientX - press.x, ev.clientY - press.y) < 6) return
+      if (!selected.has(press.e.name)) pick(press.e.name)
+      const list = targets(press.e)
+      Object.assign(dnd, { on: true, owner: pane.key, hostId: pane.hostId, root: !!pane.sudo, paths: list.map((x) => abs(x.name)), label: list.length === 1 ? list[0].name : `${list.length} items` })
+      document.documentElement.classList.add('jd-dragging')
+    }
+    dnd.x = ev.clientX
+    dnd.y = ev.clientY
+    dnd.target = document.elementFromPoint(ev.clientX, ev.clientY)?.closest<HTMLElement>('[data-drop]')?.dataset.drop ?? ''
+    dnd.copy = ev.ctrlKey || ev.altKey || (!!dnd.target && !dnd.target.startsWith(`${dnd.hostId}|${dnd.root ? 1 : 0}|`))
+  }
+
+  function dragStop() {
+    removeEventListener('pointermove', dragMove)
+    removeEventListener('pointerup', dragEnd)
+    removeEventListener('keydown', dragKey, true)
+    document.documentElement.classList.remove('jd-dragging')
+    press = null
+    dnd.on = false
+    dnd.target = ''
+  }
+
+  function dragEnd() {
+    const { on, target, paths, hostId, root, copy } = dnd
+    dragStop()
+    if (!on) return
+    swallowClick = true // the click that ends a drag is not a selection
+    setTimeout(() => (swallowClick = false))
+    if (!target) return
+    const [h, r] = target.split('|', 2)
+    const dir = target.slice(h.length + r.length + 2)
+    const same = +h === hostId && (r === '1') === root
+    if (same && paths.some((p) => dir === p || dir.startsWith(p + '/'))) return // onto itself
+    if (same && !copy && paths.every((p) => dirOf(p) === dir)) return // already there
+    transfer(hostId, root, paths, !copy, +h, r === '1', dir)
+  }
+
+  function dragKey(ev: KeyboardEvent) {
+    if (ev.key !== 'Escape') return
+    ev.preventDefault()
+    ev.stopPropagation()
+    dragStop()
   }
 
   async function send(items: UploadItem[], dir = path) {
@@ -206,7 +293,7 @@
     const t = $state<Task>({ id: ++taskId, label: `Uploading ${uploadLabel(items)}`, frac: 0, cancel: () => ctl.abort() })
     tasks.push(t)
     try {
-      await uploadInto(pane.hostId, dir, items, (f) => (t.frac = f), ctl.signal, dir === path ? entries.map((e) => e.name) : undefined)
+      await uploadInto(base, dir, items, (f) => (t.frac = f), ctl.signal, dir === path ? entries.map((e) => e.name) : undefined)
     } catch (e) {
       if ((e as Error).name !== 'AbortError') fail(e)
     } finally {
@@ -271,6 +358,7 @@
   }
 
   function click(e: Entry, ev: MouseEvent) {
+    if (swallowClick) return
     grid.focus()
     if (ev.shiftKey && anchor) {
       const [a, b] = [shown.findIndex((x) => x.name === anchor), shown.findIndex((x) => x.name === e.name)].sort((x, y) => x - y)
@@ -365,13 +453,14 @@
 </script>
 
 <div class="files">
-  <div class="toolbar">
+  <div class="toolbar" class:root={pane.sudo}>
     <button class="icon" title="Parent folder (Backspace)" aria-label="Parent folder" disabled={path === '/'} onclick={() => load(parent())}><Icon name="arrow-up" /></button>
     <button class="icon" title="Refresh" aria-label="Refresh" onclick={() => load(path)}><Icon name="refresh-cw" /></button>
+    {#if pane.sudo}<span class="root-badge" title="Working as root, through sudo">root</span>{/if}
     <nav class="crumbs" aria-label="Path">
       {#each crumbs as c, i (c.path)}
         {#if i > 1}<span class="muted">/</span>{/if}
-        <button class="link" onclick={() => load(c.path)} ondragover={dragover} ondrop={(e) => drop(e, c.path)}>{c.name}</button>
+        <button class="link" class:drop-on={dnd.on && dnd.target === dropKey(c.path)} data-drop={dropKey(c.path)} onclick={() => load(c.path)} ondragover={dragover} ondrop={(e) => drop(e, c.path)}>{c.name}</button>
       {/each}
     </nav>
     <form class="path-form" onsubmit={(e) => (e.preventDefault(), load(input))}>
@@ -382,6 +471,17 @@
     <button class="icon" title="Upload files" aria-label="Upload files" onclick={() => picker.click()}><Icon name="upload" /></button>
     <button class="icon" title="Paste (Ctrl+V)" aria-label="Paste" disabled={!clip.paths.length} onclick={() => paste()}><Icon name="clipboard-paste" /></button>
     <button class="icon" title="Open terminal here" aria-label="Open terminal here" onclick={() => onterminal(path)}><Icon name="terminal" /></button>
+    {#if linked || linkable}
+      <button
+        class="icon"
+        class:on={!!linked}
+        title={linked ? 'Following the terminal: click to stop' : 'Follow the terminal: go where it cds'}
+        aria-label="Follow the terminal"
+        aria-pressed={!!linked}
+        onclick={() => (pane.link = linked ? undefined : linkable)}><Icon name="link" /></button
+      >
+    {/if}
+    <button class="icon" class:on={pane.sudo} title={pane.sudo ? 'Working as root (sudo): click to go back to your user' : 'Work as root, through sudo'} aria-label="Work as root" aria-pressed={!!pane.sudo} onclick={toggleRoot}><Icon name="shield" /></button>
     <button class="icon" class:on={!pane.hideDot} title="Show hidden files" aria-label="Show hidden files" aria-pressed={!pane.hideDot} onclick={() => (pane.hideDot = !pane.hideDot)}><Icon name="eye" /></button>
     <input type="file" multiple hidden bind:this={picker} onchange={() => (send(asUploads(picker.files ?? [])), (picker.value = ''))} />
   </div>
@@ -402,7 +502,8 @@
   <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events (keys live on the grid: Escape clears) -->
   <div
     class="listing"
-    class:dragging
+    class:dragging={dragging || (dnd.on && dnd.target === dropKey(path))}
+    data-drop={dropKey(path)}
     class:loading
     ondragover={dragover}
     ondragleave={(e) => !e.currentTarget.contains(e.relatedTarget as Node) && (dragging = false)}
@@ -424,6 +525,7 @@
           <th aria-sort={ariaSort('name')}><button class="sort" onclick={() => sortBy('name')}>Name</button></th>
           <th class="num" aria-sort={ariaSort('size')}><button class="sort" onclick={() => sortBy('size')}>Size</button></th>
           <th class="perm">Permissions</th>
+          <th class="owner">Owner</th>
           <th aria-sort={ariaSort('mtime')}><button class="sort" onclick={() => sortBy('mtime')}>Modified</button></th>
           <th><span class="sr">Actions</span></th>
         </tr>
@@ -435,7 +537,9 @@
             aria-selected={selected.has(e.name)}
             class:cursor={cursor === e.name}
             class:cut={cut.has(abs(e.name))}
-            class:drop={dropRow === e.name}
+            class:drop={dropRow === e.name || (dnd.on && e.isDir && dnd.target === dropKey(abs(e.name)))}
+            data-drop={e.isDir ? dropKey(abs(e.name)) : undefined}
+            onpointerdown={(ev) => rowDown(e, ev)}
             onclick={(ev) => click(e, ev)}
             ondblclick={() => open(e)}
             oncontextmenu={(ev) => (ev.preventDefault(), ev.stopPropagation(), rowMenu(e, ev.clientX, ev.clientY))}
@@ -448,6 +552,7 @@
             </td>
             <td class="num">{e.isDir ? '' : fmtBytes(e.size)}</td>
             <td class="mono perm" title={e.mode}>{e.perm}</td>
+            <td class="owner" title="owner {e.owner}, group {e.group}">{e.owner === e.group ? e.owner : `${e.owner}:${e.group}`}</td>
             <td>{dateFmt.format(e.mtime * 1000)}</td>
             <td class="row-actions">
               <button
@@ -464,7 +569,7 @@
             </td>
           </tr>
         {:else}
-          {#if !loading && !err}<tr><td colspan="5" class="muted">{hiddenCount ? `Only hidden files here (${hiddenCount}).` : 'Empty folder. Drop files here to upload.'}</td></tr>{/if}
+          {#if !loading && !err}<tr><td colspan="6" class="muted">{hiddenCount ? `Only hidden files here (${hiddenCount}).` : 'Empty folder. Drop files here to upload.'}</td></tr>{/if}
         {/each}
       </tbody>
     </table>
@@ -481,12 +586,19 @@
   </footer>
 </div>
 
+{#if dnd.on && dnd.owner === pane.key}
+  <div class="drag-ghost" style:left="{dnd.x + 14}px" style:top="{dnd.y + 10}px">
+    <Icon name={dnd.copy ? 'copy' : 'scissors'} size={14} />{dnd.copy ? 'Copy' : 'Move'} {dnd.label}
+  </div>
+{/if}
+
 {#if menu}
   <Menu x={menu.x} y={menu.y} items={menu.items} label="File actions" onclose={() => (menu = null)} />
 {/if}
 
 {#if chmodFor}
   <Modal title={chmodFor.entries.length === 1 ? `Permissions of "${chmodFor.entries[0].name}"` : `Permissions of ${chmodFor.entries.length} items`} onclose={() => ((chmodFor = null), grid.focus())}>
+    {#if chmodFor.entries.length === 1}<p class="muted">Owner {chmodFor.entries[0].owner}, group {chmodFor.entries[0].group}</p>{/if}
     <table class="perms">
       <thead><tr><th></th><th>Read</th><th>Write</th><th>Execute</th></tr></thead>
       <tbody>
@@ -519,6 +631,8 @@
 
 <style>
   .toolbar .icon.on { color: var(--accent); }
+  .toolbar.root { border-bottom-color: var(--warn); }
+  .toolbar.root .icon.on :global(.i-shield) { color: var(--warn); }
   .tasks { display: flex; flex-direction: column; gap: 2px; padding: 4px 12px; border-bottom: 1px solid var(--line); }
   .task { display: flex; gap: 8px; align-items: center; min-width: 0; }
   .task .label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1 auto; }
@@ -535,6 +649,21 @@
   table[role='grid']:focus-visible tr.cursor { outline: 1px solid var(--accent); outline-offset: -1px; }
   tr.cut { opacity: 0.5; }
   tr.drop { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .crumbs .drop-on { outline: 2px solid var(--accent); border-radius: 3px; }
+  .drag-ghost {
+    position: fixed;
+    z-index: 1000;
+    pointer-events: none;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 8px;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    background: var(--bg2);
+    box-shadow: 0 4px 12px var(--shadow);
+    white-space: nowrap;
+  }
   /* the name column takes the spare width and truncates; the others fit their content */
   td.name { width: 100%; max-width: 0; }
   td.name > div { display: flex; align-items: center; gap: 6px; }
@@ -549,6 +678,10 @@
   .perms th[scope='row'] { text-align: left; }
   .octal { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
   .octal input { width: 6ch; }
+  .owner { color: var(--muted); }
+  @container (max-width: 640px) {
+    .owner { display: none; }
+  }
   @container (max-width: 520px) {
     .perm { display: none; }
   }

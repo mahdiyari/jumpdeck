@@ -522,7 +522,7 @@
       if (!items.length) return
       const label = uploadLabel(items)
       uploading = `Uploading ${label}…`
-      if (await uploadInto(pane.hostId, dir, items, (f) => (uploading = `Uploading ${label}… ${Math.round(f * 100)}%`)))
+      if (await uploadInto(`/api/hosts/${pane.hostId}/fs`, dir, items, (f) => (uploading = `Uploading ${label}… ${Math.round(f * 100)}%`)))
         toast(`Uploaded ${label} to ${dir === '.' ? 'home' : dir}`)
     } catch (err) {
       fail(err)

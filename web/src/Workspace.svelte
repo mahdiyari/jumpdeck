@@ -291,7 +291,7 @@
     const others = ws.spaces.filter((t) => t !== s)
     const items: MenuItem[] = [{ label: 'Rename', run: () => (renaming = p.key) }]
     if (p.type === 'term')
-      items.push({ label: cwd ? `Files in ${cwd}` : 'Files here (directory unknown)', disabled: !cwd, run: () => splitPane(p.key, undefined, 'files', { cwd }) })
+      items.push({ label: cwd ? `Files in ${cwd}` : 'Files here (directory unknown)', disabled: !cwd, run: () => splitPane(p.key, undefined, 'files', { cwd, link: p.key }) })
     if (p.type === 'term' || p.type === 'files' || p.type === 'edit') items.push({ label: `Stats for ${hostName(p.hostId)}`, run: () => splitPane(p.key, undefined, 'stats') })
     items.push(
       { label: 'Move to a new workspace', hint: 'Alt+Shift+X', run: () => breakOut(p.key) },

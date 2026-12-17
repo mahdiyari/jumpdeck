@@ -2,6 +2,7 @@ package web
 
 import (
 	"archive/zip"
+	"bufio"
 	"cmp"
 	"context"
 	"crypto/rand"
@@ -26,13 +27,44 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+// asRoot: the request came in under /rootfs/, the file routes run as root through sudo.
+func asRoot(r *http.Request) bool { return strings.Contains(r.URL.Path, "/rootfs") }
+
 func (s *Server) sftpFor(r *http.Request) (*sftp.Client, func(), error) {
 	id, err := pathID(r)
 	if err != nil {
 		return nil, nil, err
 	}
-	sc, release, err := s.pool.SFTP(r.Context(), id)
+	return s.sftpAs(r.Context(), id, asRoot(r))
+}
+
+func (s *Server) sftpAs(ctx context.Context, hostID int64, root bool) (*sftp.Client, func(), error) {
+	if root {
+		sc, release, err := s.pool.SudoSFTP(ctx, hostID, "")
+		return sc, release, upstream(err)
+	}
+	sc, release, err := s.pool.SFTP(ctx, hostID)
 	return sc, release, upstream(err)
+}
+
+// sudoLogin gives sudo on the host its password, for the /rootfs/ routes and root commands.
+func (s *Server) sudoLogin(w http.ResponseWriter, r *http.Request) error {
+	var b struct {
+		Password string `json:"password"`
+	}
+	if err := readJSON(r, &b); err != nil {
+		return err
+	}
+	id, err := pathID(r)
+	if err != nil {
+		return err
+	}
+	_, release, err := s.pool.SudoSFTP(r.Context(), id, b.Password)
+	if err != nil {
+		return upstream(err)
+	}
+	release()
+	return ok(w)
 }
 
 // absPath resolves p against the remote home directory.
@@ -71,6 +103,57 @@ type entry struct {
 	IsLink bool   `json:"isLink"`
 	Target string `json:"target,omitempty"` // a symlink's target
 	Mtime  int64  `json:"mtime"`
+	Owner  string `json:"owner"`
+	Group  string `json:"group"`
+}
+
+// idNames maps a host's user and group ids to names, from /etc/passwd and /etc/group, cached for a few minutes.
+// shortcut: users from LDAP and the like show as numbers; run getent over SSH if that matters.
+type idNames struct {
+	at            time.Time
+	users, groups map[uint32]string
+}
+
+func (s *Server) names(hostID int64, sc *sftp.Client) *idNames {
+	s.mu.Lock()
+	n := s.ids[hostID]
+	s.mu.Unlock()
+	if n != nil && time.Since(n.at) < 5*time.Minute {
+		return n
+	}
+	n = &idNames{at: time.Now(), users: readIDs(sc, "/etc/passwd"), groups: readIDs(sc, "/etc/group")}
+	s.mu.Lock()
+	s.ids[hostID] = n
+	s.mu.Unlock()
+	return n
+}
+
+// readIDs reads name:x:id:… lines.
+func readIDs(sc *sftp.Client, file string) map[uint32]string {
+	m := map[uint32]string{}
+	f, err := sc.Open(file)
+	if err != nil {
+		return m
+	}
+	defer f.Close()
+	sn := bufio.NewScanner(io.LimitReader(f, 4<<20))
+	for sn.Scan() {
+		if parts := strings.SplitN(sn.Text(), ":", 4); len(parts) == 4 {
+			if id, err := strconv.ParseUint(parts[2], 10, 32); err == nil {
+				if _, dup := m[uint32(id)]; !dup {
+					m[uint32(id)] = parts[0]
+				}
+			}
+		}
+	}
+	return m
+}
+
+func (n *idNames) name(m map[uint32]string, id uint32) string {
+	if s, ok := m[id]; ok {
+		return s
+	}
+	return strconv.FormatUint(uint64(id), 10)
 }
 
 func unixMode(m fs.FileMode) uint32 {
@@ -101,13 +184,18 @@ func (s *Server) fsList(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	hostID, _ := pathID(r) // sftpFor checked it
 	out := make([]entry, len(fis))
+	ids := s.names(hostID, sc)
 	// Symlinks need two more round trips each; in parallel, as /usr/lib holds hundreds.
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 16)
 	for i, fi := range fis {
 		out[i] = entry{Name: fi.Name(), Size: fi.Size(), Mode: fmt.Sprintf("%04o", unixMode(fi.Mode())),
 			Perm: fi.Mode().String(), IsDir: fi.IsDir(), Mtime: fi.ModTime().Unix()}
+		if st, ok := fi.Sys().(*sftp.FileStat); ok {
+			out[i].Owner, out[i].Group = ids.name(ids.users, st.UID), ids.name(ids.groups, st.GID)
+		}
 		if fi.Mode()&fs.ModeSymlink == 0 {
 			continue
 		}
@@ -132,6 +220,25 @@ func (s *Server) fsList(w http.ResponseWriter, r *http.Request) error {
 	})
 	writeJSON(w, 200, map[string]any{"path": p, "entries": out})
 	return nil
+}
+
+// bigReads reads a remote file 1 MiB at a time: pkg/sftp spreads a big read over concurrent requests, where
+// ServeContent's 32 KiB reads would wait a round trip each.
+type bigReads struct {
+	f  *sftp.File
+	br *bufio.Reader
+}
+
+func (b *bigReads) Read(p []byte) (int, error) {
+	if b.br == nil {
+		b.br = bufio.NewReaderSize(b.f, 1<<20)
+	}
+	return b.br.Read(p)
+}
+
+func (b *bigReads) Seek(off int64, whence int) (int64, error) {
+	b.br = nil
+	return b.f.Seek(off, whence)
 }
 
 func attachment(w http.ResponseWriter, name string) {
@@ -173,11 +280,9 @@ func (s *Server) fsDownload(w http.ResponseWriter, r *http.Request) error {
 		}
 		defer f.Close()
 		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("Content-Length", strconv.FormatInt(st.Size(), 10))
 		attachment(w, name)
-		if _, err := io.Copy(w, f); err != nil {
-			slog.Warn("download aborted", "path", p, "err", err)
-		}
+		// ServeContent answers Range requests, so a broken download resumes.
+		http.ServeContent(w, r, name, st.ModTime(), &bigReads{f: f})
 		return nil
 	}
 
@@ -322,48 +427,81 @@ func (s *Server) fsUpload(w http.ResponseWriter, r *http.Request) error {
 }
 
 // writeFile replaces name with r's content through a temp file renamed over it, so a failed or cut-short write never
-// leaves half a file, keeping an existing file's mode and owner. Where that can't work (no write access to the folder,
-// an owner the temp file can't take) it writes in place. A symlink is followed, not replaced.
-// shortcut: a rename splits a hard-linked file from its other names; check nlink once pkg/sftp exposes it.
+// leaves half a file (see startWrite).
 func writeFile(sc *sftp.Client, name string, r io.Reader) error {
-	if fi, err := sc.Lstat(name); err == nil && fi.Mode()&fs.ModeSymlink != 0 {
-		if name, err = sc.RealPath(name); err != nil {
-			return err
-		}
-	}
-	old, err := sc.Stat(name)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	name, err := resolveTarget(sc, name)
+	if err != nil {
 		return err
 	}
-	if old != nil && !old.Mode().IsRegular() {
-		return errf(400, "%s is not a regular file", path.Base(name))
-	}
-	tmp := path.Join(path.Dir(name), "."+path.Base(name)+".jdpart-"+rand.Text()[:8])
-	f, err := sc.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+	f, tmp, err := startWrite(sc, name, rand.Text()[:8])
 	if err != nil {
+		return err
+	}
+	_, err = f.ReadFromWithConcurrency(r, 0)
+	return finishWrite(sc, f, tmp, name, err)
+}
+
+// resolveTarget is the file a write to name goes to: a symlink is followed, not replaced.
+func resolveTarget(sc *sftp.Client, name string) (string, error) {
+	if fi, err := sc.Lstat(name); err == nil && fi.Mode()&fs.ModeSymlink != 0 {
+		return sc.RealPath(name)
+	}
+	return name, nil
+}
+
+func partName(name, id string) string { return path.Join(path.Dir(name), "."+path.Base(name)+".jdpart-"+id) }
+
+// startWrite opens what a write to name goes into: a temp file next to it (named by id) that already has an existing
+// file's owner and mode, or, where that can't work (no write access to the folder, an owner the temp file can't take),
+// name itself, truncated; tmp is "" then.
+// shortcut: a rename splits a hard-linked file from its other names; check nlink once pkg/sftp exposes it.
+func startWrite(sc *sftp.Client, name, id string) (f *sftp.File, tmp string, err error) {
+	old, err := sc.Stat(name)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, "", err
+	}
+	if old != nil && !old.Mode().IsRegular() {
+		return nil, "", errf(400, "%s is not a regular file", path.Base(name))
+	}
+	inPlace := func() (*sftp.File, string, error) {
+		f, err := sc.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+		return f, "", err
+	}
+	tmp = partName(name, id)
+	if f, err = sc.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC); err != nil {
 		if old == nil {
-			return err
+			return nil, "", err
 		}
-		return writeInPlace(sc, name, r)
+		return inPlace()
 	}
-	if old != nil {
-		was, now := old.Sys().(*sftp.FileStat), (*sftp.FileStat)(nil)
-		if st, err := f.Stat(); err == nil {
-			now, _ = st.Sys().(*sftp.FileStat)
-		}
-		if was != nil && now != nil && (was.UID != now.UID || was.GID != now.GID) && f.Chown(int(was.UID), int(was.GID)) != nil {
-			f.Close()
-			sc.Remove(tmp)
-			return writeInPlace(sc, name, r)
-		}
-		// after the chown, which clears setuid
-		err = f.Chmod(old.Mode() & (fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky))
+	if old == nil {
+		return f, tmp, nil
 	}
-	if err == nil {
-		_, err = f.ReadFromWithConcurrency(r, 0)
+	was, now := old.Sys().(*sftp.FileStat), (*sftp.FileStat)(nil)
+	if st, err := f.Stat(); err == nil {
+		now, _ = st.Sys().(*sftp.FileStat)
 	}
+	if was != nil && now != nil && (was.UID != now.UID || was.GID != now.GID) && f.Chown(int(was.UID), int(was.GID)) != nil {
+		f.Close()
+		sc.Remove(tmp)
+		return inPlace()
+	}
+	// after the chown, which clears setuid
+	if err := f.Chmod(old.Mode() & (fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky)); err != nil {
+		f.Close()
+		sc.Remove(tmp)
+		return nil, "", err
+	}
+	return f, tmp, nil
+}
+
+// finishWrite closes f and, unless err, puts a temp file in place; a failed one is removed.
+func finishWrite(sc *sftp.Client, f *sftp.File, tmp, name string, err error) error {
 	if cerr := f.Close(); err == nil {
 		err = cerr
+	}
+	if tmp == "" {
+		return err
 	}
 	if err == nil {
 		err = sc.PosixRename(tmp, name)
@@ -374,16 +512,77 @@ func writeFile(sc *sftp.Client, name string, r io.Reader) error {
 	return err
 }
 
-func writeInPlace(sc *sftp.Client, name string, r io.Reader) error {
-	f, err := sc.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+// chunkMax bounds one piece of a big upload: requests stay under proxies' body limits (Cloudflare's is 100 MB).
+const chunkMax = 8 << 20
+
+// fsUploadChunk writes one piece of a big upload at ?offset=. ?id= (made by the browser) names the upload's temp file;
+// the first piece starts it like writeFile and answers whether it writes in place, which later pieces send back as
+// ?inplace=1. ?final=1 puts the file in place; DELETE drops an unfinished upload. A piece may be sent again after a
+// failure: it lands at its offset.
+// shortcut: a tab closed mid-upload leaves its hidden .jdpart file; sweep old ones if that turns up in practice.
+func (s *Server) fsUploadChunk(w http.ResponseWriter, r *http.Request) error {
+	sc, release, err := s.sftpFor(r)
 	if err != nil {
 		return err
 	}
-	_, err = f.ReadFromWithConcurrency(r, 0)
-	if cerr := f.Close(); err == nil {
-		err = cerr
+	defer release()
+	q := r.URL.Query()
+	name, err := requirePath(sc, q.Get("path"))
+	if err != nil {
+		return err
 	}
-	return err
+	if name, err = resolveTarget(sc, name); err != nil {
+		return err
+	}
+	id := q.Get("id")
+	if len(id) < 16 || len(id) > 64 || strings.Trim(id, "0123456789abcdef") != "" {
+		return errf(400, "bad upload id")
+	}
+	inplace := q.Get("inplace") == "1"
+	if r.Method == http.MethodDelete {
+		if !inplace {
+			sc.Remove(partName(name, id))
+		}
+		return ok(w)
+	}
+	offset, err := strconv.ParseInt(q.Get("offset"), 10, 64)
+	if err != nil || offset < 0 {
+		return errf(400, "bad offset")
+	}
+	var f *sftp.File
+	tmp := ""
+	switch {
+	case offset == 0:
+		if q.Get("skip") == "1" {
+			if _, err := sc.Lstat(name); err == nil {
+				writeJSON(w, 200, map[string]any{"skipped": true})
+				return nil
+			}
+		}
+		f, tmp, err = startWrite(sc, name, id)
+		inplace = tmp == ""
+	case inplace:
+		f, err = sc.OpenFile(name, os.O_WRONLY)
+	default:
+		tmp = partName(name, id)
+		f, err = sc.OpenFile(tmp, os.O_WRONLY)
+	}
+	if err != nil {
+		return err
+	}
+	if _, err = f.Seek(offset, io.SeekStart); err == nil {
+		_, err = f.ReadFromWithConcurrency(http.MaxBytesReader(w, r.Body, chunkMax), 0)
+	}
+	if err == nil && q.Get("final") == "1" {
+		err = finishWrite(sc, f, tmp, name, nil)
+	} else if cerr := f.Close(); err == nil {
+		err = cerr // a failed piece keeps the temp file for its retry
+	}
+	if err != nil {
+		return fmt.Errorf("upload %s: %w", path.Base(name), err)
+	}
+	writeJSON(w, 200, map[string]any{"inplace": inplace})
+	return nil
 }
 
 // under joins an upload's relative path onto dir; cleaning it as a rooted path drops any "..".
@@ -468,14 +667,14 @@ func (s *Server) fsDelete(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 	}
-	if err := s.remove(r.Context(), id, sc, b.Paths); err != nil {
+	if err := s.remove(r.Context(), id, asRoot(r), sc, b.Paths); err != nil {
 		return err
 	}
 	return ok(w)
 }
 
 // remove deletes absolute paths, recursively.
-func (s *Server) remove(ctx context.Context, hostID int64, sc *sftp.Client, paths []string) error {
+func (s *Server) remove(ctx context.Context, hostID int64, root bool, sc *sftp.Client, paths []string) error {
 	cmd := "rm -rf --"
 	for _, p := range paths {
 		if p == "/" {
@@ -483,7 +682,7 @@ func (s *Server) remove(ctx context.Context, hostID int64, sc *sftp.Client, path
 		}
 		cmd += " " + term.ShellQuote(p)
 	}
-	err := s.run(ctx, hostID, cmd)
+	err := s.run(ctx, hostID, root, cmd)
 	// An SFTP-only account has no shell (rm did nothing, or failed to start): what is left goes the slow way.
 	for _, p := range paths {
 		if _, serr := sc.Lstat(p); serr == nil {
@@ -495,8 +694,8 @@ func (s *Server) remove(ctx context.Context, hostID int64, sc *sftp.Client, path
 	return nil
 }
 
-// run runs cmd on the host; a command that fails becomes an error carrying its output.
-func (s *Server) run(ctx context.Context, hostID int64, cmd string) error {
+// run runs cmd on the host (as root through sudo with root); a command that fails becomes an error carrying its output.
+func (s *Server) run(ctx context.Context, hostID int64, root bool, cmd string) error {
 	c, release, err := s.pool.Get(ctx, hostID)
 	if err != nil {
 		return upstream(err)
@@ -507,6 +706,13 @@ func (s *Server) run(ctx context.Context, hostID int64, cmd string) error {
 		return err
 	}
 	defer ss.Close()
+	// A cancelled request (the user stopped a paste) stops the command too.
+	defer context.AfterFunc(ctx, func() { ss.Signal(ssh.SIGTERM); ss.Close() })()
+	if root {
+		prefix, stdin := s.pool.Sudo(hostID)
+		cmd = prefix + cmd
+		ss.Stdin = strings.NewReader(stdin)
+	}
 	out, err := ss.CombinedOutput(cmd)
 	if _, failed := errors.AsType[*ssh.ExitError](err); failed {
 		return errf(500, "%s", cmp.Or(strings.TrimSpace(string(out)), err.Error()))
@@ -519,9 +725,10 @@ func (s *Server) run(ctx context.Context, hostID int64, cmd string) error {
 // onto one fails, so nothing is overwritten. Progress streams as steps.
 func (s *Server) fsPaste(w http.ResponseWriter, r *http.Request) error {
 	var b struct {
-		From  int64    `json:"from"`
-		Paths []string `json:"paths"`
-		Move  bool     `json:"move"`
+		From     int64    `json:"from"`
+		FromRoot bool     `json:"fromRoot"`
+		Paths    []string `json:"paths"`
+		Move     bool     `json:"move"`
 	}
 	if err := readJSON(r, &b); err != nil {
 		return err
@@ -533,18 +740,20 @@ func (s *Server) fsPaste(w http.ResponseWriter, r *http.Request) error {
 	if len(b.Paths) == 0 {
 		return errf(400, "paths required")
 	}
-	same := b.From == to
+	root := asRoot(r)
+	// One host as one user: the host does the work. Otherwise (another host, or root on one side only) it streams.
+	same := b.From == to && b.FromRoot == root
 	return streamSteps(w, r, func(ctx context.Context) (any, error) {
-		dst, release, err := s.pool.SFTP(ctx, to)
+		dst, release, err := s.sftpAs(ctx, to, root)
 		if err != nil {
-			return nil, upstream(err)
+			return nil, err
 		}
 		defer release()
 		src := dst
 		if !same {
 			var release2 func()
-			if src, release2, err = s.pool.SFTP(ctx, b.From); err != nil {
-				return nil, upstream(err)
+			if src, release2, err = s.sftpAs(ctx, b.From, b.FromRoot); err != nil {
+				return nil, err
 			}
 			defer release2()
 		}
@@ -577,7 +786,7 @@ func (s *Server) fsPaste(w http.ResponseWriter, r *http.Request) error {
 			case same && b.Move:
 				if err := dst.Rename(p, target); err != nil {
 					// SFTP can't rename across filesystems; mv can.
-					if merr := s.run(ctx, to, "mv -- "+term.ShellQuote(p)+" "+term.ShellQuote(target)); merr != nil {
+					if merr := s.run(ctx, to, root, "mv -- "+term.ShellQuote(p)+" "+term.ShellQuote(target)); merr != nil {
 						return nil, merr
 					}
 					if _, serr := dst.Lstat(p); serr == nil {
@@ -585,7 +794,7 @@ func (s *Server) fsPaste(w http.ResponseWriter, r *http.Request) error {
 					}
 				}
 			case same:
-				cerr := s.run(ctx, to, "cp -a -- "+term.ShellQuote(p)+" "+term.ShellQuote(target))
+				cerr := s.run(ctx, to, root, "cp -a -- "+term.ShellQuote(p)+" "+term.ShellQuote(target))
 				if _, serr := dst.Lstat(target); serr != nil {
 					// no shell on the host: the slow way
 					if err := copyTree(ctx, src, dst, p, target); err != nil {
@@ -599,7 +808,7 @@ func (s *Server) fsPaste(w http.ResponseWriter, r *http.Request) error {
 					return nil, err
 				}
 				if b.Move {
-					if err := s.remove(ctx, b.From, src, []string{p}); err != nil {
+					if err := s.remove(ctx, b.From, b.FromRoot, src, []string{p}); err != nil {
 						return nil, fmt.Errorf("copied, but removing the original failed: %w", err)
 					}
 				}
@@ -607,6 +816,19 @@ func (s *Server) fsPaste(w http.ResponseWriter, r *http.Request) error {
 		}
 		return nil, nil
 	})
+}
+
+// ctxReader stops a long copy once ctx is done.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
 }
 
 // freeName is p with " copy" (then " copy 2", …) before its extension, the first that does not exist.
@@ -669,7 +891,8 @@ func copyTree(ctx context.Context, src, dst *sftp.Client, from, to string) error
 			if err != nil {
 				return err
 			}
-			err = writeFile(dst, t, f)
+			// 1 MiB reads: pkg/sftp spreads them over concurrent requests (see bigReads)
+			err = writeFile(dst, t, ctxReader{ctx, bufio.NewReaderSize(f, 1<<20)})
 			f.Close()
 			if err == nil {
 				err = dst.Chmod(t, mode)

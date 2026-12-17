@@ -46,12 +46,13 @@ type Server struct {
 	fails       map[string][]time.Time
 	totpPending []byte
 	totpLast    int64
+	ids         map[int64]*idNames // per host, see names
 }
 
 func New(cfg Config, st *store.Store, v *vault.Vault, pool *sshpool.Pool, terms *term.Manager,
 	tunnels *tunnel.Supervisor, met *metrics.Poller) *Server {
 	return &Server{cfg: cfg, st: st, v: v, pool: pool, terms: terms, tunnels: tunnels, metrics: met,
-		sessions: map[string]time.Time{}, fails: map[string][]time.Time{}}
+		sessions: map[string]time.Time{}, fails: map[string][]time.Time{}, ids: map[int64]*idNames{}}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -83,16 +84,23 @@ func (s *Server) Handler() http.Handler {
 	authed("GET /api/hosts/{id}/processes", s.hostProcesses)
 	authed("POST /api/hosts/{id}/processes/{pid}/signal", s.signalProcess)
 
-	authed("GET /api/hosts/{id}/fs", s.fsList)
-	authed("GET /api/hosts/{id}/fs/download", s.fsDownload)
-	authed("POST /api/hosts/{id}/fs/upload", s.fsUpload)
-	authed("POST /api/hosts/{id}/fs/mkdir", s.fsMkdir)
-	authed("POST /api/hosts/{id}/fs/rename", s.fsRename)
-	authed("POST /api/hosts/{id}/fs/delete", s.fsDelete)
-	authed("POST /api/hosts/{id}/fs/chmod", s.fsChmod)
-	authed("POST /api/hosts/{id}/fs/paste", s.fsPaste)
-	authed("GET /api/hosts/{id}/fs/file", s.fsReadFile)
-	authed("PUT /api/hosts/{id}/fs/file", s.fsWriteFile)
+	// rootfs: the same as root, through sudo (asRoot).
+	for _, kind := range []string{"/fs", "/rootfs"} {
+		p := "/api/hosts/{id}" + kind
+		authed("GET "+p, s.fsList)
+		authed("GET "+p+"/download", s.fsDownload)
+		authed("POST "+p+"/upload", s.fsUpload)
+		authed("POST "+p+"/chunk", s.fsUploadChunk)
+		authed("DELETE "+p+"/chunk", s.fsUploadChunk)
+		authed("POST "+p+"/mkdir", s.fsMkdir)
+		authed("POST "+p+"/rename", s.fsRename)
+		authed("POST "+p+"/delete", s.fsDelete)
+		authed("POST "+p+"/chmod", s.fsChmod)
+		authed("POST "+p+"/paste", s.fsPaste)
+		authed("GET "+p+"/file", s.fsReadFile)
+		authed("PUT "+p+"/file", s.fsWriteFile)
+	}
+	authed("POST /api/hosts/{id}/sudo", s.sudoLogin)
 
 	authed("GET /api/known_hosts", s.listKnownHosts)
 	authed("POST /api/known_hosts", s.trustKnownHost)
@@ -138,7 +146,7 @@ func errf(code int, format string, a ...any) error { return httpError{code, fmt.
 // upstream marks SSH/SFTP connection failures as 502 while keeping host-key and lock errors.
 func upstream(err error) error {
 	var hk *sshpool.HostKeyError
-	if err == nil || errors.As(err, &hk) || errors.Is(err, vault.ErrLocked) {
+	if err == nil || errors.As(err, &hk) || errors.Is(err, vault.ErrLocked) || errors.Is(err, sshpool.ErrSudoPassword) {
 		return err
 	}
 	return errf(http.StatusBadGateway, "%v", err)
@@ -173,6 +181,8 @@ func errResponse(r *http.Request, err error) (int, any) {
 		return http.StatusNotFound, map[string]string{"error": "not found"}
 	case errors.Is(err, fs.ErrPermission):
 		return http.StatusForbidden, map[string]string{"error": "permission denied"}
+	case errors.Is(err, sshpool.ErrSudoPassword):
+		return http.StatusForbidden, map[string]string{"error": "sudo-password"}
 	case errors.Is(err, vault.ErrLocked):
 		return http.StatusLocked, map[string]string{"error": "vault locked"}
 	case errors.Is(err, store.ErrInUse):

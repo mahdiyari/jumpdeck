@@ -2,11 +2,14 @@
 package sshpool
 
 import (
+	"bufio"
+	"cmp"
 	"context"
 	"crypto/subtle"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"os"
@@ -80,8 +83,10 @@ type conn struct {
 	refs   int
 	last   time.Time
 
-	sftpMu sync.Mutex
-	sftp   *sftp.Client
+	sftpMu   sync.Mutex
+	sftp     *sftp.Client
+	sudo     *sftp.Client // sftp-server run as root through sudo
+	sudoPass string       // what sudo took, kept with the connection (memory only) for sudo commands
 }
 
 func New(st *store.Store, v *vault.Vault) *Pool {
@@ -115,6 +120,164 @@ func (p *Pool) SFTP(ctx context.Context, hostID int64) (*sftp.Client, func(), er
 		}
 	}
 	return c.sftp, release, nil
+}
+
+// ErrSudoPassword: sudo on the host wants a password, and none or a wrong one was given.
+var ErrSudoPassword = errors.New("sudo password required")
+
+// SudoSFTP returns the host's SFTP client that works as root, through sudo. With password "" it uses the client or
+// password from before on this connection; a new password replaces them.
+func (p *Pool) SudoSFTP(ctx context.Context, hostID int64, password string) (*sftp.Client, func(), error) {
+	c, release, err := p.get(ctx, hostID)
+	if err != nil {
+		return nil, nil, err
+	}
+	c.sftpMu.Lock()
+	defer c.sftpMu.Unlock()
+	if c.sudo != nil && password == "" {
+		return c.sudo, release, nil
+	}
+	if password == "" {
+		password = c.sudoPass
+	}
+	sc, err := startSudo(c.client, password)
+	if err != nil {
+		release()
+		return nil, nil, err
+	}
+	if c.sudo != nil {
+		c.sudo.Close()
+	}
+	c.sudo, c.sudoPass = sc, password
+	go func() {
+		sc.Wait()
+		c.sftpMu.Lock()
+		if c.sudo == sc {
+			c.sudo = nil
+		}
+		c.sftpMu.Unlock()
+	}()
+	return sc, release, nil
+}
+
+// Sudo is how to run a command as root on the host: the sudo prefix, and what goes to its stdin (the password).
+func (p *Pool) Sudo(hostID int64) (prefix, stdin string) {
+	p.mu.Lock()
+	c := p.conns[hostID]
+	p.mu.Unlock()
+	if c == nil {
+		return "sudo -n -- ", ""
+	}
+	c.sftpMu.Lock()
+	defer c.sftpMu.Unlock()
+	if c.sudoPass == "" {
+		return "sudo -n -- ", ""
+	}
+	return "sudo -S -p '' -- ", c.sudoPass + "\n"
+}
+
+// sftpServer finds and runs the host's sftp-server, saying "ok" first so the caller knows sudo let it through.
+const sftpServer = `for p in /usr/lib/openssh/sftp-server /usr/libexec/openssh/sftp-server /usr/lib/ssh/sftp-server ` +
+	`/usr/libexec/sftp-server /usr/lib/sftp-server /usr/sbin/sftp-server; do ` +
+	`[ -x "$p" ] && echo ok && exec "$p"; done; echo "no sftp-server found on the host" >&2; exit 127`
+
+func startSudo(client *ssh.Client, password string) (*sftp.Client, error) {
+	ss, err := client.NewSession()
+	if err != nil {
+		return nil, err
+	}
+	stdin, err := ss.StdinPipe()
+	if err != nil {
+		ss.Close()
+		return nil, err
+	}
+	stdout, err := ss.StdoutPipe()
+	if err != nil {
+		ss.Close()
+		return nil, err
+	}
+	stderr, err := ss.StderrPipe()
+	if err != nil {
+		ss.Close()
+		return nil, err
+	}
+	sudo := "sudo -n -- "
+	if password != "" {
+		sudo = "sudo -S -p '' -- "
+	}
+	if err := ss.Start(sudo + "sh -c '" + sftpServer + "'"); err != nil {
+		ss.Close()
+		return nil, err
+	}
+	if password != "" {
+		io.WriteString(stdin, password+"\n")
+	}
+	// The verdict: "ok" on stdout, or sudo complaining on stderr (a wrong password makes sudo wait for another try).
+	verdict := make(chan error, 2)
+	out := bufio.NewReader(stdout)
+	go func() {
+		line, err := out.ReadString('\n')
+		if line == "ok\n" {
+			verdict <- nil
+		} else {
+			verdict <- cmp.Or(err, errors.New("unexpected output"))
+		}
+	}()
+	var mu sync.Mutex
+	var msg strings.Builder
+	errDone := make(chan struct{})
+	wantsPassword := func(l string) bool {
+		return strings.Contains(l, "password is required") || strings.Contains(l, "try again") || strings.Contains(l, "incorrect password")
+	}
+	go func() {
+		defer close(errDone)
+		sn := bufio.NewScanner(stderr)
+		for sn.Scan() {
+			l := sn.Text()
+			mu.Lock()
+			msg.WriteString(l + "\n")
+			mu.Unlock()
+			if wantsPassword(l) {
+				select {
+				case verdict <- ErrSudoPassword:
+				default: // sudo says it again; the first one decided
+				}
+			}
+		}
+	}()
+	select {
+	case err = <-verdict:
+	case <-time.After(15 * time.Second):
+		err = errors.New("sudo did not answer")
+	}
+	if err != nil {
+		ss.Close()
+		// sudo may have exited (stdout ended) before its reason was read
+		select {
+		case <-errDone:
+		case <-time.After(time.Second):
+		}
+		mu.Lock()
+		m := strings.TrimSpace(msg.String())
+		mu.Unlock()
+		if errors.Is(err, ErrSudoPassword) || wantsPassword(m) {
+			return nil, ErrSudoPassword
+		}
+		if m != "" {
+			return nil, errors.New(m)
+		}
+		return nil, fmt.Errorf("sudo: %w", err)
+	}
+	sc, err := sftp.NewClientPipe(out, stdin)
+	if err != nil {
+		ss.Close()
+		return nil, fmt.Errorf("sudo sftp: %w", err)
+	}
+	go func() {
+		sc.Wait()
+		ss.Close()
+	}()
+	return sc, nil
 }
 
 func (p *Pool) get(ctx context.Context, hostID int64) (*conn, func(), error) {
@@ -215,6 +378,10 @@ func (p *Pool) watch(hostID int64, c *conn) {
 	if c.sftp != nil {
 		c.sftp.Close()
 	}
+	if c.sudo != nil {
+		c.sudo.Close()
+	}
+	c.sudoPass = ""
 	c.sftpMu.Unlock()
 }
 

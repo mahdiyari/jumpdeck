@@ -8,8 +8,8 @@
   let chosen = ''
   let form: HTMLFormElement
 
-  function focus(el: HTMLInputElement) {
-    el.focus()
+  // Focus comes from autofocus: showModal() runs after this and focuses that element (else the close button).
+  function select(el: HTMLInputElement) {
     el.setSelectionRange(...(q.select ?? [0, el.value.length]))
   }
 
@@ -34,7 +34,8 @@
     </ul>
   {/if}
   {#if q.input !== undefined}
-    <input class="ask-input" bind:value aria-label={q.title} spellcheck="false" autocomplete="off" use:focus onkeydown={enter} />
+    <!-- svelte-ignore a11y_autofocus (the dialog's only field, opened by the user's own action) -->
+    <input class="ask-input" type={q.secret ? 'password' : 'text'} bind:value aria-label={q.title} spellcheck="false" autocomplete="off" autofocus use:select onkeydown={enter} />
   {/if}
   <form method="dialog" class="row end" bind:this={form}>
     {#each q.buttons as b (b.value)}

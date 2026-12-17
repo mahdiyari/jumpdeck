@@ -9,8 +9,9 @@
   let { pane = $bindable(), visible, focused }: { pane: Pane; visible: boolean; focused: boolean } = $props()
 
   const q = `?path=${encodeURIComponent(pane.path!)}`
-  const url = `/api/hosts/${pane.hostId}/fs/file`
-  const download = `/api/hosts/${pane.hostId}/fs/download${q}`
+  const fsBase = `/api/hosts/${pane.hostId}/${pane.sudo ? 'rootfs' : 'fs'}`
+  const url = `${fsBase}/file`
+  const download = `${fsBase}/download${q}`
 
   let host: HTMLDivElement
   let view = $state.raw<EditorView>()
@@ -224,6 +225,7 @@
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="editor" {onkeydown}>
   <div class="toolbar">
+    {#if pane.sudo}<span class="root-badge" title="Editing as root, through sudo">root</span>{/if}
     <span class="path" title={pane.path}>{pane.path}</span>
     {#if changed}<span class="unsaved" role="img" aria-label="Unsaved changes" title="Unsaved changes"></span>{/if}
     <span class="status muted" aria-live="polite">{saving ? 'Saving…' : loading ? 'Loading…' : err ? '' : pos}</span>

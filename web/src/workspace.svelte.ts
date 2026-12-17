@@ -19,6 +19,8 @@ export type Pane = {
   sort?: 'name' | 'size' | 'mtime'
   desc?: boolean
   hideDot?: boolean
+  sudo?: boolean // files and edit panes: as root, through sudo
+  link?: string // a files pane following this terminal pane's folder
 }
 // sync: typed input goes to every terminal of the workspace. preset: the last layout preset applied (for cycling).
 export type Space = { key: string; name?: string; layout: Node; focus: string; zoom?: boolean; sync?: boolean; preset?: Preset }
@@ -106,11 +108,13 @@ export function splitPane(at: string, dir?: Split['dir'], type: Pane['type'] = '
 }
 
 // Opens `path` (absolute) of pane `from`'s host in an editor pane next to `from`, or focuses the one already open on that file.
+// An editor opened from a root Files pane edits as root too.
 export function editFile(from: string, path: string) {
-  const hostId = paneOf(from)?.hostId
-  const p = ws.panes.find((x) => x.type === 'edit' && x.hostId === hostId && x.path === path)
+  const f = paneOf(from)
+  const sudo = !!f?.sudo
+  const p = ws.panes.find((x) => x.type === 'edit' && x.hostId === f?.hostId && x.path === path && !!x.sudo === sudo)
   const s = p && spaceOf(p.key)
-  if (!p || !s) return splitPane(from, undefined, 'edit', { path })
+  if (!p || !s) return splitPane(from, undefined, 'edit', { path, sudo: sudo || undefined })
   s.focus = p.key
   ws.active = s.key
 }
