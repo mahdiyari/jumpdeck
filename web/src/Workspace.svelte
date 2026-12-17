@@ -11,11 +11,14 @@
   import Terminal from './Terminal.svelte'
   import Files from './Files.svelte'
   import Spark from './Spark.svelte'
-  import HostForm from './HostForm.svelte'
   import Stats from './Stats.svelte'
+  import Overview from './Overview.svelte'
+  import { checkAlerts } from './alerts'
+  import HostForm from './HostForm.svelte'
   import Tunnels from './Tunnels.svelte'
   import Settings from './Settings.svelte'
   import Menu, { type MenuItem } from './Menu.svelte'
+  import Icon, { type IconName } from './Icon.svelte'
   import Palette, { type Command } from './Palette.svelte'
 
   let narrow = $state(false)
@@ -24,7 +27,7 @@
   let renaming = $state<string | null>(null) // workspace or pane key
   let menu = $state<{ x: number; y: number; label: string; items: MenuItem[] } | null>(null)
   let modal = $state<
-    null | { kind: 'host'; host: Host | null } | { kind: 'stats'; host: Host } | { kind: 'tunnels' } | { kind: 'settings' }
+    null | { kind: 'host'; host: Host | null } | { kind: 'tunnels' } | { kind: 'settings' }
   >(null)
   let palette = $state(false)
   let arranging = $state(false)
@@ -47,6 +50,7 @@
       ui.hosts = h
       ui.metrics = m
       ui.sessions = s
+      checkAlerts(h, m)
       return true
     } catch (e) {
       fail(e)
@@ -100,7 +104,8 @@
   const dot = (h: Host) =>
     h.state === 'connected' ? 'ok' : h.state === 'connecting' ? 'warn' : h.reach === 'down' ? 'bad' : ''
 
-  const icon = (p?: Pane) => (p?.type === 'files' ? '▤' : '>_')
+  const icons: Record<Pane['type'], IconName> = { term: 'terminal', files: 'folder', stats: 'activity', overview: 'gauge' }
+  const icon = (p?: Pane): IconName => icons[p?.type ?? 'term']
   const shellTitle = (p: Pane) => (p.name ? '' : (termStatus[p.key]?.title ?? ''))
   const fullName = (p: Pane) => (shellTitle(p) ? `${paneName(p)}: ${shellTitle(p)}` : paneName(p))
   const statusText = (s?: TermStatus) =>
@@ -126,7 +131,7 @@
   }
 
   function newSpace() {
-    const hostId = (focus ? paneOf(focus)?.hostId : undefined) ?? ui.hosts[0]?.id
+    const hostId = (focus ? paneOf(focus)?.hostId : undefined) || ui.hosts[0]?.id // the overview's 0 is no host
     if (hostId !== undefined) open('term', hostId)
   }
 
@@ -286,6 +291,7 @@
     const items: MenuItem[] = [{ label: 'Rename', run: () => (renaming = p.key) }]
     if (p.type === 'term')
       items.push({ label: cwd ? `Files in ${cwd}` : 'Files here (directory unknown)', disabled: !cwd, run: () => splitPane(p.key, undefined, 'files', { cwd }) })
+    if (p.type === 'term' || p.type === 'files') items.push({ label: `Stats for ${hostName(p.hostId)}`, run: () => splitPane(p.key, undefined, 'stats') })
     items.push(
       { label: 'Move to a new workspace', hint: 'Alt+Shift+X', run: () => breakOut(p.key) },
       ...others.map((t) => ({ label: `Move to ${spaceName(t)}`, run: () => moveTo(p.key, t.key) })),
@@ -300,13 +306,13 @@
     const r = (e.currentTarget as HTMLElement).getBoundingClientRect()
     const items: MenuItem[] = ws.spaces.flatMap((s) => {
       const ks = leaves(s.layout)
-      const head = { label: `${ks.length > 1 ? '⊞' : icon(paneOf(ks[0]))}  ${spaceName(s)}`, checked: s.key === ws.active, run: () => (ws.active = s.key) }
+      const head: MenuItem = { label: spaceName(s), icon: ks.length > 1 ? 'layout-grid' : icon(paneOf(ks[0])), checked: s.key === ws.active, run: () => (ws.active = s.key) }
       if (ks.length < 2) return [head]
       return [
         head,
         ...ks.map((k) => {
           const p = paneOf(k)!
-          return { label: `      ${icon(p)}  ${fullName(p)}`, run: () => ((s.focus = k), (ws.active = s.key)) }
+          return { label: fullName(p), icon: icon(p), indent: true, run: () => ((s.focus = k), (ws.active = s.key)) }
         }),
       ]
     })
@@ -342,8 +348,10 @@
     for (const h of ui.hosts) {
       add(`Terminal: ${h.name}`, () => open('term', h.id))
       add(`Files: ${h.name}`, () => open('files', h.id))
+      add(`Stats: ${h.name}`, () => open('stats', h.id))
     }
     for (const d of detached) add(`Reattach: ${hostName(d.hostId)} · ${d.title}`, () => open('term', d.hostId, { sessionId: d.id }))
+    add('All hosts overview', () => open('overview', 0))
     add('Add host', () => (modal = { kind: 'host', host: null }))
     add('Tunnels', () => (modal = { kind: 'tunnels' }))
     add('Settings', () => (modal = { kind: 'settings' }))
@@ -480,13 +488,13 @@
 <svelte:window {onkeydown} />
 
 {#snippet paneText(p: Pane)}
-  <span class="ticon">{icon(p)}</span><span class="tname">{paneName(p)}</span>
+  <span class="ticon"><Icon name={icon(p)} size={14} /></span><span class="tname">{paneName(p)}</span>
   {#if shellTitle(p)}<span class="ttitle">{shellTitle(p)}</span>{/if}
 {/snippet}
 
 {#snippet badges(s?: TermStatus)}
-  {#if s?.done}<span class="badge {s.done.ok ? 'ok' : 'bad'}">{s.done.ok ? '✓' : '✗'}</span>{/if}
-  {#if s?.bell}<span class="badge warn">!</span>{/if}
+  {#if s?.done}<span class="badge {s.done.ok ? 'ok' : 'bad'}"><Icon name={s.done.ok ? 'check' : 'x'} size={13} /></span>{/if}
+  {#if s?.bell}<span class="badge warn"><Icon name="bell" size={13} /></span>{/if}
   {#if s?.activity}<span class="badge act"></span>{/if}
 {/snippet}
 
@@ -509,7 +517,10 @@
 
 <div class="layout">
   <aside class="sidebar">
-    <div class="brand">Jumpdeck</div>
+    <div class="brand">
+      Jumpdeck
+      <button class="icon" title="All hosts overview" aria-label="All hosts overview" onclick={() => open('overview', 0)}><Icon name="gauge" /></button>
+    </div>
     <nav class="hosts" aria-label="Hosts">
       {#each groups as [g, hs] (g)}
         {#if g}<div class="group">{g}</div>{/if}
@@ -521,11 +532,11 @@
               <Spark values={ui.metrics[h.id]?.samples.map((s) => s.cpu) ?? []} />
             </button>
             <span class="actions">
-              <button class="icon" title="Terminal" aria-label="Terminal on {h.name}" onclick={() => open('term', h.id)}>&gt;_</button>
-              <button class="icon" title="Files" aria-label="Files on {h.name}" onclick={() => open('files', h.id)}>▤</button>
-              <button class="icon" title="Stats" aria-label="Stats for {h.name}" onclick={() => (modal = { kind: 'stats', host: h })}>∿</button>
-              <button class="icon" title="Edit" aria-label="Edit {h.name}" onclick={() => (modal = { kind: 'host', host: h })}>✎</button>
-              <button class="icon" title="Delete" aria-label="Delete {h.name}" onclick={() => delHost(h)}>✕</button>
+              <button class="icon" title="Terminal" aria-label="Terminal on {h.name}" onclick={() => open('term', h.id)}><Icon name="terminal" /></button>
+              <button class="icon" title="Files" aria-label="Files on {h.name}" onclick={() => open('files', h.id)}><Icon name="folder" /></button>
+              <button class="icon" title="Stats" aria-label="Stats for {h.name}" onclick={() => open('stats', h.id)}><Icon name="activity" /></button>
+              <button class="icon" title="Edit" aria-label="Edit {h.name}" onclick={() => (modal = { kind: 'host', host: h })}><Icon name="pencil" /></button>
+              <button class="icon danger" title="Delete" aria-label="Delete {h.name}" onclick={() => delHost(h)}><Icon name="trash-2" /></button>
             </span>
           </div>
         {/each}
@@ -539,16 +550,16 @@
         {#each ws.templates as t (t.key)}
           <div class="host">
             <button class="host-main" onclick={() => openTemplate(t)} title="Open as a new workspace">
-              <span class="ticon">⊞</span>
+              <span class="ticon"><Icon name="layout-template" size={14} /></span>
               <span class="name">{t.name}</span>
               <span class="muted">{leaves(t.layout).length}</span>
             </button>
             <span class="actions">
               <button
-                class="icon"
+                class="icon danger"
                 title="Delete layout"
                 aria-label="Delete layout {t.name}"
-                onclick={() => confirm(`Delete layout "${t.name}"?`) && (ws.templates = ws.templates.filter((x) => x !== t))}>✕</button
+                onclick={() => confirm(`Delete layout "${t.name}"?`) && (ws.templates = ws.templates.filter((x) => x !== t))}><Icon name="trash-2" /></button
               >
             </span>
           </div>
@@ -561,14 +572,14 @@
         {#each detached as s (s.id)}
           <div class="host" role="presentation" onpointerdown={(e) => dragStart(e, { kind: 'session', id: s.id, hostId: s.hostId }, s.title)}>
             <button class="host-main" onclick={() => open('term', s.hostId, { sessionId: s.id })} title="Reopen (or drag onto a pane)">
-              <span class="ticon">&gt;_</span>
+              <span class="ticon"><Icon name="terminal" size={14} /></span>
               <span class="name">{hostName(s.hostId)} · {s.title}{s.attached ? ' (attached elsewhere)' : ''}</span>
               {#if s.kind !== 'plain'}
-                <span class="persist" role="img" aria-label="Survives Jumpdeck restarts ({s.kind})" title="Survives Jumpdeck restarts ({s.kind})">∞</span>
+                <span class="persist" role="img" aria-label="Survives Jumpdeck restarts ({s.kind})" title="Survives Jumpdeck restarts ({s.kind})"><Icon name="infinity" size={14} /></span>
               {/if}
             </button>
             <span class="actions">
-              <button class="icon" title="Kill session" aria-label="Kill session {s.title}" onclick={() => killSession(s)}>✕</button>
+              <button class="icon danger" title="Kill session" aria-label="Kill session {s.title}" onclick={() => killSession(s)}><Icon name="x" /></button>
             </span>
           </div>
         {/each}
@@ -627,32 +638,32 @@
                 }}
                 onauxclick={(e) => e.button === 1 && closeWs(s)}
               >
-                <span class="ticon">{ks.length > 1 ? '⊞' : icon(fp)}</span>
+                <span class="ticon"><Icon name={ks.length > 1 ? 'layout-grid' : icon(fp)} size={14} /></span>
                 {#if s.name}<span class="tname">{s.name}</span>{:else if fp}<span class="tname">{paneName(fp)}</span>{#if shellTitle(fp)}<span class="ttitle">{shellTitle(fp)}</span>{/if}{/if}
                 {#if ks.length > 1}<span class="count">{ks.length}</span>{/if}
                 {@render badges(st)}
               </button>
             {/if}
-            <button class="icon tclose" title="Close workspace" aria-label="Close {spaceName(s)}" onclick={() => closeWs(s)}>×</button>
+            <button class="icon tclose" title="Close workspace" aria-label="Close {spaceName(s)}" onclick={() => closeWs(s)}><Icon name="x" size={14} /></button>
           </div>
         {/each}
       </div>
       <div class="tools">
-        <button class="icon tool" title="Commands (Alt+Shift+P)" aria-label="Commands" aria-haspopup="dialog" onclick={() => (palette = true)}>⌘</button>
-        <button class="icon tool" disabled={!ws.spaces.length} title="All workspaces" aria-label="All workspaces" aria-haspopup="menu" onclick={listMenu}>☰</button>
+        <button class="icon tool" title="Commands (Alt+Shift+P)" aria-label="Commands" aria-haspopup="dialog" onclick={() => (palette = true)}><Icon name="command" /></button>
+        <button class="icon tool" disabled={!ws.spaces.length} title="All workspaces" aria-label="All workspaces" aria-haspopup="menu" onclick={listMenu}><Icon name="list" /></button>
         <button
           class="icon tool bc-all"
           aria-pressed={!!space?.sync}
           disabled={shown.length < 2}
           title="Sync input: type into every terminal of this workspace at once (Alt+Shift+S)"
           aria-label="Sync input in this workspace"
-          onclick={() => space && (space.sync = !space.sync)}>⇉</button
+          onclick={() => space && (space.sync = !space.sync)}><Icon name="radio" /></button
         >
-        <button class="icon tool" disabled={shown.length < 2} title="Next layout: grid, main and stack, side by side, stacked" aria-label="Next layout" onclick={() => space && cyclePreset(space)}>⊞</button>
-        <button class="icon tool" disabled={!focus} title="Split right: new terminal on the same host (Alt+Shift+=)" aria-label="Split right" onclick={() => focus && splitPane(focus, 'row')}>◫</button>
-        <button class="icon tool" disabled={!focus} title="Split down: new terminal on the same host (Alt+Shift+-)" aria-label="Split down" onclick={() => focus && splitPane(focus, 'col')}>⬓</button>
+        <button class="icon tool" disabled={shown.length < 2} title="Next layout: grid, main and stack, side by side, stacked" aria-label="Next layout" onclick={() => space && cyclePreset(space)}><Icon name="layout-dashboard" /></button>
+        <button class="icon tool" disabled={!focus || !paneOf(focus)?.hostId} title="Split right: new terminal on the same host (Alt+Shift+=)" aria-label="Split right" onclick={() => focus && splitPane(focus, 'row')}><Icon name="columns-2" /></button>
+        <button class="icon tool" disabled={!focus || !paneOf(focus)?.hostId} title="Split down: new terminal on the same host (Alt+Shift+-)" aria-label="Split down" onclick={() => focus && splitPane(focus, 'col')}><Icon name="rows-2" /></button>
         {#if shown.length > 1 && !narrow}
-          <button class="icon tool" aria-pressed={!!space?.zoom} title="Show only the focused pane (Alt+Shift+Z)" aria-label="Zoom pane" onclick={() => space && (space.zoom = !space.zoom)}>⤢</button>
+          <button class="icon tool" aria-pressed={!!space?.zoom} title="Show only the focused pane (Alt+Shift+Z)" aria-label="Zoom pane" onclick={() => space && (space.zoom = !space.zoom)}><Icon name="maximize-2" /></button>
         {/if}
       </div>
     </div>
@@ -685,17 +696,23 @@
               {:else}
                 <span class="pane-name">{@render paneText(p)}{@render badges(termStatus[p.key])}</span>
               {/if}
-              <button class="icon" title="Split right (Alt+Shift+=)" aria-label="Split {paneName(p)} right" onclick={() => splitPane(p.key, 'row')}>◫</button>
-              <button class="icon" title="Split down (Alt+Shift+-)" aria-label="Split {paneName(p)} down" onclick={() => splitPane(p.key, 'col')}>⬓</button>
-              <button class="icon" title="Zoom (Alt+Shift+Z)" aria-label="Zoom {paneName(p)}" onclick={() => space && ((space.focus = p.key), (space.zoom = true))}>⤢</button>
-              <button class="icon" title="Move to a new workspace (Alt+Shift+X)" aria-label="Move {paneName(p)} to a new workspace" onclick={() => breakOut(p.key)}>⇱</button>
-              <button class="icon" title="Close pane (ends its shell)" aria-label="Close pane {paneName(p)}" onclick={() => closePane(p.key)}>✕</button>
+              {#if p.hostId}
+                <button class="icon" title="Split right (Alt+Shift+=)" aria-label="Split {paneName(p)} right" onclick={() => splitPane(p.key, 'row')}><Icon name="columns-2" size={14} /></button>
+                <button class="icon" title="Split down (Alt+Shift+-)" aria-label="Split {paneName(p)} down" onclick={() => splitPane(p.key, 'col')}><Icon name="rows-2" size={14} /></button>
+              {/if}
+              <button class="icon" title="Zoom (Alt+Shift+Z)" aria-label="Zoom {paneName(p)}" onclick={() => space && ((space.focus = p.key), (space.zoom = true))}><Icon name="maximize-2" size={14} /></button>
+              <button class="icon" title="Move to a new workspace (Alt+Shift+X)" aria-label="Move {paneName(p)} to a new workspace" onclick={() => breakOut(p.key)}><Icon name="square-arrow-out-up-right" size={14} /></button>
+              <button class="icon danger" title="Close pane (ends its shell)" aria-label="Close pane {paneName(p)}" onclick={() => closePane(p.key)}><Icon name="x" size={14} /></button>
             </div>
           {/if}
           {#if p.type === 'term'}
             <Terminal bind:pane={ws.panes[i]} visible={!!r} focused={p.key === focus} sync={!!ps?.sync} peers={ps?.sync ? leaves(ps.layout) : []} />
-          {:else}
+          {:else if p.type === 'files'}
             <Files bind:pane={ws.panes[i]} onterminal={(cwd) => splitPane(p.key, undefined, 'term', { cwd })} />
+          {:else if p.type === 'stats'}
+            <Stats bind:pane={ws.panes[i]} visible={!!r} />
+          {:else}
+            <Overview pane={p} />
           {/if}
         </div>
       {/each}
@@ -742,8 +759,6 @@
 
 {#if modal?.kind === 'host'}
   <HostForm host={modal.host} onclose={() => (modal = null)} onsaved={refresh} />
-{:else if modal?.kind === 'stats'}
-  <Stats host={modal.host} onclose={() => (modal = null)} />
 {:else if modal?.kind === 'tunnels'}
   <Tunnels onclose={() => (modal = null)} />
 {:else if modal?.kind === 'settings'}

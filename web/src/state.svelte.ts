@@ -15,12 +15,26 @@ export type Host = {
   state: 'disconnected' | 'connecting' | 'connected'
   reach: 'up' | 'down' | 'unknown'
 }
-export type Sample = { t: number; cpu: number; memUsed: number; memTotal: number; load1: number; rx: number; tx: number }
+export type Sample = {
+  t: number
+  cpu: number
+  iowait: number
+  steal: number
+  memUsed: number
+  memTotal: number
+  load1: number
+  rx: number
+  tx: number
+  diskR: number
+  diskW: number
+}
 export type HostMetrics = {
   status: 'ok' | 'unsupported' | 'error' | 'off' | 'pending'
   error?: string
   samples: Sample[]
   disks: { mount: string; fs: string; size: number; used: number }[]
+  nets: { name: string; rx: number; tx: number }[]
+  info?: { os: string; kernel: string; uptime: number; cores: number; load: [number, number, number]; swapTotal: number; swapUsed: number }
 }
 // kind: agent and tmux sessions live on the host (survive Jumpdeck restarts and SSH drops); plain ones in Jumpdeck.
 export type Session = { id: string; hostId: number; title: string; created: number; attached: boolean; kind: 'plain' | 'tmux' | 'agent' }
@@ -46,9 +60,10 @@ export type TermStatus = {
 export const termStatus = $state<Record<string, TermStatus>>({})
 
 export type TermPrefs = {
+  uiTheme: 'system' | 'dark' | 'light'
   fontFamily: string
   fontSize: number
-  theme: keyof typeof themes
+  theme: keyof typeof themes | 'auto' // auto: jumpdeck with the dark UI, light with the light one
   cursorStyle: 'block' | 'bar' | 'underline'
   cursorBlink: boolean
   ligatures: boolean
@@ -58,6 +73,7 @@ export type TermPrefs = {
   predictiveEcho: 'auto' | 'on' | 'off'
   notifyLongCommands: boolean
   notifySound: boolean
+  hostAlerts: boolean
   scrollback: number
 }
 
@@ -81,9 +97,10 @@ export const themes = {
 }
 
 export const defaultPrefs: TermPrefs = {
+  uiTheme: 'system',
   fontFamily: 'ui-monospace, "Cascadia Mono", "JetBrains Mono", "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace',
   fontSize: 13,
-  theme: 'jumpdeck',
+  theme: 'auto',
   cursorStyle: 'block',
   cursorBlink: true,
   ligatures: false,
@@ -93,13 +110,31 @@ export const defaultPrefs: TermPrefs = {
   predictiveEcho: 'auto',
   notifyLongCommands: true,
   notifySound: false,
+  hostAlerts: true,
   scrollback: 10000,
 }
 
-// Terminal preferences, per browser (localStorage 'jd.prefs'). Mutate fields directly; saved automatically.
-export const prefs = $state<TermPrefs>({ ...defaultPrefs, ...(() => { try { return JSON.parse(localStorage.getItem('jd.prefs') || '{}') } catch { return {} } })() })
+// Appearance and terminal preferences, per browser (localStorage 'jd.prefs'). Mutate fields directly; saved automatically.
+const saved: Partial<TermPrefs> = (() => { try { return JSON.parse(localStorage.getItem('jd.prefs') || '{}') } catch { return {} } })()
+// Saved before the light UI (no uiTheme yet): Jumpdeck was the default and matches Auto in the dark UI.
+if (!saved.uiTheme && saved.theme === 'jumpdeck') saved.theme = 'auto'
+export const prefs = $state<TermPrefs>({ ...defaultPrefs, ...saved })
+const darkMq = matchMedia('(prefers-color-scheme: dark)')
+const sys = $state({ dark: darkMq.matches })
+darkMq.addEventListener('change', () => (sys.dark = darkMq.matches))
+export const uiDark = () => (prefs.uiTheme === 'system' ? sys.dark : prefs.uiTheme === 'dark')
+// The UI theme once it is on <html>, so CSS variables already follow it: what canvas code (charts) rebuilds on.
+export const applied = $state({ theme: '' })
+export const termTheme = (k = prefs.theme) => themes[k === 'auto' ? (uiDark() ? 'jumpdeck' : 'light') : k] ?? themes.jumpdeck
+
 $effect.root(() => {
   $effect(() => localStorage.setItem('jd.prefs', JSON.stringify(prefs)))
+  // Runs before the first paint (effects flush in a microtask), so a light UI never flashes dark.
+  $effect(() => {
+    const root = document.documentElement
+    applied.theme = root.dataset.theme = uiDark() ? 'dark' : 'light'
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', getComputedStyle(root).getPropertyValue('--bg2').trim())
+  })
 })
 
 export const ui = $state({

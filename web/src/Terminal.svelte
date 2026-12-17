@@ -10,8 +10,9 @@
   import { ImageAddon } from '@xterm/addon-image'
   import type { LigaturesAddon } from '@xterm/addon-ligatures'
   import '@xterm/xterm/css/xterm.css'
-  import { api, upload, fail, toast, hostName, ui, termStatus, prefs, themes, defaultPrefs, type Session } from './state.svelte'
-  import type { Pane } from './workspace.svelte'
+  import { api, upload, fail, toast, hostName, ui, termStatus, prefs, termTheme, defaultPrefs, type Session } from './state.svelte'
+  import Icon from './Icon.svelte'
+  import { closePane, type Pane } from './workspace.svelte'
   import { chime, copyText, fontStack, NERD_SYMBOLS } from './util'
   import { Predictor, type Screen } from './term/predict'
   import { terms } from './term/registry'
@@ -40,7 +41,7 @@
   let uploading = $state('')
   let ctrl = $state(false)
   let alt = $state(false)
-  const theme = $derived(themes[prefs.theme] ?? themes.jumpdeck)
+  const theme = $derived(termTheme())
 
   let term: Terminal
   let fit: FitAddon
@@ -51,6 +52,7 @@
   let ws: WebSocket | null = null
   let disposed = false
   let ended = false
+  let born = -Infinity // when this pane started its shell; reattached shells count as old
   let attempts = 0
   let timer: ReturnType<typeof setTimeout> | undefined
   let gen = 0
@@ -97,6 +99,7 @@
         const body = { hostId: pane.hostId, cols: term.cols, rows: term.rows, ...(pane.cwd ? { cwd: pane.cwd } : {}) }
         const s = await api<Session>('POST', '/api/sessions', body, (step, ms) => log(`\x1b[2m${(ms / 1000).toFixed(1).padStart(5)}s  ${step}…\x1b[0m`))
         pane.sessionId = s.id
+        born = performance.now()
         tmux = s.kind === 'tmux'
       } catch (e) {
         if (disposed) return
@@ -164,6 +167,9 @@
           rtt = rtt ? rtt * 0.8 + s * 0.2 : s
         } else if (m.type === 'exit') {
           ended = true
+          // Exit or Ctrl+D means done: the pane goes. A shell that died at once (broken rc file, no login shell) or by a
+          // signal (crash, OOM, kill: 128+n; -1 unknown) keeps its pane, so the reason stays readable.
+          if (m.code >= 0 && m.code < 128 && performance.now() - born > 3000) return void closePane(pane.key)
           term.write(`\r\n\x1b[2m[session ended${m.code ? `, exit code ${m.code}` : ''}]\x1b[0m\r\n`)
           notice = { msg: 'Session ended', action: 'Restart', run: restart }
         }
@@ -508,9 +514,9 @@
   {#if searching}
     <div class="term-search">
       <input bind:this={searchInput} bind:value={query} onkeydown={searchKey} placeholder="Search" aria-label="Search terminal" />
-      <button class="icon" aria-label="Previous match" onclick={() => search.findPrevious(query)}>↑</button>
-      <button class="icon" aria-label="Next match" onclick={() => search.findNext(query)}>↓</button>
-      <button class="icon" aria-label="Close search" onclick={closeSearch}>×</button>
+      <button class="icon" aria-label="Previous match" onclick={() => search.findPrevious(query)}><Icon name="chevron-up" /></button>
+      <button class="icon" aria-label="Next match" onclick={() => search.findNext(query)}><Icon name="chevron-down" /></button>
+      <button class="icon" aria-label="Close search" onclick={closeSearch}><Icon name="x" /></button>
     </div>
   {/if}
   {#if notice || uploading}
@@ -540,11 +546,13 @@
   .term-wrap { flex-direction: column; }
   .term { min-height: 0; }
   .sync::after { content: ''; position: absolute; inset: 0; box-shadow: inset 0 0 0 2px var(--orange); pointer-events: none; z-index: 9; }
-  .badge { position: absolute; left: 8px; bottom: 8px; z-index: 10; padding: 1px 6px; border-radius: 3px; background: var(--orange); color: #111; font-size: 11px; font-weight: 600; pointer-events: none; }
+  .badge { position: absolute; left: 8px; bottom: 8px; z-index: 10; padding: 1px 6px; border-radius: 3px; background: var(--orange); color: var(--on-color); font-size: 11px; font-weight: 600; pointer-events: none; }
   .keys { display: none; flex: none; gap: 4px; padding: 4px; overflow-x: auto; background: var(--bg3); border-top: 1px solid var(--line); }
   @media (pointer: coarse) { .keys { display: flex; } }
   .keys button { flex: none; min-width: 38px; padding: 6px 8px; font-family: var(--mono); }
-  .keys button[aria-pressed='true'] { background: var(--accent); color: #111; }
+  .keys button[aria-pressed='true'] { background: var(--accent); color: var(--on-color); }
+  /* xterm.css paints the viewport black, which shows as a dark fringe at fractional edges of light themes */
+  .term :global(.xterm-viewport) { background-color: transparent; }
   .term :global(.pred) { position: absolute; inset: 0; z-index: 7; pointer-events: none; }
   .term :global(.pred span) { position: absolute; white-space: pre; background: var(--pred-bg); color: color-mix(in srgb, var(--pred-fg) 60%, var(--pred-bg)); text-decoration: underline; }
   .term :global(.cmd-fail) { width: 3px !important; margin-left: -5px; background: var(--bad); }

@@ -3,6 +3,7 @@
   import { api, upload, fail } from './state.svelte'
   import type { Pane } from './workspace.svelte'
   import { fmtBytes } from './util'
+  import Icon from './Icon.svelte'
 
   type Entry = { name: string; size: number; mode: string; perm: string; isDir: boolean; isLink: boolean; mtime: number }
 
@@ -110,8 +111,8 @@
 
 <div class="files">
   <div class="toolbar">
-    <button class="icon" title="Up" aria-label="Parent folder" disabled={path === '/'} onclick={() => load(parent())}>↑</button>
-    <button class="icon" title="Refresh" aria-label="Refresh" onclick={() => load(path)}>⟳</button>
+    <button class="icon" title="Up" aria-label="Parent folder" disabled={path === '/'} onclick={() => load(parent())}><Icon name="arrow-up" /></button>
+    <button class="icon" title="Refresh" aria-label="Refresh" onclick={() => load(path)}><Icon name="refresh-cw" /></button>
     <nav class="crumbs" aria-label="Path">
       {#each crumbs as c, i (c.path)}
         {#if i > 1}<span class="muted">/</span>{/if}
@@ -149,17 +150,17 @@
           <tr>
             <td>
               <button class="name" class:dir={e.isDir} ondblclick={() => enter(e)} onkeydown={(k) => k.key === 'Enter' && enter(e)}>
-                {e.isDir ? '▸ ' : ''}{e.name}{e.isLink ? ' →' : ''}
+                <Icon name={e.isDir ? 'folder' : 'file'} size={14} />{e.name}{e.isLink ? ' →' : ''}
               </button>
             </td>
             <td class="num">{e.isDir ? '' : fmtBytes(e.size)}</td>
             <td class="mono">{e.perm}</td>
             <td>{dateFmt.format(e.mtime * 1000)}</td>
             <td class="row-actions">
-              <a class="icon" href={download(e)} download title="Download" aria-label="Download {e.name}">⤓</a>
-              <button class="icon" title="Rename" aria-label="Rename {e.name}" onclick={() => rename(e)}>✎</button>
-              <button class="icon" title="Permissions" aria-label="Change permissions of {e.name}" onclick={() => chmod(e)}>⚿</button>
-              <button class="icon" title="Delete" aria-label="Delete {e.name}" onclick={() => del(e)}>✕</button>
+              <a class="icon" href={download(e)} download title="Download" aria-label="Download {e.name}"><Icon name="download" /></a>
+              <button class="icon" title="Rename" aria-label="Rename {e.name}" onclick={() => rename(e)}><Icon name="pencil" /></button>
+              <button class="icon" title="Permissions" aria-label="Change permissions of {e.name}" onclick={() => chmod(e)}><Icon name="lock" /></button>
+              <button class="icon danger" title="Delete" aria-label="Delete {e.name}" onclick={() => del(e)}><Icon name="trash-2" /></button>
             </td>
           </tr>
         {:else}

@@ -1,9 +1,11 @@
 <script lang="ts" module>
-  export type MenuItem = { label: string; run: () => void; disabled?: boolean; checked?: boolean; hint?: string } | '-'
+  import type { IconName } from './Icon.svelte'
+  export type MenuItem = { label: string; run: () => void; disabled?: boolean; checked?: boolean; hint?: string; icon?: IconName; indent?: boolean } | '-'
 </script>
 
 <script lang="ts">
   import { onMount } from 'svelte'
+  import Icon from './Icon.svelte'
 
   // A popover menu at (x, y), in the top layer. Manual popover: on Linux the contextmenu event fires on mouse *down*, and
   // an auto popover's light dismiss would then close the menu on that same click's mouse up.
@@ -56,9 +58,11 @@
         role={it.checked === undefined ? 'menuitem' : 'menuitemcheckbox'}
         aria-checked={it.checked}
         disabled={it.disabled}
+        class:indent={it.indent}
         onclick={() => (el.hidePopover(), it.run())}
       >
-        <span class="check" aria-hidden="true">{it.checked ? '✓' : ''}</span>
+        <span class="check">{#if it.checked}<Icon name="check" size={14} />{/if}</span>
+        {#if it.icon}<Icon name={it.icon} size={14} />{/if}
         <span class="label">{it.label}</span>
         {#if it.hint}<span class="hint">{it.hint}</span>{/if}
       </button>
@@ -80,7 +84,7 @@
     background: var(--bg2);
     border: 1px solid var(--line);
     border-radius: 6px;
-    box-shadow: 0 8px 24px #0009;
+    box-shadow: 0 8px 24px var(--shadow);
   }
   button {
     display: flex;
@@ -98,7 +102,8 @@
     background: var(--bg3);
     outline: none;
   }
-  .check { width: 12px; flex: none; color: var(--accent); }
+  .check { display: inline-flex; width: 14px; flex: none; color: var(--accent); }
+  .indent { padding-left: 30px; }
   .label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .hint { color: var(--muted); font-size: 12px; }
   hr { border: 0; border-top: 1px solid var(--line); margin: 4px 2px; }

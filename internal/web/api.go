@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"crypto/ed25519"
 	"encoding/json"
 	"encoding/pem"
@@ -14,6 +15,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"github.com/mahdiyari/jumpdeck/internal/metrics"
 	"github.com/mahdiyari/jumpdeck/internal/progress"
 	"github.com/mahdiyari/jumpdeck/internal/sshpool"
 	"github.com/mahdiyari/jumpdeck/internal/store"
@@ -74,6 +76,7 @@ func (s *Server) saveCredential(w http.ResponseWriter, r *http.Request) error {
 	if err := s.st.SaveCredential(&c); err != nil {
 		return err
 	}
+	s.pool.Retry()
 	writeJSON(w, 200, c)
 	return nil
 }
@@ -216,6 +219,7 @@ func (s *Server) saveHost(w http.ResponseWriter, r *http.Request) error {
 	if err := s.st.SaveHost(&h); err != nil {
 		return err
 	}
+	s.pool.Retry()
 	writeJSON(w, 200, s.view(h))
 	return nil
 }
@@ -514,4 +518,61 @@ func (s *Server) hostMetrics(w http.ResponseWriter, r *http.Request) error {
 	}
 	writeJSON(w, 200, s.metrics.Get(id, 0))
 	return nil
+}
+
+func (s *Server) hostHistory(w http.ResponseWriter, r *http.Request) error {
+	id, err := pathID(r)
+	if err != nil {
+		return err
+	}
+	h, err := s.metrics.History(id, r.URL.Query().Get("range"))
+	if errors.Is(err, metrics.ErrRange) {
+		return errf(http.StatusBadRequest, "%v", err)
+	}
+	if err != nil {
+		return err
+	}
+	writeJSON(w, 200, h)
+	return nil
+}
+
+func (s *Server) hostProcesses(w http.ResponseWriter, r *http.Request) error {
+	id, err := pathID(r)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	ps, err := s.metrics.Processes(ctx, id)
+	if err != nil {
+		return upstream(err)
+	}
+	writeJSON(w, 200, ps[:min(len(ps), 500)])
+	return nil
+}
+
+func (s *Server) signalProcess(w http.ResponseWriter, r *http.Request) error {
+	id, err := pathID(r)
+	if err != nil {
+		return err
+	}
+	pid, err := strconv.Atoi(r.PathValue("pid"))
+	if err != nil || pid < 2 {
+		return errf(http.StatusBadRequest, "bad pid")
+	}
+	var body struct {
+		Force bool `json:"force"`
+	}
+	if err := readJSON(r, &body); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	if err := s.metrics.Signal(ctx, id, pid, body.Force); err != nil {
+		if re, ok := errors.AsType[*metrics.RemoteError](err); ok {
+			return errf(http.StatusUnprocessableEntity, "%s", re.Msg)
+		}
+		return upstream(err)
+	}
+	return ok(w)
 }

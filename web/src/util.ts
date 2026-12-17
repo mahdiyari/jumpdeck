@@ -1,3 +1,10 @@
+export function fmtUptime(sec: number) {
+  const d = Math.floor(sec / 86400)
+  const h = Math.floor((sec % 86400) / 3600)
+  const m = Math.floor((sec % 3600) / 60)
+  return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m`
+}
+
 export function fmtBytes(n: number): string {
   const u = ['B', 'K', 'M', 'G', 'T', 'P']
   let i = 0

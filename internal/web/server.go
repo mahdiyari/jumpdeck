@@ -77,6 +77,9 @@ func (s *Server) Handler() http.Handler {
 	authed("DELETE /api/hosts/{id}", s.deleteHost)
 	authed("POST /api/hosts/{id}/connect", s.connectHost)
 	authed("GET /api/hosts/{id}/metrics", s.hostMetrics)
+	authed("GET /api/hosts/{id}/metrics/history", s.hostHistory)
+	authed("GET /api/hosts/{id}/processes", s.hostProcesses)
+	authed("POST /api/hosts/{id}/processes/{pid}/signal", s.signalProcess)
 
 	authed("GET /api/hosts/{id}/fs", s.fsList)
 	authed("GET /api/hosts/{id}/fs/download", s.fsDownload)

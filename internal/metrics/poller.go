@@ -2,13 +2,18 @@
 package metrics
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"log/slog"
 	"net"
+	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/crypto/ssh"
 
 	"github.com/mahdiyari/jumpdeck/internal/sshpool"
 	"github.com/mahdiyari/jumpdeck/internal/store"
@@ -21,14 +26,20 @@ const (
 	ringLen    = 360 // 1 h
 )
 
+// Sample is one poll, or an average over a minute or 15 minutes in history. CPU is busy time (not idle or waiting for
+// I/O) in percent; IOWait and Steal are percent too. Rates are bytes per second.
 type Sample struct {
 	T        int64   `json:"t"`
 	CPU      float64 `json:"cpu"`
+	IOWait   float64 `json:"iowait"`
+	Steal    float64 `json:"steal"`
 	MemUsed  uint64  `json:"memUsed"`
 	MemTotal uint64  `json:"memTotal"`
 	Load1    float64 `json:"load1"`
 	RX       float64 `json:"rx"`
 	TX       float64 `json:"tx"`
+	DiskR    float64 `json:"diskR"`
+	DiskW    float64 `json:"diskW"`
 }
 
 type HostMetrics struct {
@@ -36,6 +47,8 @@ type HostMetrics struct {
 	Error   string   `json:"error,omitempty"`
 	Samples []Sample `json:"samples"`
 	Disks   []Disk   `json:"disks"`
+	Nets    []Net    `json:"nets"`
+	Info    *Info    `json:"info,omitempty"` // from the last successful poll
 }
 
 type hostState struct {
@@ -43,6 +56,8 @@ type hostState struct {
 	reach       string
 	ring        []Sample
 	disks       []Disk
+	nets        []Net
+	info        *Info
 	prev        raw
 	prevT       time.Time
 	polling     bool
@@ -73,9 +88,12 @@ func (p *Poller) state(id int64) *hostState {
 func (p *Poller) Run(ctx context.Context) {
 	poll := time.NewTicker(pollEvery)
 	reach := time.NewTicker(reachEvery)
+	roll := time.NewTicker(time.Minute)
 	defer poll.Stop()
 	defer reach.Stop()
+	defer roll.Stop()
 	p.tick(ctx, true)
+	rolled := time.Now().Truncate(time.Minute) // the minute in progress at start is partial: not stored
 	for {
 		select {
 		case <-ctx.Done():
@@ -84,8 +102,96 @@ func (p *Poller) Run(ctx context.Context) {
 			p.tick(ctx, false)
 		case <-reach.C:
 			p.tick(ctx, true)
+		case now := <-roll.C:
+			for m := now.Truncate(time.Minute); rolled.Before(m); rolled = rolled.Add(time.Minute) {
+				p.rollup(rolled)
+			}
 		}
 	}
+}
+
+// History keeps minute averages for a day and 15-minute averages for 30 days.
+const (
+	minuteKeep  = 25 * time.Hour
+	quarterKeep = 31 * 24 * time.Hour
+)
+
+// rollup stores the minute starting at m as each host's average of its samples, and once a quarter hour is complete
+// averages its minutes too.
+func (p *Poller) rollup(m time.Time) {
+	from, to := m.UnixMilli(), m.Add(time.Minute).UnixMilli()
+	var rows []store.MetricRow
+	p.mu.Lock()
+	for id, h := range p.hosts {
+		var sum Sample
+		n := 0
+		for _, s := range h.ring {
+			if s.T >= from && s.T < to {
+				sum.CPU, sum.IOWait, sum.Steal, sum.Load1 = sum.CPU+s.CPU, sum.IOWait+s.IOWait, sum.Steal+s.Steal, sum.Load1+s.Load1
+				sum.RX, sum.TX, sum.DiskR, sum.DiskW = sum.RX+s.RX, sum.TX+s.TX, sum.DiskR+s.DiskR, sum.DiskW+s.DiskW
+				sum.MemUsed += s.MemUsed
+				sum.MemTotal = s.MemTotal
+				n++
+			}
+		}
+		if n == 0 {
+			continue
+		}
+		f := float64(n)
+		rows = append(rows, store.MetricRow{HostID: id, T: from, CPU: sum.CPU / f, IOWait: sum.IOWait / f, Steal: sum.Steal / f,
+			MemUsed: sum.MemUsed / uint64(n), MemTotal: sum.MemTotal, Load1: sum.Load1 / f, RX: sum.RX / f, TX: sum.TX / f,
+			DiskR: sum.DiskR / f, DiskW: sum.DiskW / f})
+	}
+	p.mu.Unlock()
+	if err := p.st.AddMetrics(60, rows); err != nil {
+		slog.Error("metrics: store", "err", err)
+	}
+	if end := m.Add(time.Minute); end.Truncate(15 * time.Minute).Equal(end) {
+		q := end.Add(-15 * time.Minute)
+		err := errors.Join(p.st.RollupMetrics(60, 900, q.UnixMilli()),
+			p.st.PruneMetrics(60, end.Add(-minuteKeep).UnixMilli()), p.st.PruneMetrics(900, end.Add(-quarterKeep).UnixMilli()))
+		if err != nil {
+			slog.Error("metrics: rollup", "err", err)
+		}
+	}
+}
+
+// Ranges the history serves: how far back and at which resolution.
+var ranges = map[string]struct {
+	span time.Duration
+	res  int
+}{"1h": {time.Hour, 60}, "24h": {24 * time.Hour, 60}, "7d": {7 * 24 * time.Hour, 900}, "30d": {30 * 24 * time.Hour, 900}}
+
+var ErrRange = errors.New("unknown range")
+
+// History returns a host's stored averages over rng (1h, 24h, 7d or 30d). 15-minute ranges end with the minutes not yet
+// rolled up, so they reach the present.
+func (p *Poller) History(id int64, rng string) ([]Sample, error) {
+	r, ok := ranges[rng]
+	if !ok {
+		return nil, ErrRange
+	}
+	rows, err := p.st.Metrics(id, r.res, time.Now().Add(-r.span).UnixMilli())
+	if err != nil {
+		return nil, err
+	}
+	if r.res > 60 {
+		since := time.Now().Add(-r.span).UnixMilli()
+		if len(rows) > 0 {
+			since = rows[len(rows)-1].T + int64(r.res)*1000
+		}
+		recent, err := p.st.Metrics(id, 60, since)
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, recent...)
+	}
+	out := make([]Sample, len(rows))
+	for i, r := range rows {
+		out[i] = Sample{T: r.T, CPU: r.CPU, IOWait: r.IOWait, Steal: r.Steal, MemUsed: r.MemUsed, MemTotal: r.MemTotal,
+			Load1: r.Load1, RX: r.RX, TX: r.TX, DiskR: r.DiskR, DiskW: r.DiskW}
+	}
+	return out, nil
 }
 
 func (p *Poller) tick(ctx context.Context, reach bool) {
@@ -101,7 +207,7 @@ func (p *Poller) tick(ctx context.Context, reach bool) {
 		s := p.state(h.ID)
 		switch {
 		case !h.MetricsEnabled:
-			s.status, s.err, s.ring, s.disks = "off", "", nil, nil
+			s.status, s.err, s.ring, s.disks, s.nets, s.info = "off", "", nil, nil, nil, nil
 		case !p.v.Unlocked():
 			s.status = "pending"
 		case !reach && !s.polling:
@@ -141,13 +247,16 @@ func (p *Poller) probe(ctx context.Context, h store.Host) {
 }
 
 func (p *Poller) poll(ctx context.Context, id int64) {
-	ctx, cancel := context.WithTimeout(ctx, pollEvery-time.Second)
+	ctx, cancel := context.WithTimeout(sshpool.Background(ctx), pollEvery-time.Second)
 	defer cancel()
-	out, err := p.exec(ctx, id)
+	out, err := p.run(ctx, id, Command)
+	if _, ok := errors.AsType[*RemoteError](err); ok {
+		err = nil // a non-zero exit is expected when /proc is missing
+	}
 	now := time.Now()
 	var r raw
 	if err == nil {
-		r, err = parse(out)
+		r, err = parse(string(out))
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -165,17 +274,31 @@ func (p *Poller) poll(ctx context.Context, id int64) {
 		}
 		return
 	}
-	s.status, s.err, s.reach, s.disks = "ok", "", "up", r.disks
+	s.status, s.err, s.reach, s.disks, s.info = "ok", "", "up", r.disks, &r.info
 	if !s.prevT.IsZero() && r.cpuTotal >= s.prev.cpuTotal {
 		dt := now.Sub(s.prevT).Seconds()
 		smp := Sample{T: now.UnixMilli(), MemTotal: r.memTotal, MemUsed: r.memTotal - min(r.memAvail, r.memTotal),
-			Load1: r.load1}
-		if d := r.cpuTotal - s.prev.cpuTotal; d > 0 {
-			smp.CPU = 100 * (1 - float64(r.cpuIdle-s.prev.cpuIdle)/float64(d))
+			Load1: r.info.Load[0]}
+		if d := float64(r.cpuTotal - s.prev.cpuTotal); d > 0 {
+			smp.CPU = 100 * (1 - float64(r.cpuIdle-s.prev.cpuIdle)/d)
+			smp.IOWait = 100 * float64(r.cpuIOWait-min(s.prev.cpuIOWait, r.cpuIOWait)) / d
+			smp.Steal = 100 * float64(r.cpuSteal-min(s.prev.cpuSteal, r.cpuSteal)) / d
 		}
-		if r.rx >= s.prev.rx && r.tx >= s.prev.tx && dt > 0 {
-			smp.RX, smp.TX = float64(r.rx-s.prev.rx)/dt, float64(r.tx-s.prev.tx)/dt
+		rate := func(cur, prev uint64) float64 { // counters reset when a device or interface comes back
+			if cur < prev || dt <= 0 {
+				return 0
+			}
+			return float64(cur-prev) / dt
 		}
+		smp.RX, smp.TX = rate(r.rx, s.prev.rx), rate(r.tx, s.prev.tx)
+		smp.DiskR, smp.DiskW = rate(r.diskR, s.prev.diskR), rate(r.diskW, s.prev.diskW)
+		s.nets = s.nets[:0]
+		for name, c := range r.nets {
+			if pc, ok := s.prev.nets[name]; ok {
+				s.nets = append(s.nets, Net{Name: name, RX: rate(c[0], pc[0]), TX: rate(c[1], pc[1])})
+			}
+		}
+		sort.Slice(s.nets, func(i, j int) bool { return s.nets[i].Name < s.nets[j].Name })
 		if len(s.ring) == ringLen {
 			s.ring = append(s.ring[:0], s.ring[1:]...)
 		}
@@ -184,23 +307,34 @@ func (p *Poller) poll(ctx context.Context, id int64) {
 	s.prev, s.prevT = r, now
 }
 
-func (p *Poller) exec(ctx context.Context, id int64) (string, error) {
+// RemoteError is a command that ran on the host and failed; Msg is its stderr.
+type RemoteError struct{ Msg string }
+
+func (e *RemoteError) Error() string { return e.Msg }
+
+// run executes cmd on the host's pooled connection and returns its stdout.
+func (p *Poller) run(ctx context.Context, id int64, cmd string) ([]byte, error) {
 	client, release, err := p.pool.Get(ctx, id)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	defer release()
 	ss, err := client.NewSession()
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	defer ss.Close()
-	go func() { <-ctx.Done(); ss.Close() }()
-	out, _ := ss.Output(Command) // non-zero exit is expected when /proc is missing
+	defer context.AfterFunc(ctx, func() { ss.Close() })()
+	var out, stderr bytes.Buffer
+	ss.Stdout, ss.Stderr = &out, &stderr
+	err = ss.Run(cmd)
 	if ctx.Err() != nil {
-		return "", ctx.Err()
+		return nil, ctx.Err()
 	}
-	return string(out), nil
+	if _, ok := errors.AsType[*ssh.ExitError](err); ok {
+		err = &RemoteError{strings.TrimSpace(stderr.String())}
+	}
+	return out.Bytes(), err
 }
 
 // Reach is up | down | unknown.
@@ -225,7 +359,8 @@ func (p *Poller) Get(id int64, n int) HostMetrics {
 	if n > 0 && len(ring) > n {
 		ring = ring[len(ring)-n:]
 	}
-	m := HostMetrics{Status: h.status, Error: h.err, Samples: append([]Sample{}, ring...), Disks: h.disks}
+	m := HostMetrics{Status: h.status, Error: h.err, Samples: append([]Sample{}, ring...), Disks: h.disks,
+		Nets: append([]Net{}, h.nets...), Info: h.info}
 	if m.Disks == nil {
 		m.Disks = []Disk{}
 	}

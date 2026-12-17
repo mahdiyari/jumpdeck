@@ -1,11 +1,21 @@
-// Workspaces are the tab bar's tabs; each holds a tiling layout of panes (terminals and file browsers). The state is
+// Workspaces are the tab bar's tabs; each holds a tiling layout of panes (terminals, file browsers, stats). The state is
 // saved on the server, so another browser or device reopens the same workspaces on the same live sessions.
 import { api, fail, ui, termStatus, hostName } from './state.svelte'
 import { uid } from './util'
 import { leaves, split, remove, replace, prune, swap, arrange, rects, neighbor, presets, type Node, type Preset, type Split, type Dir } from './layout'
 
 // n: per-host terminal number, stable for the pane's lifetime (absent = 1). name: user-chosen, overrides the shell title.
-export type Pane = { key: string; type: 'term' | 'files'; hostId: number; sessionId?: string; cwd?: string; n?: number; name?: string }
+// range: a stats pane's time range. An overview pane shows every host; its hostId is 0.
+export type Pane = {
+  key: string
+  type: 'term' | 'files' | 'stats' | 'overview'
+  hostId: number
+  sessionId?: string
+  cwd?: string
+  n?: number
+  name?: string
+  range?: '1h' | '24h' | '7d' | '30d'
+}
 // sync: typed input goes to every terminal of the workspace. preset: the last layout preset applied (for cycling).
 export type Space = { key: string; name?: string; layout: Node; focus: string; zoom?: boolean; sync?: boolean; preset?: Preset }
 // A saved layout: a workspace's arrangement and what each pane opens, reopened in one go.
@@ -25,7 +35,8 @@ export const view = { aspect: 1.6 }
 
 export const paneOf = (key: string) => ws.panes.find((p) => p.key === key)
 export const spaceOf = (pane: string) => ws.spaces.find((s) => leaves(s.layout).includes(pane))
-export const paneLabel = (p: Pane) => ((p.n ?? 1) > 1 ? `${hostName(p.hostId)} (${p.n})` : hostName(p.hostId))
+export const paneLabel = (p: Pane) =>
+  p.type === 'overview' ? 'All hosts' : (p.n ?? 1) > 1 ? `${hostName(p.hostId)} (${p.n})` : hostName(p.hostId)
 export const paneName = (p: Pane) => p.name || paneLabel(p)
 export function spaceName(s: Space) {
   const p = paneOf(s.focus)
@@ -82,11 +93,12 @@ function place(s: Space, at: string, node: Node, dir?: Split['dir'], before = fa
   ws.active = s.key
 }
 
-// Opens a new pane on pane `at`'s host, next to it.
+// Opens a new pane next to pane `at`, on its host or on extra.hostId (needed next to the overview, which has none).
 export function splitPane(at: string, dir?: Split['dir'], type: Pane['type'] = 'term', extra: Partial<Pane> = {}) {
   const s = spaceOf(at)
   const p = paneOf(at)
-  if (s && p) place(s, at, { tab: newPane(type, p.hostId, extra) }, dir)
+  const hostId = extra.hostId ?? p?.hostId
+  if (s && p && (type === 'overview' || ui.hosts.some((h) => h.id === hostId))) place(s, at, { tab: newPane(type, hostId!, extra) }, dir)
 }
 
 // Closes a pane for good: its terminal session ends.
@@ -209,7 +221,7 @@ export function openTemplate(t: Template) {
   for (const k of leaves(t.layout)) {
     const spec = t.panes[k]
     if (!layout) break
-    layout = spec && ui.hosts.some((h) => h.id === spec.hostId)
+    layout = spec && (spec.type === 'overview' || ui.hosts.some((h) => h.id === spec.hostId))
       ? replace(layout, k, { tab: newPane(spec.type, spec.hostId, spec.cwd ? { cwd: spec.cwd } : {}) })
       : remove(layout, k)
   }
@@ -242,7 +254,7 @@ export async function load() {
   let st = await api<Partial<typeof ws>>('GET', '/api/state')
   if (!st.spaces) st = fromLocal()
   const panes = (st.panes ?? []).filter(
-    (p) => ui.hosts.some((h) => h.id === p.hostId) && (p.type === 'files' || ui.sessions.some((s) => s.id === p.sessionId)),
+    (p) => p.type === 'overview' || (ui.hosts.some((h) => h.id === p.hostId) && (p.type !== 'term' || ui.sessions.some((s) => s.id === p.sessionId))),
   )
   const keep = new Set(panes.map((p) => p.key))
   const spaces: Space[] = []

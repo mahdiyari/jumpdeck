@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -28,7 +29,19 @@ const (
 	idleClose      = 5 * time.Minute
 	dialTimeout    = 20 * time.Second
 	maxJumpDepth   = 5
+	// After a failed dial, background work waits this long before dialing the host again, doubling each time. Four
+	// attempts in the first 10 minutes, then one per 10 minutes: below fail2ban's default of 5 failures in 10 minutes.
+	retryFirst = time.Minute
+	retryMax   = 10 * time.Minute
 )
+
+type backgroundKey struct{}
+
+// Background marks ctx as automatic work (polling): while the host's retry delay runs, Get fails with the last dial
+// error instead of dialing. Everything else dials right away.
+func Background(ctx context.Context) context.Context {
+	return context.WithValue(ctx, backgroundKey{}, true)
+}
 
 // HostKeyError is returned when a host key is unknown or differs from the trusted one.
 type HostKeyError struct {
@@ -51,6 +64,13 @@ type Pool struct {
 
 	mu    sync.Mutex
 	conns map[int64]*conn
+	fails map[int64]retry
+}
+
+type retry struct {
+	at   time.Time
+	wait time.Duration
+	err  error
 }
 
 type conn struct {
@@ -65,7 +85,7 @@ type conn struct {
 }
 
 func New(st *store.Store, v *vault.Vault) *Pool {
-	p := &Pool{st: st, v: v, conns: map[int64]*conn{}}
+	p := &Pool{st: st, v: v, conns: map[int64]*conn{}, fails: map[int64]retry{}}
 	go p.janitor()
 	return p
 }
@@ -100,6 +120,10 @@ func (p *Pool) SFTP(ctx context.Context, hostID int64) (*sftp.Client, func(), er
 func (p *Pool) get(ctx context.Context, hostID int64) (*conn, func(), error) {
 	p.mu.Lock()
 	c := p.conns[hostID]
+	if f, ok := p.fails[hostID]; ok && c == nil && ctx.Value(backgroundKey{}) != nil && time.Now().Before(f.at) {
+		p.mu.Unlock()
+		return nil, nil, f.err
+	}
 	dialer := c == nil
 	if dialer {
 		c = &conn{ready: make(chan struct{})}
@@ -127,6 +151,12 @@ func (p *Pool) get(ctx context.Context, hostID int64) (*conn, func(), error) {
 		c.client, c.err, c.last = client, err, time.Now()
 		if err != nil {
 			delete(p.conns, hostID)
+			f := p.fails[hostID]
+			f.wait = min(max(2*f.wait, retryFirst), retryMax)
+			f.at, f.err = c.last.Add(f.wait), err
+			p.fails[hostID] = f
+		} else {
+			delete(p.fails, hostID)
 		}
 		p.mu.Unlock()
 		close(c.ready)
@@ -215,10 +245,19 @@ func (p *Pool) State(hostID int64) string {
 	}
 }
 
+// Retry ends every host's retry delay: a host or credential changed, and that can fix hosts that use it as their
+// jump host or credential too.
+func (p *Pool) Retry() {
+	p.mu.Lock()
+	clear(p.fails)
+	p.mu.Unlock()
+}
+
 // Close drops the host's connection (e.g. host deleted).
 func (p *Pool) Close(hostID int64) {
 	p.mu.Lock()
 	c := p.conns[hostID]
+	delete(p.fails, hostID)
 	p.mu.Unlock()
 	if c != nil {
 		<-c.ready
@@ -283,6 +322,12 @@ func (p *Pool) dial(ctx context.Context, hostID int64) (*ssh.Client, error) {
 		var hk *HostKeyError
 		if errors.As(err, &hk) {
 			return nil, hk
+		}
+		// x/crypto words a refused password as "unexpected message type 51" when the server then refuses
+		// keyboard-interactive too.
+		if s := err.Error(); strings.Contains(s, "unable to authenticate") || strings.Contains(s, "unexpected message type 51") {
+			return nil, fmt.Errorf("%s@%s refused the login: wrong username or credential, or the server doesn't allow this way of logging in",
+				h.Username, h.Hostname)
 		}
 		return nil, err
 	}
