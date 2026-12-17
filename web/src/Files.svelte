@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte'
-  import { api, upload, fail } from './state.svelte'
+  import { api, upload, fail, dropped, asUploads, uploadLabel, type UploadItem } from './state.svelte'
   import type { Pane } from './workspace.svelte'
   import { fmtBytes } from './util'
   import Icon from './Icon.svelte'
@@ -77,14 +77,14 @@
     act(() => api('POST', `${base}/chmod`, { path: abs(e.name), mode: m }))
   }
 
-  async function send(files: File[]) {
-    if (!files.length) return
+  async function send(items: UploadItem[]) {
+    if (!items.length) return
     const id = ++upId
-    uploads.push({ id, label: files.length === 1 ? files[0].name : `${files.length} files`, frac: 0 })
+    uploads.push({ id, label: uploadLabel(items), frac: 0 })
     const u = uploads[uploads.length - 1]
     const dir = path
     try {
-      await upload(`${base}/upload?path=${encodeURIComponent(dir)}`, files, (f) => (u.frac = f))
+      await upload(`${base}/upload?path=${encodeURIComponent(dir)}`, items, (f) => (u.frac = f))
       if (dir === path) load(path)
     } catch (e) {
       fail(e)
@@ -96,7 +96,7 @@
   function drop(e: DragEvent) {
     e.preventDefault()
     dragging = false
-    send([...(e.dataTransfer?.files ?? [])])
+    if (e.dataTransfer) dropped(e.dataTransfer).then(send, fail)
   }
 
   function dragover(e: DragEvent) {
@@ -125,7 +125,7 @@
     <button onclick={mkdir}>New folder</button>
     <button onclick={() => picker.click()}>Upload</button>
     <button onclick={() => onterminal(path)}>Open terminal here</button>
-    <input type="file" multiple hidden bind:this={picker} onchange={() => (send([...(picker.files ?? [])]), (picker.value = ''))} />
+    <input type="file" multiple hidden bind:this={picker} onchange={() => (send(asUploads(picker.files ?? [])), (picker.value = ''))} />
   </div>
 
   {#if uploads.length}

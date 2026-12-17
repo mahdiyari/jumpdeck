@@ -10,7 +10,7 @@
   import { ImageAddon } from '@xterm/addon-image'
   import type { LigaturesAddon } from '@xterm/addon-ligatures'
   import '@xterm/xterm/css/xterm.css'
-  import { api, upload, fail, toast, hostName, ui, termStatus, prefs, termTheme, defaultPrefs, type Session } from './state.svelte'
+  import { api, upload, dropped, uploadLabel, fail, toast, hostName, ui, termStatus, prefs, termTheme, defaultPrefs, type Session } from './state.svelte'
   import Icon from './Icon.svelte'
   import { closePane, type Pane } from './workspace.svelte'
   import { chime, copyText, fontStack, NERD_SYMBOLS } from './util'
@@ -488,14 +488,15 @@
   }
 
   async function drop(e: DragEvent) {
-    const files = [...(e.dataTransfer?.files ?? [])]
-    if (!files.length) return
+    if (!e.dataTransfer?.types.includes('Files')) return
     e.preventDefault()
     const dir = termStatus[pane.key]?.cwd ?? '.'
-    const label = files.length === 1 ? files[0].name : `${files.length} files`
-    uploading = `Uploading ${label}…`
     try {
-      await upload(`/api/hosts/${pane.hostId}/fs/upload?path=${encodeURIComponent(dir)}`, files, (f) => (uploading = `Uploading ${label}… ${Math.round(f * 100)}%`))
+      const items = await dropped(e.dataTransfer)
+      if (!items.length) return
+      const label = uploadLabel(items)
+      uploading = `Uploading ${label}…`
+      await upload(`/api/hosts/${pane.hostId}/fs/upload?path=${encodeURIComponent(dir)}`, items, (f) => (uploading = `Uploading ${label}… ${Math.round(f * 100)}%`))
       toast(`Uploaded ${label} to ${dir === '.' ? 'home' : dir}`)
     } catch (err) {
       fail(err)

@@ -228,10 +228,43 @@ export async function api<T = any>(method: string, path: string, body?: unknown,
   return handleError(path.split('?')[0], res.status, data, retry)
 }
 
-export function upload(url: string, files: File[], onprogress: (frac: number) => void): Promise<void> {
+/** A file or, without `file`, a folder to create; `path` is relative to the upload folder. */
+export type UploadItem = { path: string; file?: File }
+
+/** Files and folders (recursively) of a drop, folders before their contents. */
+export async function dropped(dt: DataTransfer): Promise<UploadItem[]> {
+  // entries must be taken before the first await: the DataTransfer is emptied once the drop handler returns
+  const entries = [...dt.items].map((i) => i.webkitGetAsEntry()).filter((e) => e !== null)
+  const items: UploadItem[] = []
+  const walk = async (entries: FileSystemEntry[]) => {
+    for (const e of entries) {
+      const path = e.fullPath.replace(/^\/+/, '')
+      if (e.isFile) {
+        items.push({ path, file: await new Promise<File>((res, rej) => (e as FileSystemFileEntry).file(res, rej)) })
+      } else if (e.isDirectory) {
+        items.push({ path })
+        const r = (e as FileSystemDirectoryEntry).createReader()
+        // readEntries returns batches until an empty one
+        for (let batch; (batch = await new Promise<FileSystemEntry[]>((res, rej) => r.readEntries(res, rej))).length; ) await walk(batch)
+      }
+    }
+  }
+  await walk(entries)
+  return items
+}
+
+export const asUploads = (files: Iterable<File>): UploadItem[] => [...files].map((file) => ({ path: file.name, file }))
+
+export function uploadLabel(items: UploadItem[]): string {
+  const top = new Set(items.map((i) => i.path.split('/')[0]))
+  return top.size === 1 ? [...top][0] : `${top.size} items`
+}
+
+export function upload(url: string, items: UploadItem[], onprogress: (frac: number) => void): Promise<void> {
   const { promise, resolve, reject } = Promise.withResolvers<void>()
   const fd = new FormData()
-  for (const f of files) fd.append('file', f)
+  // Go's multipart strips folders from file names, so the relative path goes in a field before its file
+  for (const i of items) i.file ? (fd.append('path', i.path), fd.append('file', i.file)) : fd.append('dir', i.path)
   const x = new XMLHttpRequest()
   x.open('POST', url)
   x.upload.onprogress = (e) => e.lengthComputable && onprogress(e.loaded / e.total)
@@ -243,7 +276,7 @@ export function upload(url: string, files: File[], onprogress: (frac: number) =>
     } catch {
       data = { error: x.statusText || `HTTP ${x.status}` }
     }
-    handleError(url.split('?')[0], x.status, data, () => upload(url, files, onprogress)).then(resolve, reject)
+    handleError(url.split('?')[0], x.status, data, () => upload(url, items, onprogress)).then(resolve, reject)
   }
   x.onerror = () => reject(new Error('upload failed'))
   x.send(fd)

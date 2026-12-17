@@ -196,7 +196,8 @@ func (s *Server) fsDownload(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-// fsUpload pipes each multipart file straight into the remote file.
+// fsUpload pipes each multipart file straight into the remote file. A "dir" field creates a folder,
+// a "path" field gives the next file's path relative to the upload folder.
 func (s *Server) fsUpload(w http.ResponseWriter, r *http.Request) error {
 	sc, release, err := s.sftpFor(r)
 	if err != nil {
@@ -211,6 +212,7 @@ func (s *Server) fsUpload(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return errf(400, "expected multipart upload")
 	}
+	var rel string
 	for {
 		part, err := mr.NextPart()
 		if errors.Is(err, io.EOF) {
@@ -219,11 +221,37 @@ func (s *Server) fsUpload(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return errf(400, "upload: %v", err)
 		}
-		name := path.Base(part.FileName())
-		if part.FormName() != "file" || name == "." || name == "/" || name == "" {
+		form := part.FormName()
+		if form == "path" || form == "dir" {
+			b, err := io.ReadAll(io.LimitReader(part, 4096))
+			if err != nil {
+				return errf(400, "upload: %v", err)
+			}
+			if form == "path" {
+				rel = string(b)
+				continue
+			}
+			p, err := under(dir, string(b))
+			if err != nil {
+				return err
+			}
+			if err := sc.MkdirAll(p); err != nil {
+				return fmt.Errorf("create folder %s: %w", b, err)
+			}
 			continue
 		}
-		f, err := sc.OpenFile(path.Join(dir, name), os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+		if form != "file" {
+			continue
+		}
+		name := rel
+		if rel = ""; name == "" {
+			name = part.FileName()
+		}
+		p, err := under(dir, name)
+		if err != nil {
+			return err
+		}
+		f, err := sc.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
 		if err != nil {
 			return err
 		}
@@ -236,6 +264,15 @@ func (s *Server) fsUpload(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 	return ok(w)
+}
+
+// under joins an upload's relative path onto dir; cleaning it as a rooted path drops any "..".
+func under(dir, rel string) (string, error) {
+	c := path.Clean("/" + rel)
+	if c == "/" {
+		return "", errf(400, "bad upload name %q", rel)
+	}
+	return path.Join(dir, c), nil
 }
 
 type pathBody struct {
