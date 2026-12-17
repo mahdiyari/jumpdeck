@@ -19,6 +19,7 @@
   let allProcs = $state(false)
   const range = $derived<Range>(pane.range ?? '1h')
   const ranges: Range[] = ['1h', '24h', '7d', '30d']
+  let histFor = '' // the host and range hist holds: showing the pane again keeps it instead of rebuilding the charts
 
   $effect(() => {
     if (!visible) return
@@ -32,7 +33,10 @@
   $effect(() => {
     if (!visible) return
     const id = pane.hostId
-    hist = null // another range's rows would show under this one's axis
+    if (histFor !== `${id} ${range}`) {
+      hist = null // another range's rows would show under this one's axis
+      histFor = `${id} ${range}`
+    }
     const load = () => api<Sample[]>('GET', `/api/hosts/${id}/metrics/history?range=${range}`).then((r) => (hist = r), fail)
     load()
     const iv = setInterval(load, 60000)
@@ -78,6 +82,8 @@
   const t = $derived(s.map((x) => x.t / 1000))
   const memTotal = $derived(s.at(-1)?.memTotal ?? 0)
   const info = $derived(m?.info)
+  const last = $derived(m?.samples.at(-1))
+  const share = (part: number, whole: number) => (whole ? (part / whole) * 100 : 0)
   const sorted = $derived(procs && (byMem ? procs.toSorted((a, b) => b.mem - a.mem) : procs))
   const pct = (v: number) => `${Math.round(v)}%`
   const rate = (v: number) => `${fmtBytes(v)}/s`
@@ -106,163 +112,204 @@
   {:else if m.status === 'error'}
     <p class="error">Metrics error: {m.error || 'unknown error'}</p>
   {:else}
-    {#if info}
-      <dl class="facts">
-        <div><dt>System</dt><dd>{info.os || 'Linux'}</dd></div>
-        <div><dt>Kernel</dt><dd class="mono">{info.kernel}</dd></div>
-        <div><dt>Uptime</dt><dd>{fmtUptime(info.uptime)}</dd></div>
-        <div><dt>CPU</dt><dd>{info.cores} {info.cores === 1 ? 'core' : 'cores'}</dd></div>
-        <div title="Average runnable processes over 1, 5 and 15 minutes. Above the core count, work is waiting for CPU.">
-          <dt>Load 1 / 5 / 15</dt>
-          <dd>{#each info.load as l, i (i)}<span class:hot={l > info.cores}>{l.toFixed(2)}</span>{' '}{/each}</dd>
+    <div class="grid">
+      <section class="box cpu">
+        <h3>cpu</h3>
+        <div class="seg corner" role="radiogroup" aria-label="Time range">
+          {#each ranges as r (r)}
+            <label class:on={range === r}><input type="radio" name="range-{pane.key}" checked={range === r} onchange={() => (pane.range = r)} />{r}</label>
+          {/each}
         </div>
-        <div><dt>Swap</dt><dd>{info.swapTotal ? `${fmtBytes(info.swapUsed)} / ${fmtBytes(info.swapTotal)}` : 'none'}</dd></div>
-      </dl>
-    {/if}
+        <div class="split">
+          <div>
+            {#if s.length < 2}
+              <p class="muted">{!hist ? 'Loading…' : range === '1h' ? 'Collecting samples…' : 'No history yet. Jumpdeck stores minute averages from now on.'}</p>
+            {:else}
+              <Chart
+                {sync}
+                height={150}
+                data={[t, s.map((x) => x.cpu), s.map((x) => x.iowait), s.map((x) => x.steal)]}
+                series={[
+                  { label: 'Busy', stroke: 'var(--ok)', fill: 'heat' },
+                  { label: 'I/O wait', stroke: 'var(--warn)' },
+                  { label: 'Steal', stroke: 'var(--bad)' },
+                ]}
+                fmt={pct}
+                max={100}
+              />
+              <Chart {sync} height={100} data={[t, s.map((x) => x.load1)]} series={[{ label: 'Load 1m', stroke: 'var(--purple)', fill: 'fade' }]} fmt={num} />
+            {/if}
+          </div>
+          {#if info}
+            <dl class="rows">
+              {#if last}<dt>Busy</dt><dd class="meter">{@render gauge(last.cpu)}<span>{pct(last.cpu)}</span></dd>{/if}
+              <dt title="Average runnable processes over 1, 5 and 15 minutes. Above the core count, work is waiting for CPU.">Load</dt>
+              <dd>{#each info.load as l, i (i)}<span class:hot={l > info.cores}>{l.toFixed(2)}</span>{' '}{/each}</dd>
+              <dt>Cores</dt><dd>{info.cores}</dd>
+              <dt>Uptime</dt><dd>{fmtUptime(info.uptime)}</dd>
+              <dt>System</dt><dd title={info.os}>{info.os || 'Linux'}</dd>
+              <dt>Kernel</dt><dd title={info.kernel}>{info.kernel}</dd>
+            </dl>
+          {/if}
+        </div>
+      </section>
 
-    <div class="bar-row">
-      <h3>Charts</h3>
-      <div class="seg" role="radiogroup" aria-label="Time range">
-        {#each ranges as r (r)}
-          <label class:on={range === r}><input type="radio" name="range-{pane.key}" checked={range === r} onchange={() => (pane.range = r)} />{r}</label>
-        {/each}
-      </div>
-    </div>
-    {#if s.length < 2}
-      <p class="muted">{!hist ? 'Loading…' : range === '1h' ? 'Collecting samples…' : 'No history yet. Jumpdeck stores minute averages from now on.'}</p>
-    {:else}
-      <div class="charts">
-        <Chart
-          title="CPU"
-          {sync}
-          data={[t, s.map((x) => x.cpu), s.map((x) => x.iowait), s.map((x) => x.steal)]}
-          series={[
-            { label: 'Busy', stroke: 'var(--accent)' },
-            { label: 'I/O wait', stroke: 'var(--warn)' },
-            { label: 'Steal', stroke: 'var(--bad)' },
-          ]}
-          fmt={pct}
-          max={100}
-        />
-        <Chart title="Memory ({fmtBytes(memTotal)})" {sync} data={[t, s.map((x) => x.memUsed)]} series={[{ label: 'Used', stroke: 'var(--ok)' }]} fmt={fmtBytes} max={memTotal} />
-        <Chart
-          title="Network"
-          {sync}
-          data={[t, s.map((x) => x.rx), s.map((x) => x.tx)]}
-          series={[
-            { label: '↓ In', stroke: 'var(--accent)' },
-            { label: '↑ Out', stroke: 'var(--warn)' },
-          ]}
-          fmt={rate}
-        />
-        <Chart
-          title="Disk I/O"
-          {sync}
-          data={[t, s.map((x) => x.diskR), s.map((x) => x.diskW)]}
-          series={[
-            { label: 'Read', stroke: 'var(--accent)' },
-            { label: 'Write', stroke: 'var(--orange)' },
-          ]}
-          fmt={rate}
-        />
-        <Chart title="Load (1 min)" {sync} data={[t, s.map((x) => x.load1)]} series={[{ label: 'Load', stroke: 'var(--purple)' }]} fmt={num} />
-      </div>
-    {/if}
-
-    <div class="tables">
-      {#if m.disks.length}
-        <table>
-          <thead><tr><th>Mount</th><th>Usage</th><th class="num">Used / Size</th></tr></thead>
-          <tbody>
-            {#each m.disks as d (d.mount)}
-              {@const p = d.size ? (d.used / d.size) * 100 : 0}
-              <tr title={d.fs}>
-                <td class="mono">{d.mount}</td>
-                <td><span class="bar" class:hot={p > 90}><span style:width="{p}%"></span></span> {p.toFixed(0)}%</td>
-                <td class="num">{fmtBytes(d.used)} / {fmtBytes(d.size)}</td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
-      {/if}
-      {#if m.nets.length}
-        <table>
-          <thead><tr><th>Interface</th><th class="num">↓ In</th><th class="num">↑ Out</th></tr></thead>
-          <tbody>
-            {#each m.nets as n (n.name)}
-              <tr><td class="mono">{n.name}</td><td class="num">{rate(n.rx)}</td><td class="num">{rate(n.tx)}</td></tr>
-            {/each}
-          </tbody>
-        </table>
-      {/if}
-    </div>
-
-    <div class="bar-row">
-      <h3>Processes</h3>
-      <button class="link" onclick={() => (procsOpen = !procsOpen)}>{procsOpen ? 'Hide' : 'Show'}</button>
-    </div>
-    {#if procsOpen}
-      {#if procErr}
-        <p class="error">{procErr}</p>
-      {:else if !sorted}
-        <p class="muted">Loading…</p>
-      {:else}
-        <table class="procs">
-          <thead>
-            <tr>
-              <th class="num">PID</th>
-              <th>User</th>
-              <th class="num" aria-sort={byMem ? undefined : 'descending'}><button class="link" class:on={!byMem} onclick={() => (byMem = false)}>CPU</button></th>
-              <th class="num" aria-sort={byMem ? 'descending' : undefined}><button class="link" class:on={byMem} onclick={() => (byMem = true)}>Memory</button></th>
-              <th>Command</th>
-              <th><span class="sr">Actions</span></th>
-            </tr>
-          </thead>
-          <tbody>
-            {#each allProcs ? sorted : sorted.slice(0, 20) as p (p.pid)}
-              <tr>
-                <td class="num mono">{p.pid}</td>
-                <td>{p.user}</td>
-                <td class="num">{p.cpu.toFixed(1)}%</td>
-                <td class="num">{fmtBytes(p.mem)}{#if memTotal}{' '}<span class="muted">{((p.mem / memTotal) * 100).toFixed(1)}%</span>{/if}</td>
-                <td class="cmd mono" title={p.cmd || p.name}>{p.cmd || `[${p.name}]`}</td>
-                <td class="row-actions">
-                  <button class="icon danger" title="Send TERM: ask it to end" onclick={() => signal(p, false)}>End</button>
-                  <button class="icon danger" title="Send KILL: end it at once" onclick={() => signal(p, true)}>Kill</button>
-                </td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
-        {#if sorted.length > 20}
-          <button class="link more" onclick={() => (allProcs = !allProcs)}>{allProcs ? 'Show top 20' : `Show all ${sorted.length}`}</button>
+      <section class="box mem">
+        <h3>mem</h3>
+        {#if last}
+          <dl class="rows">
+            <dt>Used</dt>
+            <dd class="meter">{@render gauge(share(last.memUsed, last.memTotal))}<span>{fmtBytes(last.memUsed)} / {fmtBytes(last.memTotal)}</span></dd>
+            {#if info}
+              <dt>Swap</dt>
+              <dd class="meter">
+                {#if info.swapTotal}{@render gauge(share(info.swapUsed, info.swapTotal))}<span>{fmtBytes(info.swapUsed)} / {fmtBytes(info.swapTotal)}</span>
+                {:else}<span class="muted">none</span>{/if}
+              </dd>
+            {/if}
+          </dl>
         {/if}
-      {/if}
-    {/if}
+        {#if s.length >= 2}
+          <Chart {sync} data={[t, s.map((x) => x.memUsed)]} series={[{ label: 'Used', stroke: 'var(--ok)', fill: 'heat' }]} fmt={fmtBytes} max={memTotal} />
+        {/if}
+      </section>
+
+      <section class="box net">
+        <h3>net</h3>
+        {#if m.nets.length}
+          <dl class="rows">
+            {#each m.nets as n (n.name)}<dt>{n.name}</dt><dd>↓ {rate(n.rx)} &nbsp;↑ {rate(n.tx)}</dd>{/each}
+          </dl>
+        {/if}
+        {#if s.length >= 2}
+          <Chart
+            {sync}
+            data={[t, s.map((x) => x.rx), s.map((x) => x.tx)]}
+            series={[
+              { label: '↓ In', stroke: 'var(--accent)', fill: 'fade' },
+              { label: '↑ Out', stroke: 'var(--purple)', fill: 'fade' },
+            ]}
+            fmt={rate}
+          />
+        {/if}
+      </section>
+
+      <section class="box disk">
+        <h3>disks</h3>
+        {#if m.disks.length}
+          <dl class="rows">
+            {#each m.disks as d (d.mount)}
+              {@const p = share(d.used, d.size)}
+              <dt title="{d.mount} ({d.fs})">{d.mount}</dt>
+              <dd class="meter">{@render gauge(p)}<span>{Math.round(p)}% · {fmtBytes(d.used)} / {fmtBytes(d.size)}</span></dd>
+            {/each}
+          </dl>
+        {/if}
+        {#if s.length >= 2}
+          <Chart
+            {sync}
+            data={[t, s.map((x) => x.diskR), s.map((x) => x.diskW)]}
+            series={[
+              { label: 'Read', stroke: 'var(--accent)', fill: 'fade' },
+              { label: 'Write', stroke: 'var(--orange)', fill: 'fade' },
+            ]}
+            fmt={rate}
+          />
+        {/if}
+      </section>
+
+      <section class="box proc">
+        <h3>proc</h3>
+        <button class="link corner" onclick={() => (procsOpen = !procsOpen)}>{procsOpen ? 'Hide' : 'Show'}</button>
+        {#if !procsOpen}
+          <p class="muted">Hidden. Showing processes reads them on the host every few seconds.</p>
+        {:else if procErr}
+          <p class="error">{procErr}</p>
+        {:else if !sorted}
+          <p class="muted">Loading…</p>
+        {:else}
+          <table class="procs">
+            <thead>
+              <tr>
+                <th class="num">PID</th>
+                <th>User</th>
+                <th class="num" aria-sort={byMem ? undefined : 'descending'}><button class="link" class:on={!byMem} onclick={() => (byMem = false)}>CPU</button></th>
+                <th class="num" aria-sort={byMem ? 'descending' : undefined}><button class="link" class:on={byMem} onclick={() => (byMem = true)}>Memory</button></th>
+                <th>Command</th>
+                <th><span class="sr">Actions</span></th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each allProcs ? sorted : sorted.slice(0, 20) as p (p.pid)}
+                <tr>
+                  <td class="num">{p.pid}</td>
+                  <td>{p.user}</td>
+                  <td class="num">{@render gauge(p.cpu)}{p.cpu.toFixed(1)}%</td>
+                  <td class="num">{fmtBytes(p.mem)}{#if memTotal}{' '}<span class="muted">{share(p.mem, memTotal).toFixed(1)}%</span>{/if}</td>
+                  <td class="cmd" title={p.cmd || p.name}>{p.cmd || `[${p.name}]`}</td>
+                  <td class="row-actions">
+                    <button class="icon danger" title="Send TERM: ask it to end" onclick={() => signal(p, false)}>End</button>
+                    <button class="icon danger" title="Send KILL: end it at once" onclick={() => signal(p, true)}>Kill</button>
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+          {#if sorted.length > 20}
+            <button class="link more" onclick={() => (allProcs = !allProcs)}>{allProcs ? 'Show top 20' : `Show all ${sorted.length}`}</button>
+          {/if}
+        {/if}
+      </section>
+    </div>
   {/if}
 </div>
 
+<!-- A segmented meter colored by position, green to red: how full it is reads from its color as well as its length. -->
+{#snippet gauge(p: number)}<span class="gauge" style:--p="{Math.min(100, Math.max(0, p))}%" aria-hidden="true"></span>{/snippet}
+
 <style>
-  .stats { overflow: auto; padding: 12px 16px 16px; background: var(--bg); }
+  .stats { overflow: auto; padding: 16px 12px 12px; background: var(--bg); container-type: inline-size; font: 12px/1.4 var(--mono); font-variant-numeric: tabular-nums; }
   .stats > p { margin: 0; }
-  .facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px 16px; margin: 0 0 16px; }
-  .facts div { min-width: 0; }
-  .facts dt { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }
-  .facts dd { margin: 2px 0 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  /* Flex, not grid: full-width boxes in a grid keep every auto-fit column, so the middle row left empty ones. */
+  .grid { display: flex; flex-wrap: wrap; gap: 20px 12px; }
+  /* btop's boxes: a colored frame per kind, the title set into the top border. */
+  .box { flex: 1 1 300px; position: relative; min-width: 0; padding: 14px 10px 8px; border: 1px solid color-mix(in srgb, var(--c) 45%, var(--line)); border-radius: 6px; }
+  .box > h3 { position: absolute; top: 0; left: 10px; transform: translateY(-50%); padding: 0 6px; background: var(--bg); color: var(--c); font: 600 12px/1 var(--mono); }
+  .box p { margin: 0; }
+  .cpu, .proc { flex-basis: 100%; }
+  .corner { position: absolute; top: 0; right: 10px; transform: translateY(-50%); background: var(--bg); }
+  button.corner { padding: 0 6px; }
+  .cpu { --c: var(--ok); }
+  .mem { --c: var(--warn); }
+  .net { --c: var(--purple); }
+  .disk { --c: var(--orange); }
+  .proc { --c: var(--bad); }
+  .split { display: grid; grid-template-columns: minmax(0, 1fr) 240px; gap: 16px; align-items: start; }
+  @container (width < 640px) {
+    .split { grid-template-columns: minmax(0, 1fr); }
+  }
+  .rows { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 10px; align-items: center; margin: 0 0 8px; }
+  .rows dt { max-width: 18ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+  .rows dd { margin: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .meter { display: flex; align-items: center; gap: 8px; }
+  .gauge {
+    display: inline-block;
+    flex: 1;
+    min-width: 40px;
+    height: 9px;
+    vertical-align: middle;
+    background: linear-gradient(90deg, transparent var(--p), var(--bg3) var(--p)), linear-gradient(90deg, var(--ok), var(--warn) 60%, var(--bad));
+    mask: repeating-linear-gradient(90deg, #000 0 5px, transparent 5px 7px);
+  }
   .hot { color: var(--bad); }
-  .bar-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 20px 0 8px; }
-  .bar-row:first-of-type { margin-top: 0; }
-  .bar-row h3 { margin: 0; }
-  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; font-size: 12px; }
-  .seg label { padding: 2px 10px; cursor: pointer; color: var(--muted); background: var(--bg3); }
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; font-size: 11px; }
+  .seg label { padding: 1px 8px; cursor: pointer; color: var(--muted); background: var(--bg3); }
   .seg label + label { border-left: 1px solid var(--line); }
   .seg label:hover { color: var(--fg); }
   .seg label.on { background: var(--primary); color: var(--on-primary); }
   .seg label:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: -2px; }
   .seg input { position: absolute; opacity: 0; pointer-events: none; }
-  /* Side by side while both fit their content, else stacked: a table never shrinks under its widest row. */
-  .tables { display: flex; flex-wrap: wrap; gap: 16px; margin-top: 20px; align-items: flex-start; }
-  .tables > table { flex: 1 1 300px; width: auto; }
+  .procs .gauge { width: 40px; margin-right: 8px; }
   .procs .cmd { max-width: 0; width: 100%; overflow: hidden; text-overflow: ellipsis; }
   .procs th .link { color: var(--muted); font-weight: 500; padding: 0; }
   .procs th .link.on { color: var(--fg); }

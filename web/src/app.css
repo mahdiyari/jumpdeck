@@ -281,13 +281,10 @@ legend { color: var(--muted); }
 .charts { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 16px; }
 .chart { margin: 0; min-width: 0; }
 .chart figcaption { color: var(--muted); margin-bottom: 2px; }
-.chart .u-legend { margin: 2px 0 0; text-align: left; font-size: 12px; font-variant-numeric: tabular-nums; }
+.chart .uplot { font: inherit; }
+.chart .u-legend { margin: 2px 0 0; text-align: left; font: inherit; font-variant-numeric: tabular-nums; }
 .chart .u-legend .u-series:first-child { color: var(--muted); }
 .chart .u-legend th, .chart .u-legend td { border: 0; padding: 2px; }
-.disks { margin-top: 16px; }
-.bar { display: inline-block; width: 120px; height: 6px; background: var(--bg3); border-radius: 3px; overflow: hidden; vertical-align: middle; }
-.bar > span { display: block; height: 100%; background: var(--accent); }
-.bar.hot > span { background: var(--bad); }
 
 /* toasts (popover) */
 .toasts { inset: auto 16px 16px auto; margin: 0; padding: 0; border: 0; background: none; overflow: visible; display: flex; flex-direction: column; gap: 6px; }

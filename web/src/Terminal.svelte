@@ -1,3 +1,11 @@
+<script lang="ts" module>
+  // Terminals holding a WebGL context, least recently shown first. Browsers cap live contexts (Chrome ~16) and drop
+  // the oldest past that, so hidden terminals give theirs up once more are needed, not on hiding: dropping one makes
+  // xterm redraw the screen as DOM, slow for a busy full-screen app like btop, and showing it again rebuilds it.
+  const GL_MAX = 12
+  const glLive: { shown: boolean; off: () => void }[] = []
+</script>
+
 <script lang="ts">
   import { onMount, untrack } from 'svelte'
   import { Terminal, type IMarker } from '@xterm/xterm'
@@ -47,8 +55,8 @@
   let fit: FitAddon
   let search: SearchAddon
   let lig: LigaturesAddon | undefined
-  // WebGL only while on screen: browsers cap live WebGL contexts (Chrome ~16) and drop the oldest past that.
   let gl: WebglAddon | undefined
+  const glSlot = { shown: false, off: glOff }
   let ws: WebSocket | null = null
   let disposed = false
   let ended = false
@@ -148,6 +156,8 @@
     sock.onopen = () => {
       attempts = 0
       notice = null
+      // The URL carries the size from before the WebGL renderer fitted the terminal; a resize while connecting was dropped.
+      send({ type: 'resize', cols: term.cols, rows: term.rows })
     }
     sock.onmessage = (e) => {
       if (typeof e.data === 'string') {
@@ -213,14 +223,30 @@
   }
 
   function glOn() {
-    if (gl) return
-    try {
-      const addon = (gl = new WebglAddon())
-      addon.onContextLoss(() => (addon.dispose(), gl === addon && (gl = undefined)))
-      term.loadAddon(addon)
-    } catch {
-      gl = undefined
+    glSlot.shown = true
+    const i = glLive.indexOf(glSlot)
+    if (i >= 0) glLive.splice(i, 1)
+    glLive.push(glSlot)
+    if (!gl) {
+      try {
+        const addon = (gl = new WebglAddon())
+        addon.onContextLoss(() => (gl === addon ? glOff() : addon.dispose()))
+        term.loadAddon(addon)
+      } catch {
+        glOff()
+      }
     }
+    for (const o of glLive.filter((o) => !o.shown)) {
+      if (glLive.length <= GL_MAX) break
+      o.off()
+    }
+  }
+
+  function glOff() {
+    gl?.dispose()
+    gl = undefined
+    const i = glLive.indexOf(glSlot)
+    if (i >= 0) glLive.splice(i, 1)
   }
 
   function screen(): Screen {
@@ -429,6 +455,7 @@
       terms.delete(pane.key)
       ro.disconnect()
       ws?.close()
+      glOff()
       term.dispose()
     }
   })
@@ -453,8 +480,7 @@
       untrack(glOn)
       requestAnimationFrame(fitNow)
     } else {
-      gl?.dispose()
-      gl = undefined
+      glSlot.shown = false
     }
   })
 

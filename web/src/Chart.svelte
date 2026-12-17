@@ -4,6 +4,8 @@
   import 'uplot/dist/uPlot.min.css'
   import { applied } from './state.svelte'
 
+  // fill: 'heat' shades by level, green to red over the value range (for percentages); 'fade' fades the line's color out.
+  type Series = { label: string; stroke: string; fill?: 'heat' | 'fade' }
   let {
     title,
     data,
@@ -11,8 +13,8 @@
     fmt,
     max,
     sync,
-  }: { title: string; data: uPlot.AlignedData; series: { label: string; stroke: string }[]; fmt: (v: number) => string; max?: number; sync: string } =
-    $props()
+    height = 130,
+  }: { title?: string; data: uPlot.AlignedData; series: Series[]; fmt: (v: number) => string; max?: number; sync: string; height?: number } = $props()
 
   let el: HTMLDivElement
   let plot: uPlot | undefined
@@ -37,17 +39,39 @@
     void applied.theme
     const css = getComputedStyle(document.documentElement)
     const color = (v: string) => v.replace(/var\((--[\w-]+)\)/, (_, n) => css.getPropertyValue(n).trim())
-    const axis = { stroke: color('var(--muted)'), grid: { stroke: color('var(--bg3)'), width: 1 }, ticks: { stroke: color('var(--bg3)'), width: 1 } }
+    const axis = {
+      stroke: color('var(--muted)'),
+      font: `11px ${css.getPropertyValue('--mono')}`,
+      grid: { stroke: color('var(--bg3)'), width: 1 },
+      ticks: { stroke: color('var(--bg3)'), width: 1 },
+    }
+    // Theme colors are #rrggbb, so an alpha byte appends.
+    const heatStops = [color('var(--ok)'), color('var(--warn)'), color('var(--bad)')]
+    const heat = (alpha: string) => (u: uPlot) => {
+      const g = u.ctx.createLinearGradient(0, u.bbox.top + u.bbox.height, 0, u.bbox.top)
+      heatStops.forEach((c, i) => g.addColorStop(i / 2, c + alpha))
+      return g
+    }
+    const fade = (c: string) => (u: uPlot) => {
+      const g = u.ctx.createLinearGradient(0, u.bbox.top, 0, u.bbox.top + u.bbox.height)
+      g.addColorStop(0, c + '66')
+      g.addColorStop(1, c + '08')
+      return g
+    }
+    // Legend markers and hover points are HTML, where a canvas gradient means nothing: they take the plain color.
+    const cols = ['', ...series.map((s) => color(s.stroke))]
+    const plain = (_u: uPlot, i: number) => cols[i]
     const p = untrack(
       () =>
         new uPlot(
           {
             width: el.clientWidth,
-            height: 130,
-            cursor: { sync: { key: sync } },
+            height,
+            cursor: { sync: { key: sync }, points: { stroke: plain, fill: plain } },
+            legend: { markers: { stroke: plain, fill: plain } },
             scales: { y: { range: (_u, _lo, hi) => [0, max ?? (hi > 0 ? hi * 1.1 : 1)] } },
             axes: [
-              { ...axis, space: 80, values: (_u, ts, _i, _s, incr) => ts.map((t) => (incr >= 86400 ? day : incr < 60 ? hhmmss : hhmm).format(t * 1000)) },
+              { ...axis, size: 30, space: 110, values: (_u, ts, _i, _s, incr) => ts.map((t) => (incr >= 86400 ? day : incr < 60 ? hhmmss : hhmm).format(t * 1000)) },
               { ...axis, size: labelWidth, values: (_u, vs) => vs.map(fmt) },
             ],
             series: [
@@ -60,8 +84,10 @@
               },
               ...series.map((s, i) => ({
                 label: s.label,
-                stroke: color(s.stroke),
+                stroke: s.fill === 'heat' ? heat('') : cols[i + 1],
+                fill: s.fill === 'heat' ? heat('4d') : s.fill === 'fade' ? fade(cols[i + 1]) : undefined,
                 width: 1.5,
+                points: { show: false },
                 value: (u: uPlot, v: number | null, _s: number, idx: number | null) => { const x = at(u, i + 1, v, idx); return x == null ? '' : fmt(x) },
               })),
             ],
@@ -71,7 +97,8 @@
         ),
     )
     plot = p
-    const ro = new ResizeObserver(() => p.setSize({ width: el.clientWidth, height: 130 }))
+    // A hidden pane (display: none) measures 0 wide; skipping it spares a redraw on hiding and another on showing again.
+    const ro = new ResizeObserver(() => el.clientWidth && el.clientWidth !== p.width && p.setSize({ width: el.clientWidth, height }))
     ro.observe(el)
     return () => {
       ro.disconnect()
@@ -83,6 +110,6 @@
 </script>
 
 <figure class="chart">
-  <figcaption>{title}</figcaption>
+  {#if title}<figcaption>{title}</figcaption>{/if}
   <div bind:this={el}></div>
 </figure>
