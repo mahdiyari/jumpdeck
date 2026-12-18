@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte'
-  import { ui, api, fail, toast, hostName, termStatus, type Host, type HostMetrics, type Session, type TermStatus } from './state.svelte'
+  import { ui, api, fail, toast, hostName, termStatus, dirOf, type Host, type HostMetrics, type Session, type TermStatus } from './state.svelte'
   import { install, promptInstall } from './install.svelte'
   import { leaves, rects, resize, equalize, equalizeAll, neighbor, nudge, swap, presets, presetNames, type Divider, type Dir, type Rect } from './layout'
   import {
@@ -266,15 +266,32 @@
     ]
   }
 
+  // What can open next to a pane, on its host and in its folder.
+  function openItems(p: Pane): MenuItem[] {
+    if (!p.hostId) return []
+    const items: MenuItem[] = []
+    const dir = p.type === 'term' ? termStatus[p.key]?.cwd : p.type === 'files' ? p.cwd : p.type === 'edit' ? dirOf(p.path!) : undefined
+    if (p.type !== 'term') items.push({ label: dir ? `Terminal in ${dir}` : 'Terminal', icon: 'terminal', run: () => splitPane(p.key, undefined, 'term', dir ? { cwd: dir } : {}) })
+    if (p.type === 'term')
+      items.push({ label: dir ? `Files in ${dir}` : 'Files here (directory unknown)', icon: 'folder', disabled: !dir, run: () => splitPane(p.key, undefined, 'files', { cwd: dir, link: p.key }) })
+    else if (p.type !== 'files') items.push({ label: dir ? `Files in ${dir}` : 'Files', icon: 'folder', run: () => splitPane(p.key, undefined, 'files', dir ? { cwd: dir } : {}) })
+    if (p.type !== 'stats') items.push({ label: `Stats for ${hostName(p.hostId)}`, icon: 'activity', run: () => splitPane(p.key, undefined, 'stats') })
+    return [...items, '-']
+  }
+
   function tabMenu(s: Space, x: number, y: number) {
     const n = leaves(s.layout).length
+    // A lone pane has no header of its own: its actions are here.
+    const only = n === 1 ? paneOf(leaves(s.layout)[0]) : undefined
     menu = {
       x,
       y,
       label: `${spaceName(s)} actions`,
       items: [
+        ...(only ? openItems(only) : []),
         { label: 'Rename', hint: 'F2', run: () => (renaming = s.key) },
         { label: 'Sync input to all its terminals', hint: 'Alt+Shift+S', checked: !!s.sync, run: () => (s.sync = !s.sync) },
+        ...(only ? ws.spaces.filter((t) => t !== s).map((t): MenuItem => ({ label: `Move to ${spaceName(t)}`, run: () => moveTo(only.key, t.key) })) : []),
         '-',
         ...layoutItems(s),
         { label: 'Save as layout…', run: () => saveAs(s) },
@@ -287,12 +304,8 @@
   function paneMenu(p: Pane, x: number, y: number) {
     const s = spaceOf(p.key)
     if (!s) return
-    const cwd = termStatus[p.key]?.cwd
     const others = ws.spaces.filter((t) => t !== s)
-    const items: MenuItem[] = [{ label: 'Rename', run: () => (renaming = p.key) }]
-    if (p.type === 'term')
-      items.push({ label: cwd ? `Files in ${cwd}` : 'Files here (directory unknown)', disabled: !cwd, run: () => splitPane(p.key, undefined, 'files', { cwd, link: p.key }) })
-    if (p.type === 'term' || p.type === 'files' || p.type === 'edit') items.push({ label: `Stats for ${hostName(p.hostId)}`, run: () => splitPane(p.key, undefined, 'stats') })
+    const items: MenuItem[] = [...openItems(p), { label: 'Rename', run: () => (renaming = p.key) }]
     items.push(
       { label: 'Move to a new workspace', hint: 'Alt+Shift+X', run: () => breakOut(p.key) },
       ...others.map((t) => ({ label: `Move to ${spaceName(t)}`, run: () => moveTo(p.key, t.key) })),
@@ -364,7 +377,9 @@
 
   // Starts tracking a press on a drag source; it becomes a drag once the pointer moves 6px. Escape cancels.
   function dragStart(e: PointerEvent, item: DragItem, label: string) {
-    if (e.button !== 0 || (e.target as Element).closest('input, .icon')) return
+    // A button inside a drag source clicks; one that is a drag source itself (sidebar pane icons) drags too.
+    const inner = (e.target as Element).closest('input, .icon')
+    if (e.button !== 0 || (inner && inner !== e.currentTarget)) return
     const el = e.currentTarget as HTMLElement
     const id = e.pointerId
     const move = (ev: PointerEvent) => {
@@ -533,9 +548,15 @@
               <Spark values={ui.metrics[h.id]?.samples.map((s) => s.cpu) ?? []} />
             </button>
             <span class="actions">
-              <button class="icon" title="Terminal" aria-label="Terminal on {h.name}" onclick={() => open('term', h.id)}><Icon name="terminal" /></button>
-              <button class="icon" title="Files" aria-label="Files on {h.name}" onclick={() => open('files', h.id)}><Icon name="folder" /></button>
-              <button class="icon" title="Stats" aria-label="Stats for {h.name}" onclick={() => open('stats', h.id)}><Icon name="activity" /></button>
+              {#each [['term', 'terminal', 'Terminal', 'Terminal on'], ['files', 'folder', 'Files', 'Files on'], ['stats', 'activity', 'Stats', 'Stats for']] as const as [type, ic, title, aria] (type)}
+                <button
+                  class="icon"
+                  title="{title} (drag onto a pane to split it)"
+                  aria-label="{aria} {h.name}"
+                  onclick={() => open(type, h.id)}
+                  onpointerdown={(e) => (e.stopPropagation(), dragStart(e, { kind: 'host', id: h.id, type }, `${title}: ${h.name}`))}><Icon name={ic} /></button
+                >
+              {/each}
               <button class="icon" title="Edit" aria-label="Edit {h.name}" onclick={() => (modal = { kind: 'host', host: h })}><Icon name="pencil" /></button>
               <button class="icon danger" title="Delete" aria-label="Delete {h.name}" onclick={() => delHost(h)}><Icon name="trash-2" /></button>
             </span>

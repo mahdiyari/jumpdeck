@@ -30,7 +30,7 @@ export type Template = { key: string; name: string; layout: Node; panes: Record<
 export type DragItem =
   | { kind: 'pane'; key: string }
   | { kind: 'space'; key: string }
-  | { kind: 'host'; id: number }
+  | { kind: 'host'; id: number; type?: Pane['type'] } // a new pane on the host: a terminal unless type says
   | { kind: 'session'; id: string; hostId: number }
 export type Zone = Dir | 'center'
 
@@ -200,7 +200,7 @@ function materialize(item: DragItem): Node {
     return { tab: item.key }
   }
   if (item.kind === 'space') return ws.spaces.splice(ws.spaces.findIndex((s) => s.key === item.key), 1)[0].layout
-  if (item.kind === 'host') return { tab: newPane('term', item.id) }
+  if (item.kind === 'host') return { tab: newPane(item.type ?? 'term', item.id) }
   return { tab: newPane('term', item.hostId, { sessionId: item.id }) }
 }
 
