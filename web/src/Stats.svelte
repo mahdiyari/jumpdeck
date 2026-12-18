@@ -109,9 +109,10 @@
     <p>Stats unsupported (non-Linux host)</p>
   {:else if m.status === 'off'}
     <p class="muted">Metrics are disabled for this host. Enable them in the host's settings.</p>
-  {:else if m.status === 'error'}
+  {:else if m.status === 'error' && !m.info}
     <p class="error">Metrics error: {m.error || 'unknown error'}</p>
   {:else}
+    {#if m.status === 'error'}<p class="error stale">Stats paused: {m.error || 'unknown error'}</p>{/if}
     <div class="grid">
       <section class="box cpu">
         <h3>cpu</h3>
@@ -270,6 +271,7 @@
 <style>
   .stats { overflow: auto; padding: 16px 12px 12px; background: var(--bg); container-type: inline-size; font: 12px/1.4 var(--mono); font-variant-numeric: tabular-nums; }
   .stats > p { margin: 0; }
+  .stats > p.stale { margin-bottom: 12px; }
   /* Flex, not grid: full-width boxes in a grid keep every auto-fit column, so the middle row left empty ones. */
   .grid { display: flex; flex-wrap: wrap; gap: 20px 12px; }
   /* btop's boxes: a colored frame per kind, the title set into the top border. */

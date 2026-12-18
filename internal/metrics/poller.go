@@ -23,7 +23,10 @@ import (
 const (
 	pollEvery  = 10 * time.Second
 	reachEvery = 30 * time.Second
-	ringLen    = 360 // 1 h
+	// A poll may outlast pollEvery (s.polling skips ticks meanwhile): a loaded host answering slowly still gets
+	// samples, and a fresh dial (sshpool dialTimeout 20s) fits.
+	pollTimeout = 30 * time.Second
+	ringLen     = 360 // 1 h
 )
 
 // Sample is one poll, or an average over a minute or 15 minutes in history. CPU is busy time (not idle or waiting for
@@ -247,7 +250,7 @@ func (p *Poller) probe(ctx context.Context, h store.Host) {
 }
 
 func (p *Poller) poll(ctx context.Context, id int64) {
-	ctx, cancel := context.WithTimeout(sshpool.Background(ctx), pollEvery-time.Second)
+	ctx, cancel := context.WithTimeout(sshpool.Background(ctx), pollTimeout)
 	defer cancel()
 	out, err := p.run(ctx, id, Command)
 	if _, ok := errors.AsType[*RemoteError](err); ok {
@@ -266,10 +269,12 @@ func (p *Poller) poll(ctx context.Context, id int64) {
 	case errors.Is(err, ErrUnsupported):
 		s.status, s.err, s.reach = "unsupported", "", "up"
 		return
+	case errors.Is(err, context.DeadlineExceeded): // also net timeouts (dial, handshake)
+		s.status, s.err, s.reach = "error", "the host did not answer in time", "down"
+		return
 	case err != nil:
 		s.status, s.err = "error", err.Error()
-		var ne net.Error
-		if errors.As(err, &ne) || errors.Is(err, context.DeadlineExceeded) {
+		if _, ok := errors.AsType[net.Error](err); ok {
 			s.reach = "down"
 		}
 		return
