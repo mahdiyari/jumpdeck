@@ -218,7 +218,7 @@ tr:hover .row-actions, tr:focus-within .row-actions, .row-actions.always { opaci
 }
 
 /* tiling: panes are positioned from the layout tree (Workspace.svelte); dividers sit on top of the pane edges */
-.panes { flex: 1; min-height: 0; position: relative; }
+.panes { flex: 1; min-height: 0; position: relative; margin-bottom: 3px; }
 .pane { display: none; position: absolute; flex-direction: column; min-width: 0; min-height: 0; }
 .pane.on { display: flex; }
 .pane > .pane-head { flex: none; display: flex; align-items: center; gap: 2px; white-space: nowrap; overflow: hidden; padding: 2px 4px 2px 10px; border-bottom: 1px solid var(--line); background: var(--bg2); color: var(--muted); }

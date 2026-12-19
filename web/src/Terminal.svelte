@@ -408,6 +408,13 @@
     }
   }
 
+  function insert(command: string) {
+    if (!ready() || !visible) return 'Reconnect this terminal before inserting a command.'
+    if (peers) return 'Stop broadcasting before inserting a command.'
+    term.scrollToBottom()
+    pasteHere(command)
+  }
+
   async function paste(text: string) {
     if (!text || !canSend()) return
     const group = peers, generation = gen
@@ -550,6 +557,7 @@
       { label: 'Paste', hint: hint('paste'), disabled: !ready(), run: clipboard },
       { label: 'Keyboard selection', hint: hint('copyMode'), run: () => find.selectMode() },
       { label: 'Find…', hint: hint('find'), run: () => find.open() },
+      { label: 'History and snippets…', icon: 'star', hint: hint('history'), run: commands.history },
       ...commands.menu(),
       '-',
       // Server copies go too, so a reload does not bring the text back. Full-screen apps have no scrollback.
@@ -567,19 +575,27 @@
     if (e.type !== 'keydown' || e.isComposing) return true
     if (find.key(e)) return false
     const action = shortcut(e)
+    const ctrlC = e.code === 'KeyC' && e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey
     if (action === 'fontUp' || action === 'fontDown' || action === 'fontReset') {
       const size = Math.min(32, Math.max(8, fontSize + (action === 'fontUp' ? 1 : -1)))
       fontDelta = action === 'fontReset' ? 0 : size - prefs.fontSize
-    } else if (action === 'copy') {
-      if (term.hasSelection()) copyText(term.getSelection())
+    } else if (action === 'copy' || (!action && ctrlC)) {
+      if (term.hasSelection()) {
+        copyText(term.getSelection())
+        term.focus()
+      } else if (ctrlC) return true
     } else if (action === 'paste') {
       if ((e.code === 'KeyV' && (e.ctrlKey || e.metaKey) && !e.altKey) || (e.shiftKey && e.code === 'Insert')) return false
       clipboard()
     } else if (action === 'find') find.open()
+    else if (action === 'history') commands.history()
     else if (action === 'copyMode') find.selectMode()
     else if (action === 'prevPrompt' || action === 'nextPrompt') commands.jump(action === 'prevPrompt' ? -1 : 1)
     else if (action === 'prevFailed' || action === 'nextFailed') commands.jump(action === 'prevFailed' ? -1 : 1, true)
-    else if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+    else if (e.key === 'Backspace' && (e.ctrlKey || ctrl) && !e.shiftKey && !e.altKey && !alt && !e.metaKey && term.buffer.active.type === 'normal') {
+      // xterm sends Ctrl+H (one character). Let the shell erase a word with Ctrl+W.
+      term.input('\x17')
+    } else if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
       const r = el.getBoundingClientRect()
       context(r.left + 8, r.top + 8)
     } else return true
@@ -694,7 +710,7 @@
 
     terms.set(pane.key, {
       term, ready, send: sendBytes, paste: pasteHere, restart: restartLive,
-      lastRange: () => commands?.lastRange(), find: (options) => find.open(options),
+      lastRange: () => commands?.lastRange(), find: (options) => find.open(options), history: () => commands.history(),
     })
     const ro = new ResizeObserver(fitNow)
     ro.observe(el)
@@ -774,7 +790,7 @@
   <div class="term" bind:this={el} role="region" aria-label="Terminal on {paneLabel(pane)}, drop files to upload" ondragover={dragover} ondrop={drop}></div>
   {#if mounted}
     <Commands bind:this={commands} {term} {pane} {searching} onstart={() => { pred.reset(); drawPred(); cmdStart = performance.now(); cmdTitle = '' }}
-      onfinish={finished} {paste} />
+      onfinish={finished} {paste} {insert} />
     <Find bind:this={find} bind:showing={searching} {term} {pane} lastRange={() => commands.lastRange()} {visible} {focused} />
   {/if}
   {#if menu}

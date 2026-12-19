@@ -31,6 +31,12 @@ ssh-agent auth uses `SSH_AUTH_SOCK` (mount the socket into the container to use 
 - Search by name, address, port, user, group or tag. Star a host to pin it above the groups across browsers.
 - **Transfers** tracks uploads, downloads and copies or moves across workspaces in this window. You can close the originating pane. Keep the page open to finish, cancel or retry transfers; reloading or logging out clears the list. Check both folders if a move was interrupted after its destination appeared.
 
+## History and snippets
+
+Press **Alt+Shift+H** in a terminal or choose **History and snippets** from its menu. Search by command or snippet name, filter by host, then use ↑/↓ and Enter to insert at the cursor without running. **Save as snippet** also works from a command’s gutter menu. Snippets are encrypted on the server and can be shared across hosts or limited to one. Use unquoted `{{service}}` in `journalctl -fu {{service}}` to fill in an argument before inserting.
+
+Jumpdeck remembers single-line commands from shell integration (Bash, Zsh and Fish) in this window until reload or logout. Start a line with a space to skip it. **Save history** opts this browser into saving future commands encrypted on the server (500 most recent across hosts). Commands can contain secrets. **Stop saving** leaves existing entries intact; **Clear history** removes them without changing your shell’s own history. Deleting a host removes its saved history and host-only snippets.
+
 ## Tunnels with Docker Compose
 
 **Local (L)** and **SOCKS (D)** listen where Jumpdeck runs, not in your browser. With the default bridge network, a listener bound to `127.0.0.1` is reachable only inside the container. “Listening” means the socket is open, not that Docker published it or the destination is reachable.

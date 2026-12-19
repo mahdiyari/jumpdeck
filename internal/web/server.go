@@ -117,6 +117,16 @@ func (s *Server) Handler() http.Handler {
 	authed("POST /api/known_hosts", s.trustKnownHost)
 	authed("DELETE /api/known_hosts", s.deleteKnownHost)
 
+	authed("GET /api/snippets", s.listSnippets)
+	authed("POST /api/snippets", s.saveSnippet)
+	authed("PUT /api/snippets/{id}", s.saveSnippet)
+	authed("DELETE /api/snippets/{id}", s.deleteSnippet)
+
+	authed("GET /api/history", s.listHistory)
+	authed("POST /api/history", s.addHistory)
+	authed("DELETE /api/history/{id}", s.deleteHistory)
+	authed("DELETE /api/history", s.clearHistory)
+
 	authed("GET /api/sessions", s.listSessions)
 	authed("POST /api/sessions", s.createSession)
 	authed("DELETE /api/sessions/{id}", s.deleteSession)

@@ -86,6 +86,7 @@ export type TermPrefs = {
   copyOnSelect: boolean
   rightClickPaste: boolean
   confirmMultilinePaste: boolean
+  saveHistory: boolean
   predictiveEcho: 'auto' | 'on' | 'off'
   notifyLongCommands: boolean
   notifySound: boolean
@@ -131,6 +132,7 @@ export const defaultPrefs: TermPrefs = {
   copyOnSelect: false,
   rightClickPaste: false,
   confirmMultilinePaste: true,
+  saveHistory: false,
   predictiveEcho: 'auto',
   notifyLongCommands: true,
   notifySound: false,

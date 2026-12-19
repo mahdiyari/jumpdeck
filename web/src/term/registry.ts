@@ -9,5 +9,6 @@ export const terms = new Map<string, {
   paste: (text: string) => void
   lastRange: () => { start: number; end: number } | undefined
   find: (options?: FindOptions) => void
+  history: () => void
   restart: () => void
 }>()

@@ -69,7 +69,7 @@ func (s *Store) Restore(ctx context.Context, path string, verify func(User) erro
 	if _, err := tx.ExecContext(ctx, "PRAGMA defer_foreign_keys = ON"); err != nil {
 		return err
 	}
-	tables := [...]string{"user", "credentials", "known_hosts", "hosts", "tunnels", "term_sessions", "metrics"}
+	tables := [...]string{"user", "credentials", "known_hosts", "hosts", "tunnels", "term_sessions", "metrics", "snippets", "command_history"}
 	for i := len(tables) - 1; i >= 0; i-- {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM main."+tables[i]); err != nil {
 			return err

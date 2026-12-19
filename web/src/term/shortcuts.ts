@@ -26,6 +26,7 @@ const terminal = {
   paste: ['Paste', 'Ctrl+Shift+KeyV'],
   copyMode: ['Keyboard copy mode', 'Alt+Shift+KeyM'],
   find: ['Search terminals', 'Ctrl+Shift+KeyF'],
+  history: ['History and snippets', 'Alt+Shift+KeyH'],
   prevPrompt: ['Previous prompt', 'Ctrl+Shift+ArrowUp'],
   nextPrompt: ['Next prompt', 'Ctrl+Shift+ArrowDown'],
   prevFailed: ['Previous failed command', 'Alt+Shift+PageUp'],

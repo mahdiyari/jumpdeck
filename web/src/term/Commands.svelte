@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, untrack } from 'svelte'
+  import { onMount, tick, untrack } from 'svelte'
   import type { Terminal, IMarker } from '@xterm/xterm'
   import type { Pane } from '../workspace.svelte'
   import { prefs, termStatus, toast } from '../state.svelte'
@@ -7,14 +7,17 @@
   import Menu, { type MenuItem } from '../Menu.svelte'
   import Icon from '../Icon.svelte'
   import { hint } from './shortcuts'
+  import { remember } from './history'
+  import CommandPicker from './CommandPicker.svelte'
 
-  let { term, pane, searching, onstart, onfinish, paste }: {
+  let { term, pane, searching, onstart, onfinish, paste, insert }: {
     term: Terminal
     pane: Pane
     searching: boolean
     onstart: () => void
     onfinish: (code: number) => void
     paste: (text: string) => void
+    insert: (command: string) => string | undefined
   } = $props()
 
   type Point = { mark: IMarker; x: number }
@@ -28,7 +31,9 @@
   let previous = -1
   let previousPrompt: number | undefined
   let selected = false
+  let picker = $state<string>()
   let marks = $state.raw<Mark[]>([])
+  let pinned = $state.raw<{ cmd: Command; label: string }>()
   let chosen = $state.raw<Command>()
   let pop = $state.raw<{ x: number; y: number; items: MenuItem[] }>()
   let folds = $state.raw<Fold[]>([])
@@ -52,6 +57,7 @@
     commands.forEach(dispose)
     commands.length = 0
     pop = chosen = undefined
+    pinned = undefined
     marks = []
     folds = []
     dirty = true
@@ -78,7 +84,10 @@
       if (c.input && c.input.mark !== c.prompt) c.input.mark.dispose()
       c.input = point(c.prompt)
     } else if (event === 'C') {
-      if (c && !c.output) c.output = point(c.input?.mark)
+      if (c && !c.output) {
+        c.output = point(c.input?.mark)
+        if (!replay && c.input) remember(pane.hostId, text(c, false))
+      }
       if (!replay) {
         started = performance.now()
         onstart()
@@ -134,6 +143,15 @@
     return output && !to.x ? result + '\n' : result
   }
 
+  export function history() {
+    picker = ''
+  }
+
+  function insertCommand(command: string) {
+    if (replay || !normal() || commands.at(-1)?.output) return 'Return to a shell prompt before inserting a command.'
+    return insert(command)
+  }
+
   function edit(c: Command) {
     const prompt = commands.at(-1)
     const input = prompt?.input
@@ -178,6 +196,7 @@
       { label: 'Copy command', icon: 'copy', disabled: !input, run: () => copy(c, false) },
       { label: 'Copy output', icon: 'copy', disabled: !output, run: () => copy(c, true) },
       { label: 'Edit at prompt', icon: 'pencil', disabled: !input || !!commands.at(-1)?.output, run: () => edit(c) },
+      { label: 'Save as snippet…', icon: 'star', disabled: !input, run: () => (picker = text(c, false)) },
     ]
     if (canFold(c)) {
       items.push({ label: c.folded ? 'Expand output' : 'Collapse output', icon: c.folded ? 'chevron-down' : 'chevron-up', run: () => toggle(c) })
@@ -210,6 +229,24 @@
     } else if (dir > 0) {
       chosen = undefined
       term.scrollToBottom()
+    }
+  }
+
+  function jumpTo(cmd: Command) {
+    if (cmd.prompt.isDisposed) return
+    chosen = cmd
+    term.scrollToLine(cmd.prompt.line)
+    term.focus()
+  }
+
+  function pin(y: number) {
+    const cmd = y >= 0 && term.rows > 1 ? commands.findLast((c) => c.prompt.line <= y) : undefined
+    // Leave at least one row of this command's output visible below the header.
+    if (!cmd?.output || cmd.prompt.line >= y || cmd.output.mark.line > y || (cmd.end ? cmd.end.mark.line <= y + 1 : cursor() <= y)) {
+      pinned = undefined
+    } else if (cmd !== pinned?.cmd) {
+      const label = text(cmd, false).replace(/\n/g, ' ').trim()
+      pinned = label ? { cmd, label } : undefined
     }
   }
 
@@ -251,6 +288,8 @@
     previousPrompt = latest
     dirty = false
     while (commands[0]?.prompt.isDisposed) dispose(commands.shift()!)
+    const compress = !searching && !selected
+    pin(compress ? y : -1)
     if (!available || !commands.length || commands.at(-1)!.prompt.line < y) {
       if (marks.length) marks = []
       if (folds.length) folds = []
@@ -259,7 +298,6 @@
     }
 
     // Work backwards from the live prompt. Only remap rows above a fold; never change PTY scrollback.
-    const compress = !searching && !selected
     const visible: Mark[] = []
     const collapsed: Fold[] = []
     let shift = 0
@@ -323,9 +361,25 @@
   })
 </script>
 
+{#if picker !== undefined}
+  <CommandPicker hostId={pane.hostId} initial={picker} insert={insertCommand} onclose={() => { picker = undefined; tick().then(() => term.focus()) }} />
+{/if}
+
 <div class="gutter" bind:this={gutter}>
   {#if prefs.screenReaderMode}
     <span class="announcement" aria-live="polite" aria-atomic="true">{chosen ? describe(chosen) : ''}</span>
+  {/if}
+  {#if pinned && !folds.length}
+    {@const header = pinned}
+    <button
+      class="pinned"
+      style:height="{cell}px"
+      style:font="{term.options.fontSize}px/{cell}px {term.options.fontFamily}"
+      title="Jump to command: {header.label}"
+      aria-label="Jump to command: {header.label}"
+      onwheel={(e) => term.scrollLines(Math.sign(e.deltaY) * 3)}
+      onclick={() => jumpTo(header.cmd)}
+    ><Icon name="chevron-up" size={14} /><span>{header.label}</span></button>
   {/if}
   {#each marks as { cmd, row, folded } (cmd.prompt.id)}
     <div class="mark" class:failed={!!cmd.code} class:chosen={chosen === cmd} style:top="{row * cell}px" style:height="{cell}px">
@@ -336,13 +390,7 @@
         onpointerdown={(e) => e.preventDefault()}
         onclick={(e) => {
           const r = e.currentTarget.getBoundingClientRect()
-          const jump = () => {
-            if (cmd.prompt.isDisposed) return
-            chosen = cmd
-            term.scrollToLine(cmd.prompt.line)
-            term.focus()
-          }
-          pop = { x: r.right, y: r.top, items: [{ label: 'Jump to command', hint: status(cmd), icon: 'terminal', run: jump }, ...actions(cmd)] }
+          pop = { x: r.right, y: r.top, items: [{ label: 'Jump to command', hint: status(cmd), icon: 'terminal', run: () => jumpTo(cmd) }, ...actions(cmd)] }
         }}
       ><span><Icon name="ellipsis" size={14} />{status(cmd)}</span></button>
       <div class="quick">
@@ -379,6 +427,8 @@
 <style>
   .gutter { position: absolute; left: 0; z-index: 8; }
   .announcement { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .pinned { position: absolute; left: 100%; width: var(--screen); display: flex; align-items: center; gap: 6px; padding: 0 6px; border: 0; border-radius: 0; background: var(--bg3); color: var(--accent); box-shadow: 0 2px 4px var(--shadow); }
+  .pinned span { overflow: hidden; text-overflow: ellipsis; white-space: pre; color: var(--fg); }
   .mark { position: absolute; display: flex; min-width: 100%; z-index: 1; --color: var(--ok); }
   .mark.failed { --color: var(--bad); }
   .mark button { display: flex; align-items: center; background: var(--bg2); border: 0; padding: 0 6px; font-size: 12px; }

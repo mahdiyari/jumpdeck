@@ -4,6 +4,7 @@
   import { workspaceConflict, workspaceSaveError, resolveConflict } from './workspace-save'
   import { hint, shortcut } from './term/shortcuts'
   import { terms } from './term/registry'
+  import { forgetWindow } from './term/history'
   import Modal from './Modal.svelte'
   import { install, promptInstall } from './install.svelte'
   import { leaves, rects, resize, equalize, equalizeAll, neighbor, nudge, swap, presets, presetNames, type Divider, type Dir, type Rect } from './layout'
@@ -101,6 +102,7 @@
     mq.addEventListener('change', fitViewport)
     viewport?.addEventListener('resize', fitViewport)
     return () => {
+      forgetWindow()
       mq.removeEventListener('change', fitViewport)
       viewport?.removeEventListener('resize', fitViewport)
       document.documentElement.style.height = ''
@@ -445,6 +447,7 @@
       if (p.type === 'term') {
         add('Duplicate terminal in current directory', () => splitPane(p.key))
         add('Find in terminals', () => terms.get(p.key)?.find(), hint('find'))
+        add('History and snippets', () => terms.get(p.key)?.history(), hint('history'))
         if (p.sessionId) add('Detach terminal', () => detachPane(p.key), hint('detach'))
         if (termStatus[p.key]?.ready) add('Restart session…', () => terms.get(p.key)?.restart())
       }

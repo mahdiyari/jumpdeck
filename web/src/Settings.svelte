@@ -455,6 +455,8 @@
                     <span class="muted">Arrows resize, Shift+arrows swap, Alt+arrows focus, Space cycles layouts, = evens out. Esc exits.</span>
                   {:else if action === 'switchTo' || action === 'prevSpace' || action === 'nextSpace'}
                     <span class="muted">Only when the focused control or shell doesn't use the key.</span>
+                  {:else if action === 'copy'}
+                    <span class="muted">Ctrl+C also copies selected text. With no selection it goes to the shell.</span>
                   {:else if action === 'paste'}
                     <span class="muted">Custom keys may require clipboard permission. Native paste still works.</span>
                   {/if}
