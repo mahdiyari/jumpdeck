@@ -74,6 +74,12 @@ impl Ring {
         Some(out)
     }
 
+    /// Drops the shell history up to the line being written, as the browser's clear does, so replays no longer
+    /// show it. Resuming is unaffected: it only sends output the client has not had.
+    pub fn clear(&mut self) {
+        self.main.clear();
+    }
+
     /// History, alternate screen active, and whether shell history was lost.
     pub fn replay(&self) -> (Vec<u8>, bool, bool) {
         let mut out = Vec::with_capacity(self.main.buf.len() + self.alt.buf.len() + 256);
@@ -146,6 +152,17 @@ impl Buffer {
             self.pos = (self.pos + n) % size;
             self.wrapped = true;
         }
+    }
+
+    /// Drops everything up to the last newline.
+    fn clear(&mut self) {
+        let mut all = self.buf[self.pos..].to_vec();
+        all.extend_from_slice(&self.buf[..self.pos]);
+        let Some(i) = all.iter().rposition(|&c| c == b'\n') else { return };
+        self.head.feed(&all[..=i]);
+        self.buf = all.split_off(i + 1);
+        self.pos = 0;
+        self.wrapped = false;
     }
 
     /// Appends the buffer for a terminal in state `from` and returns the state after it. Modes are restored

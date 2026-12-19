@@ -550,7 +550,8 @@
       { label: 'Find…', hint: hint('find'), run: () => find.open() },
       ...commands.menu(),
       '-',
-      { label: 'Clear scrollback', run: () => { commands.reset(); term.clear() } },
+      // Server copies go too, so a reload does not bring the text back. Full-screen apps have no scrollback.
+      { label: 'Clear scrollback', disabled: term.buffer.active.type !== 'normal', run: () => { commands.reset(); term.clear(); send({ type: 'clear' }) } },
       { label: 'Split right', hint: hint('splitRight'), run: () => splitPane(pane.key, 'row') },
       { label: 'Split down', hint: hint('splitDown'), run: () => splitPane(pane.key, 'col') },
       '-',

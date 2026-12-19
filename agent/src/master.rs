@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use crate::frame::{self, ACK, DETACHED, EXIT, HELLO, INPUT, OFFSET, OUTPUT, READY, REPLAY, RESIZE, RESUMED, TRUNCATED};
+use crate::frame::{self, ACK, CLEAR, DETACHED, EXIT, HELLO, INPUT, OFFSET, OUTPUT, READY, REPLAY, RESIZE, RESUMED, TRUNCATED};
 use crate::pty;
 use crate::replay::Ring;
 
@@ -269,6 +269,7 @@ fn read_input(s: &Session, mut r: BufReader<UnixStream>, id: u64, pty: Option<&F
             (INPUT, Some(mut pty)) => {
                 let _ = pty.write_all(&p);
             }
+            (CLEAR, _) => s.state.lock().unwrap().ring.clear(),
             (RESIZE, Some(pty)) => {
                 if let Some((cols, rows)) = frame::parse_size(&p) {
                     pty::resize(pty, cols, rows);

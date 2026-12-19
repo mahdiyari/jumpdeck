@@ -122,6 +122,7 @@ type live struct {
 	ss     *ssh.Session // the attach channel; nil for plain sessions, whose channel is the session itself
 	in     io.Writer
 	resize func(cols, rows int)
+	clear  func() // drop the history replays would show ('Clear scrollback' in the browser)
 	done   <-chan struct{}
 	exit   int // agent: the shell's exit status, if exited; read after done
 	exited bool
@@ -513,7 +514,18 @@ func (m *Manager) attachTmux(ctx context.Context, client *ssh.Client, s *Session
 		}
 	}()
 	resize := func(cols, rows int) { ss.WindowChange(rows, cols) }
-	return &live{ss: ss, in: stdin, resize: resize, done: done}, nil
+	// The browser has wiped its screen: tmux drops the history and redraws its clients, which keeps them in step.
+	clear := func() {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), killTimeout)
+			defer cancel()
+			target := tmuxName(s.ID)
+			script := tmuxCmd + " clear-history -t " + target + "; " + tmuxCmd + " list-clients -t " + target +
+				` -F "#{client_name}" | while read -r c; do ` + tmuxCmd + ` refresh-client -t "$c"; done`
+			m.run(ctx, s.HostID, "sh -c "+ShellQuote(script))
+		}()
+	}
+	return &live{ss: ss, in: stdin, resize: resize, clear: clear, done: done}, nil
 }
 
 // ServeWS bridges a browser WebSocket to the session. Origin must match Host (websocket default).
@@ -550,7 +562,12 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 
 	var l *live
 	if s.Kind == kindPlain {
-		l = &live{in: s.stdin, resize: func(cols, rows int) { s.ss.WindowChange(rows, cols) }, done: s.done}
+		clear := func() {
+			s.mu.Lock()
+			s.ring.Clear()
+			s.mu.Unlock()
+		}
+		l = &live{in: s.stdin, resize: func(cols, rows int) { s.ss.WindowChange(rows, cols) }, clear: clear, done: s.done}
 		l.resize(cols, rows)
 	} else {
 		ctx = progress.With(ctx, func(step string) {
@@ -618,6 +635,8 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 				if msg.Cols > 0 && msg.Rows > 0 && msg.Cols <= 65535 && msg.Rows <= 65535 {
 					l.resize(msg.Cols, msg.Rows)
 				}
+			case "clear":
+				l.clear()
 			case "pause":
 				a.paused.Store(true)
 			case "resume":

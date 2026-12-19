@@ -227,7 +227,7 @@ func (m *Manager) attachAgent(ctx context.Context, client *ssh.Client, s *Sessio
 	s.mu.Unlock()
 
 	done := make(chan struct{})
-	l := &live{ss: ss, in: in, resize: in.resize, done: done, ack: ack}
+	l := &live{ss: ss, in: in, resize: in.resize, clear: func() { in.frame(termio.Clear, nil) }, done: done, ack: ack}
 	go func() {
 		defer close(done)
 		for {

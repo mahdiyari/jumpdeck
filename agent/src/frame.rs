@@ -14,6 +14,7 @@ pub const EXIT: u8 = 6; // agent: the shell's exit status, i32
 pub const REPLAY: u8 = 7; // agent, before READY: replay flags and support for ACK
 pub const ACK: u8 = 8; // client: exit delivered, discard the retained session
 pub const OFFSET: u8 = 9; // agent, before READY: u64 offset just past the replay, for a later b'r' HELLO
+pub const CLEAR: u8 = 10; // client: drop the shell history up to the line being written ('Clear scrollback')
 
 pub const TRUNCATED: u8 = 1;
 pub const DETACHED: u8 = 2;

@@ -75,6 +75,10 @@ func (r *Ring) Since(offset int64) ([]byte, bool) {
 	return append(append(make([]byte, 0, n), a[len(a)-(int(n)-len(b)):]...), b...), true
 }
 
+// Clear drops the shell history up to the line being written, as the browser's clear does, so replays no longer
+// show it. Resuming is unaffected: it only sends output the client has not had.
+func (r *Ring) Clear() { r.main.clear() }
+
 // Replay returns the history, whether the alternate screen is active, and whether shell history was lost.
 func (r *Ring) Replay() ([]byte, bool, bool) {
 	out, m := r.main.replay(make([]byte, 0, len(r.main.buf)+len(r.alt.buf)+256), Modes{})
@@ -141,6 +145,18 @@ func (r *ring) write(p []byte, size int) {
 		r.pos = (r.pos + n) % size
 		r.wrapped = true
 	}
+}
+
+// clear drops everything up to the last newline.
+func (r *ring) clear() {
+	all := append(append([]byte(nil), r.buf[r.pos:]...), r.buf[:r.pos]...)
+	keep := bytes.LastIndexByte(all, '\n') + 1
+	if keep == 0 {
+		return
+	}
+	r.head.Feed(all[:keep])
+	r.buf = append(r.buf[:0], all[keep:]...)
+	r.pos, r.wrapped = 0, false
 }
 
 // replay appends the buffer for a terminal in state from and returns the state after it. Modes are restored
@@ -313,14 +329,15 @@ const (
 	// Hello: client, first frame: 'a' attach or 'k' kill, then Size; or 'r' attach, Size and the uint64 offset the
 	// client has output up to, to get only what follows (see Resumed).
 	Hello  byte = 1
-	Input  byte = 2 // client: keyboard input
-	Resize byte = 3 // client: Size
-	Output byte = 4 // agent: terminal output
-	Ready  byte = 5 // agent: replay sent; one byte, 1 if the alternate screen is on
-	Exit   byte = 6 // agent: the shell's exit status, int32
-	Replay byte = 7 // agent, before Ready: replay flags and support for Ack
-	Ack    byte = 8 // client: exit delivered, discard the retained session
-	Offset byte = 9 // agent, before Ready: uint64 offset just past the replay, for a later 'r' Hello
+	Input  byte = 2  // client: keyboard input
+	Resize byte = 3  // client: Size
+	Output byte = 4  // agent: terminal output
+	Ready  byte = 5  // agent: replay sent; one byte, 1 if the alternate screen is on
+	Exit   byte = 6  // agent: the shell's exit status, int32
+	Replay byte = 7  // agent, before Ready: replay flags and support for Ack
+	Ack    byte = 8  // client: exit delivered, discard the retained session
+	Offset byte = 9  // agent, before Ready: uint64 offset just past the replay, for a later 'r' Hello
+	Clear  byte = 10 // client: drop the shell history up to the line being written ('Clear scrollback')
 )
 
 const (
