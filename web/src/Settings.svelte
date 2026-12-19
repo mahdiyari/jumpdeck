@@ -459,6 +459,8 @@
                     <span class="muted">Ctrl+C also copies selected text. With no selection it goes to the shell.</span>
                   {:else if action === 'paste'}
                     <span class="muted">Custom keys may require clipboard permission. Native paste still works.</span>
+                  {:else if action === 'sendCtrlW'}
+                    <span class="muted">Search in nano without closing the tab. Jumpdeck’s fullscreen button also captures Ctrl+W, Ctrl+T and Ctrl+N in supported browsers.</span>
                   {/if}
                   {#if recording === action && keyError}<span class="warn-text" role="alert">{keyError}</span>{/if}
                 </div>

@@ -24,6 +24,7 @@ const panes = {
 const terminal = {
   copy: ['Copy selection', 'Ctrl+Shift+KeyC'],
   paste: ['Paste', 'Ctrl+Shift+KeyV'],
+  sendCtrlW: ['Send Ctrl+W', 'Ctrl+Alt+KeyW'],
   copyMode: ['Keyboard copy mode', 'Alt+Shift+KeyM'],
   find: ['Search terminals', 'Ctrl+Shift+KeyF'],
   history: ['History and snippets', 'Alt+Shift+KeyH'],

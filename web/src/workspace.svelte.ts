@@ -179,13 +179,17 @@ export async function endSession(id: string) {
 }
 
 async function closePanes(keys: string[]) {
-  const sessions = keys.flatMap((k) => paneOf(k)?.sessionId ?? [])
   if (!(await discard(keys))) return
+  const terminals = keys.map(paneOf).filter((p): p is Pane => !!p?.sessionId)
+  const sessions = terminals.map((p) => p.sessionId!)
   if (sessions.length) {
+    const plain = terminals.some((p) => (termStatus[p.key]?.kind ?? ui.sessions.find((s) => s.id === p.sessionId)?.kind) === 'plain')
     const result = await ask({
       title: sessions.length === 1 ? 'Close terminal?' : `Close ${sessions.length} terminals?`,
-      message: 'Detach keeps shells running. Plain shells expire after 30 minutes detached. Ending a session stops its jobs.',
-      list: keys.filter((k) => paneOf(k)?.sessionId).map((k) => paneLabel(paneOf(k)!)),
+      message: 'Detach to keep working later from Detached sessions in the sidebar.' +
+        (plain ? ' Plain shells expire 30 minutes after the last window detaches.' : '') +
+        ' Ending a session stops the shell and its jobs for everyone.',
+      list: terminals.map((p) => paneLabel(p)),
       buttons: [{ label: 'Cancel', value: '' }, { label: sessions.length === 1 ? 'End session' : 'End sessions', value: 'end', danger: true }, { label: 'Detach', value: 'detach', primary: true }],
     })
     if (!result) return

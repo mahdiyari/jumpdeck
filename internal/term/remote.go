@@ -275,7 +275,7 @@ func (m *Manager) prune(hostID int64, started time.Time, alive map[string]bool) 
 		if s.Kind == kindTmux {
 			name = tmuxName(s.ID)
 		}
-		if s.launch == "" && s.att == nil && s.detachedAt.Before(started) && !alive[name] {
+		if s.launch == "" && s.att == nil && len(s.viewers) == 0 && s.detachedAt.Before(started) && !alive[name] {
 			gone = append(gone, s)
 		}
 		s.mu.Unlock()

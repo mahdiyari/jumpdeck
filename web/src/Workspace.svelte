@@ -103,6 +103,7 @@
     viewport?.addEventListener('resize', fitViewport)
     return () => {
       forgetWindow()
+      if (document.fullscreenElement) document.exitFullscreen().catch(fail)
       mq.removeEventListener('change', fitViewport)
       viewport?.removeEventListener('resize', fitViewport)
       document.documentElement.style.height = ''
@@ -155,6 +156,33 @@
 
   $effect(() => {
     if (shown.length < 2) arranging = false
+  })
+
+  let fullscreen = $state(false)
+  const fullscreenLabel = $derived(fullscreen ? 'Exit fullscreen' : 'Enter fullscreen')
+
+  async function toggleFullscreen() {
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen()
+      else await document.documentElement.requestFullscreen()
+      if (focus) terms.get(focus)?.term.focus()
+    } catch (e) {
+      fail(e)
+    }
+  }
+
+  // Browser-reserved shortcuts can only be captured in app-requested fullscreen, not F11.
+  $effect(() => {
+    if (!fullscreen) return
+    const { keyboard } = navigator as Navigator & { keyboard?: { lock(keys: string[]): Promise<void>; unlock(): void } }
+    function unavailable() {
+      if (!document.fullscreenElement) return
+      const key = hint('sendCtrlW')
+      toast(`Browser shortcuts not captured.${key ? ` Use ${key} for Ctrl+W.` : ''}`)
+    }
+    if (!keyboard?.lock) return untrack(unavailable)
+    keyboard.lock(['KeyW', 'KeyT', 'KeyN']).catch(unavailable)
+    return () => keyboard.unlock()
   })
 
   // Chrome reserves Ctrl+W/T/N in a browser tab (the page can't cancel them), so ask before a stray Ctrl+W closes it.
@@ -467,6 +495,7 @@
       add('Close workspace', () => closeSpace(s))
     }
     add('New workspace', newSpace, hint('newSpace'))
+    if (document.fullscreenEnabled) add(fullscreenLabel, toggleFullscreen)
     add('Reopen last detached terminal', reopen, hint('reopen'))
     ws.spaces.forEach((t, i) => add(`Go to: ${spaceName(t)}`, () => (ws.active = t.key), i < 9 ? hint('switchTo', i + 1) : undefined))
     for (const pane of ws.panes) {
@@ -634,6 +663,7 @@
 </script>
 
 <svelte:window {onkeydown} />
+<svelte:document onfullscreenchange={() => (fullscreen = !!document.fullscreenElement)} />
 
 {#snippet connection(p: Pane)}
   {@const st = termStatus[p.key]}
@@ -856,6 +886,11 @@
         <button class="icon tool" disabled={!focus || !paneOf(focus)?.hostId} title="Split down {hint('splitDown')}" aria-label="Split down" onclick={() => focus && splitPane(focus, 'col')}><Icon name="rows-2" /></button>
         {#if shown.length > 1 && !narrow}
           <button class="icon tool" aria-pressed={!!space?.zoom} title="Show only the focused pane {hint('zoom')}" aria-label="Zoom pane" onclick={() => space && (space.zoom = !space.zoom)}><Icon name="maximize-2" /></button>
+        {/if}
+        {#if document.fullscreenEnabled}
+          <button class="icon tool" aria-label={fullscreenLabel} title={fullscreen ? fullscreenLabel : 'Enter fullscreen to capture Ctrl+W, Ctrl+T and Ctrl+N where supported'} onclick={toggleFullscreen}>
+            <Icon name={fullscreen ? 'minimize' : 'maximize'} />
+          </button>
         {/if}
       </div>
     </div>

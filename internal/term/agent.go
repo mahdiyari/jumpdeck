@@ -127,8 +127,8 @@ func (a *agentInput) Write(p []byte) (int, error) {
 
 func (a *agentInput) resize(cols, rows int) { a.frame(termio.Resize, termio.Size(cols, rows)) }
 
-// attachAgent runs an agent client channel for the attachment. It reads the agent's replay, then pipes the live
-// output into a.ch. The first attach starts the session (s.launch). offset: how far the client has the output,
+// attachAgent opens a shared agent channel and reads the initial replay.
+// The first attach starts the session (s.launch). offset: how far the client has the output,
 // -1 for nothing; only offsets an agent reported are sent, so older agents never see the 'r' Hello.
 func (m *Manager) attachAgent(ctx context.Context, client *ssh.Client, s *Session, a *attachment, cols, rows int, offset int64) (*live, *closeErr) {
 	s.mu.Lock()
@@ -229,6 +229,7 @@ func (m *Manager) attachAgent(ctx context.Context, client *ssh.Client, s *Sessio
 
 	done := make(chan struct{})
 	l := &live{ss: ss, in: in, resize: in.resize, clear: func() { in.frame(termio.Clear, nil) }, done: done, ack: ack}
+	s.startStream(l, a)
 	go func() {
 		defer close(done)
 		for {
@@ -238,9 +239,7 @@ func (m *Manager) attachAgent(ctx context.Context, client *ssh.Client, s *Sessio
 			}
 			switch typ {
 			case termio.Output:
-				select {
-				case a.ch <- p:
-				case <-a.gone:
+				if !s.publish(l, p) {
 					return
 				}
 			case termio.Exit:

@@ -55,6 +55,7 @@ export type HostKey = {
 // Live per-terminal state, keyed by Pane.key. Written by Terminal.svelte, read by the tab bar. Not persisted.
 export type TermStatus = {
   ready?: boolean
+  viewOnly?: boolean
   kind?: Session['kind']
   latency?: number
   connection?: string

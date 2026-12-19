@@ -20,9 +20,9 @@
   let { onclose }: { onclose: () => void } = $props()
 
   const kinds = {
-    L: 'Local: the Jumpdeck server listens on the bind port and forwards to destination via the host.',
-    R: 'Remote: the remote host listens on the bind port and forwards back to destination as seen from the Jumpdeck server.',
-    D: 'Dynamic: a SOCKS5 proxy on the Jumpdeck server that exits through the host.',
+    L: 'Local: reach a service on the SSH host’s network from Jumpdeck.',
+    R: 'Remote: reach a service on Jumpdeck’s network from the SSH host.',
+    D: 'Dynamic: use Jumpdeck as a SOCKS5 proxy through the SSH host.',
   }
 
   let list = $state<Tunnel[]>([])
@@ -66,19 +66,40 @@
     `${t.kind} ${t.bindAddr}:${t.bindPort}${t.kind === 'D' ? ' (SOCKS)' : ` → ${t.destHost}:${t.destPort}`} via ${hostName(t.hostId)}`
 </script>
 
+{#snippet examples()}
+  {#if !form || form.kind === 'L'}
+    <p><strong>L · Open a remote dashboard.</strong> Bind <code>127.0.0.1:13000</code> on Jumpdeck. Set destination to <code>127.0.0.1:3000</code> on the SSH host. Open <code>http://127.0.0.1:13000</code> on the machine running Jumpdeck.</p>
+  {/if}
+  {#if !form || form.kind === 'R'}
+    <p><strong>R · Share a local preview.</strong> Bind <code>127.0.0.1:9000</code> on the SSH host. Set destination to <code>127.0.0.1:3000</code> for an app running alongside Jumpdeck. On the SSH host, run <code>curl http://127.0.0.1:9000</code>.</p>
+  {/if}
+  {#if !form || form.kind === 'D'}
+    <p><strong>D · Browse through SSH.</strong> Bind <code>127.0.0.1:1080</code> on Jumpdeck. The SOCKS5 client chooses the destination. On the machine running Jumpdeck, try <code>curl --proxy socks5h://127.0.0.1:1080 https://example.com</code>.</p>
+  {/if}
+{/snippet}
+
+{#snippet docker()}
+  {#if form?.kind !== 'R'}
+    {@const sample = form ? [form.kind === 'L' ? 13000 : 1080] : [13000, 1080]}
+    <p>With bridge networking, a tunnel bound to <code>127.0.0.1</code> stays inside the container. For L or D, bind to <code>0.0.0.0</code> inside Jumpdeck. Under <code>services.jumpdeck.ports</code>, publish only the ports you need:</p>
+    <pre>{(ports.length ? ports : sample).map((p) => `- "127.0.0.1:${p}:${p}"`).join('\n')}</pre>
+    <p>Recreate the container (ends plain shells). Connect to the first port on the Docker host’s localhost. The second is the tunnel’s bind port. Other containers on the network can use the tunnel without authentication.</p>
+  {/if}
+  {#if !form || form.kind === 'R'}
+    <p>R needs no published port. For a Compose service named <code>app</code> on Jumpdeck’s network, use destination <code>app:3000</code>. For an app on the Docker host, use <code>host.docker.internal:3000</code> (on Linux, add <code>extra_hosts: ["host.docker.internal:host-gateway"]</code> to the Jumpdeck service). The app must accept connections from the container.</p>
+  {/if}
+{/snippet}
+
 <Modal title="Tunnels" {onclose} wide>
-  <p class="note">L and D listen on the Jumpdeck server, inside the container with Docker. R listens on the SSH host. “Listening” doesn’t verify the destination or publish a port.</p>
-  <details>
-    <summary>Docker Compose: reaching your tunnels</summary>
-    {#if form?.kind !== 'R'}
-      <p>With bridge networking, <code>127.0.0.1</code> inside Jumpdeck is container-only. For L or D, bind to <code>0.0.0.0</code> and add the needed mapping under <code>jumpdeck.ports</code>:</p>
-      <pre>{(ports.length ? ports : [1080]).map((p) => `- "127.0.0.1:${p}:${p}"`).join('\n')}{ports.length ? '' : '  # example'}</pre>
-      <p>Recreate the container, then connect to the first port on the Docker host’s localhost. Other containers on the same network can also reach the listener without authentication.</p>
-    {/if}
-    {#if !form || form.kind === 'R'}
-      <p>R needs no published port. Its destination is reached from the container: use a service name on the same network, not <code>127.0.0.1</code> for the Docker host.</p>
-    {/if}
-  </details>
+  <p class="note">L and D listen on the Jumpdeck server, not in your browser. R listens on the SSH host. “Listening” doesn’t verify the destination or publish a Docker port.</p>
+  {#if !form}
+    <details>
+      <summary>Tunnel examples and Docker Compose setup</summary>
+      {@render examples()}
+      <strong>Docker Compose</strong>
+      {@render docker()}
+    </details>
+  {/if}
   {#if list.length}
     <table class="tunnels">
       <tbody>
@@ -125,6 +146,13 @@
           <label class="check"><input type="radio" bind:group={form.kind} value={k} /> <strong>{k}</strong> <span class="muted">{text}</span></label>
         {/each}
       </fieldset>
+      <div class="note">
+        {@render examples()}
+        <details>
+          <summary>Using Docker Compose?</summary>
+          {@render docker()}
+        </details>
+      </div>
       <div class="row">
         <label class="grow">Bind address <input bind:value={form.bindAddr} required spellcheck="false" /></label>
         <label class="narrow">Bind port <input type="number" bind:value={form.bindPort} min="1" max="65535" required /></label>
@@ -147,6 +175,7 @@
         </div>
       {/if}
       <label class="check"><input type="checkbox" bind:checked={form.autostart} /> Start on first unlock after restart</label>
+      {#if !form.id}<span class="muted">After saving, click Start to use the tunnel now.</span>{/if}
       <div class="row end">
         <button type="button" onclick={() => (form = null)}>Cancel</button>
         <button class="primary">Save</button>
@@ -158,9 +187,12 @@
 </Modal>
 
 <style>
+  .note, details { overflow-wrap: anywhere; }
+  .form .note, .note p:first-child { margin: 0; }
   details { margin-bottom: 12px; }
+  .note details { margin: 6px 0 0; }
   summary { cursor: pointer; color: var(--accent); }
   p, pre { margin: 6px 0; }
-  pre { background: var(--bg); padding: 8px; border-radius: 4px; user-select: all; }
+  pre { background: var(--bg); padding: 8px; border-radius: 4px; user-select: all; white-space: pre-wrap; }
   td:not(.row-actions) { white-space: normal; overflow-wrap: anywhere; }
 </style>

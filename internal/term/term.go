@@ -6,7 +6,7 @@
 //   - tmux: Jumpdeck's own tmux server on the host. Survives the same, but tmux filters the output.
 //   - plain: one SSH channel kept here, with a scrollback ring replayed on reattach.
 //
-// Agent and tmux sessions attach through a fresh SSH channel each time.
+// Browsers share one upstream channel per session. Only the writer controls the terminal.
 package term
 
 import (
@@ -81,12 +81,15 @@ type Session struct {
 	done    chan struct{}
 	exit    int
 
-	connect sync.Mutex // serialize remote handshakes so a superseded attach cannot win the race
+	connect sync.Mutex // serialize the first remote handshake with browsers joining it
 	mu      sync.Mutex
 	// Run by the first attach to create the session. tmux: the whole command; agent: `new`'s CWD and COMMAND.
 	launch     string
 	ring       termio.Ring
-	att        *attachment
+	att        *attachment // writer, if any
+	viewers    map[*attachment]struct{}
+	stream     *live // shared agent or tmux channel, until the last browser leaves
+	cols, rows int
 	detachedAt time.Time
 }
 
@@ -100,14 +103,22 @@ type Info struct {
 	Note     string `json:"note,omitempty"`
 }
 
+type outputFrame struct {
+	typ  websocket.MessageType
+	data []byte
+}
+
 type attachment struct {
-	ch     chan []byte
+	ch     chan outputFrame
 	gone   chan struct{}
 	once   sync.Once
 	kicked atomic.Bool
 	paused atomic.Bool
 	wake   chan struct{}
 	owner  string // the browser terminal that made it
+	view   bool
+	cols   int
+	rows   int
 
 	replay    []byte
 	alt       bool
@@ -119,7 +130,7 @@ type attachment struct {
 
 func (a *attachment) end() { a.once.Do(func() { close(a.gone) }) }
 
-// live is an attachment's terminal: input, resizing, and done, closed once its output has ended.
+// live is the upstream terminal. done closes once its output has ended.
 type live struct {
 	ss     *ssh.Session // the attach channel; nil for plain sessions, whose channel is the session itself
 	in     io.Writer
@@ -129,6 +140,13 @@ type live struct {
 	exit   int // agent: the shell's exit status, if exited; read after done
 	exited bool
 	ack    func() // tell a new agent it can discard the delivered exit
+
+	release   func()
+	finish    sync.Once
+	offset    int64 // agent offset just past the initial replay, -1 if unknown
+	initial   int64 // corresponding local ring offset
+	truncated bool
+	detached  bool
 }
 
 // NewManager loads the agent and tmux sessions saved by earlier runs.
@@ -233,6 +251,7 @@ func (m *Manager) Create(ctx context.Context, hostID int64, title, persist strin
 		return fail(err)
 	}
 	s.ss, s.stdin, s.release, s.done = ss, stdin, release, make(chan struct{})
+	s.cols, s.rows = cols, rows
 	m.mu.Lock()
 	m.sessions[s.ID] = s
 	m.mu.Unlock()
@@ -240,24 +259,57 @@ func (m *Manager) Create(ctx context.Context, hostID int64, title, persist strin
 	return s.info(), nil
 }
 
-// pump copies shell output into the scrollback ring and the attached socket.
-// Blocking on a slow socket stops reading the SSH channel, so the remote side
-// is throttled by SSH flow control instead of buffering here.
+// Only the writer can throttle SSH. A lagging viewer reconnects from replay instead of
+// blocking the shell or silently dropping bytes in the middle of a terminal sequence.
+func (s *Session) notifyViewers(f outputFrame) {
+	for v := range s.viewers {
+		select {
+		case <-v.gone:
+			continue
+		default:
+		}
+		select {
+		case v.ch <- f:
+		default:
+			v.end()
+		}
+	}
+}
+
+// Snapshot and subscribe under the same lock as publication. All sockets share immutable bytes.
+func (s *Session) publish(l *live, data []byte) bool {
+	s.mu.Lock()
+	if l != s.stream {
+		s.mu.Unlock()
+		return false
+	}
+	s.ring.Write(data)
+	a := s.att
+	if a == nil && len(s.viewers) == 0 {
+		s.mu.Unlock()
+		return l == nil
+	}
+	if l == nil || s.Kind == kindTmux {
+		data = bytes.Clone(data) // these readers reuse their buffers
+	}
+	f := outputFrame{websocket.MessageBinary, data}
+	s.notifyViewers(f)
+	s.mu.Unlock()
+	if a != nil {
+		select {
+		case a.ch <- f:
+		case <-a.gone:
+		}
+	}
+	return true
+}
+
 func (s *Session) pump(stdout io.Reader) {
 	buf := make([]byte, chunkSize)
 	for {
 		n, err := stdout.Read(buf)
 		if n > 0 {
-			s.mu.Lock()
-			s.ring.Write(buf[:n])
-			a := s.att
-			s.mu.Unlock()
-			if a != nil {
-				select {
-				case a.ch <- append([]byte(nil), buf[:n]...):
-				case <-a.gone:
-				}
-			}
+			s.publish(nil, buf[:n])
 		}
 		if err != nil {
 			break
@@ -371,7 +423,7 @@ func (m *Manager) janitor() {
 		m.mu.Lock()
 		for _, s := range m.sessions {
 			s.mu.Lock()
-			if s.Kind == kindPlain && s.att == nil && time.Since(s.detachedAt) > detachedTTL {
+			if s.Kind == kindPlain && s.att == nil && len(s.viewers) == 0 && time.Since(s.detachedAt) > detachedTTL {
 				delete(m.sessions, s.ID)
 				s.ss.Close()
 			}
@@ -381,45 +433,110 @@ func (m *Manager) janitor() {
 	}
 }
 
-// Claim the session and snapshot plain output under the pump's lock: no gaps or duplicates. A browser terminal
-// may replace its own attachment (it reconnects after its socket died unnoticed); others need takeover.
-// offset: how far the client has the output, -1 for nothing.
-func (s *Session) attach(takeover bool, owner string, offset int64) *attachment {
+// A reconnect may replace its own writer. Other browsers watch unless they explicitly take over.
+func (s *Session) attach(takeover, view bool, owner string, offset int64, cols, rows int) (*attachment, *live) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if old := s.att; old != nil {
-		if !takeover && (owner == "" || owner != old.owner) {
-			return nil
-		}
-		old.kicked.Store(true)
-		old.end()
-	}
-	a := &attachment{ch: make(chan []byte, 16), gone: make(chan struct{}), wake: make(chan struct{}, 1), owner: owner, offset: -1}
-	s.att = a
-	if s.Kind == kindPlain {
-		a.offset = s.ring.Offset()
-		if out, ok := s.ring.Since(offset); ok {
-			a.replay, a.resumed = out, true
+	if old := s.att; old != nil && !view {
+		if takeover || (owner != "" && owner == old.owner) {
+			old.kicked.Store(true)
+			old.end()
 		} else {
-			a.replay, a.alt, a.truncated = s.ring.Replay()
+			view = true
 		}
+	}
+	a := &attachment{ch: make(chan outputFrame, 16), gone: make(chan struct{}), wake: make(chan struct{}, 1), owner: owner, offset: -1, view: view}
+	if s.cols == 0 || (!view && s.Kind != kindPlain && s.stream == nil) {
+		s.cols, s.rows = cols, rows
+	}
+	a.cols, a.rows = s.cols, s.rows
+	if view {
+		if s.viewers == nil {
+			s.viewers = make(map[*attachment]struct{})
+		}
+		s.viewers[a] = struct{}{}
+	} else {
+		s.att = a
+	}
+
+	l := s.stream
+	if s.Kind == kindPlain {
+		l = &live{in: s.stdin, resize: func(cols, rows int) { s.ss.WindowChange(rows, cols) }, done: s.done}
 		select {
 		case <-s.done:
 			a.detached = true
 		default:
 		}
+	} else if l == nil {
+		return a, nil
 	}
-	return a
+	a.detached = a.detached || l.detached
+	local := offset
+	if l.offset >= 0 {
+		a.offset = l.offset + s.ring.Offset() - l.initial
+		if offset >= 0 {
+			local = offset - l.offset + l.initial
+			if local < l.initial {
+				local = -1 // an agent's initial replay may contain synthesized mode changes
+			}
+		}
+	}
+	if out, ok := s.ring.Since(local); ok && a.offset >= 0 {
+		a.replay, a.resumed = out, true
+	} else {
+		a.replay, a.alt, a.truncated = s.ring.Replay()
+		a.truncated = a.truncated || l.truncated
+	}
+	return a, l
+}
+
+// Seed the shared replay before the SSH reader can publish its first live byte.
+func (s *Session) startStream(l *live, a *attachment) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ring.Write(a.replay)
+	l.offset, l.initial = a.offset, s.ring.Offset()
+	l.truncated, l.detached = a.truncated || a.resumed, a.detached
+	s.stream = l
 }
 
 func (s *Session) detach(a *attachment) {
+	a.end()
 	s.mu.Lock()
+	delete(s.viewers, a)
 	if s.att == a {
 		s.att = nil
+	}
+	var last *live
+	if s.att == nil && len(s.viewers) == 0 {
 		s.detachedAt = time.Now()
+		if s.stream != nil {
+			last, s.stream = s.stream, nil
+			s.ring = termio.Ring{}
+		}
 	}
 	s.mu.Unlock()
-	a.end()
+	if last != nil {
+		last.ss.Close()
+		last.release()
+	}
+}
+
+func (s *Session) resize(a *attachment, l *live, cols, rows int) {
+	s.mu.Lock()
+	if s.att != a {
+		s.mu.Unlock()
+		return
+	}
+	if s.cols != cols || s.rows != rows {
+		s.cols, s.rows = cols, rows
+		if len(s.viewers) > 0 {
+			data, _ := json.Marshal(map[string]any{"type": "resize", "cols": cols, "rows": rows})
+			s.notifyViewers(outputFrame{websocket.MessageText, data})
+		}
+	}
+	s.mu.Unlock()
+	l.resize(cols, rows)
 }
 
 type control struct {
@@ -445,7 +562,7 @@ func unreachable(err error) *closeErr {
 	return &closeErr{closeUnreachable, reason}
 }
 
-// attachTmux opens a tmux client channel for the attachment and pipes its output into a.ch.
+// attachTmux opens the session's shared tmux client.
 func (m *Manager) attachTmux(ctx context.Context, client *ssh.Client, s *Session, a *attachment, cols, rows int) (*live, *closeErr) {
 	s.mu.Lock()
 	cmd := s.launch
@@ -517,26 +634,24 @@ func (m *Manager) attachTmux(ctx context.Context, client *ssh.Client, s *Session
 	s.mu.Unlock()
 
 	done := make(chan struct{})
+	l := &live{ss: ss, in: stdin, done: done}
+	s.startStream(l, a)
 	go func() {
 		defer close(done)
 		buf := make([]byte, chunkSize)
 		for {
 			n, err := stdout.Read(buf)
-			if n > 0 {
-				select {
-				case a.ch <- append([]byte(nil), buf[:n]...):
-				case <-a.gone:
-					return
-				}
+			if n > 0 && !s.publish(l, buf[:n]) {
+				return
 			}
 			if err != nil {
 				return
 			}
 		}
 	}()
-	resize := func(cols, rows int) { ss.WindowChange(rows, cols) }
+	l.resize = func(cols, rows int) { ss.WindowChange(rows, cols) }
 	// The browser has wiped its screen: tmux drops the history and redraws its clients, which keeps them in step.
-	clear := func() {
+	l.clear = func() {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), killTimeout)
 			defer cancel()
@@ -546,7 +661,7 @@ func (m *Manager) attachTmux(ctx context.Context, client *ssh.Client, s *Session
 			m.run(ctx, s.HostID, "sh -c "+ShellQuote(script))
 		}()
 	}
-	return &live{ss: ss, in: stdin, resize: resize, clear: clear, done: done}, nil
+	return l, nil
 }
 
 // ServeWS bridges a browser WebSocket to the session. Origin must match Host (websocket default).
@@ -572,25 +687,12 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 	if err != nil || offset < 0 {
 		offset = -1
 	}
-	a := s.attach(query.Get("takeover") == "1", query.Get("owner"), offset)
-	if a == nil {
-		c.Close(closeKicked, "already attached")
-		return
-	}
-	defer s.detach(a)
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-
-	var l *live
-	if s.Kind == kindPlain {
-		clear := func() {
-			s.mu.Lock()
-			s.ring.Clear()
-			s.mu.Unlock()
-		}
-		l = &live{in: s.stdin, resize: func(cols, rows int) { s.ss.WindowChange(rows, cols) }, clear: clear, done: s.done}
-		l.resize(cols, rows)
-	} else {
+	s.connect.Lock()
+	a, l := s.attach(query.Get("takeover") == "1", query.Get("view") == "1", query.Get("owner"), offset, cols, rows)
+	fresh := l == nil
+	if fresh {
 		ctx = progress.With(ctx, func(step string) {
 			msg, _ := json.Marshal(map[string]string{"type": "step", "message": step})
 			if c.Write(ctx, websocket.MessageText, msg) != nil {
@@ -603,32 +705,29 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 		if err != nil {
 			ce = unreachable(err)
 		} else {
-			defer release() // keep the pooled connection alive for the entire attachment
-			s.connect.Lock()
-			if !a.kicked.Load() && ctx.Err() == nil {
-				if s.Kind == kindTmux {
-					l, ce = m.attachTmux(ctx, client, s, a, cols, rows)
-				} else {
-					l, ce = m.attachAgent(ctx, client, s, a, cols, rows, offset)
-				}
+			if s.Kind == kindTmux {
+				l, ce = m.attachTmux(ctx, client, s, a, a.cols, a.rows)
+			} else {
+				l, ce = m.attachAgent(ctx, client, s, a, a.cols, a.rows, offset)
 			}
-			s.connect.Unlock()
-		}
-		if l != nil {
-			defer l.ss.Close()
-		}
-		if a.kicked.Load() {
-			c.Close(closeKicked, "attached elsewhere")
-			return
+			if ce != nil {
+				release()
+			} else {
+				l.release = release
+			}
 		}
 		if ce != nil {
+			s.detach(a)
+			s.connect.Unlock()
 			progress.Step(ctx, "%s", ce.reason)
 			c.Close(ce.code, ce.reason)
 			return
 		}
-		if ctx.Err() != nil {
-			return
-		}
+	}
+	s.connect.Unlock()
+	defer s.detach(a)
+	if !a.view && !a.detached && !fresh {
+		s.resize(a, l, cols, rows)
 	}
 
 	go func() {
@@ -642,6 +741,9 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 				continue
 			}
 			if typ == websocket.MessageBinary {
+				if a.view {
+					continue
+				}
 				if _, err := l.in.Write(data); err != nil {
 					return
 				}
@@ -653,11 +755,21 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 			}
 			switch msg.Type {
 			case "resize":
-				if msg.Cols > 0 && msg.Rows > 0 && msg.Cols <= 65535 && msg.Rows <= 65535 {
-					l.resize(msg.Cols, msg.Rows)
+				if !a.view && msg.Cols > 0 && msg.Rows > 0 && msg.Cols <= 65535 && msg.Rows <= 65535 {
+					s.resize(a, l, msg.Cols, msg.Rows)
 				}
 			case "clear":
-				l.clear()
+				s.mu.Lock()
+				if s.att != a {
+					s.mu.Unlock()
+					continue
+				}
+				s.ring.Clear()
+				s.notifyViewers(outputFrame{websocket.MessageText, []byte(`{"type":"clear"}`)})
+				s.mu.Unlock()
+				if l.clear != nil {
+					l.clear()
+				}
 			case "pause":
 				a.paused.Store(true)
 			case "resume":
@@ -703,16 +815,19 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 	if a.offset >= 0 {
 		msg["offset"] = a.offset
 	}
+	if a.view {
+		msg["view"], msg["cols"], msg["rows"] = true, a.cols, a.rows
+	}
 	replayed, _ := json.Marshal(msg)
 	if c.Write(ctx, websocket.MessageText, replayed) != nil {
 		return
 	}
-	if a.alt && !a.detached && !a.resumed {
+	if a.alt && !a.detached && !a.resumed && !a.view {
 		// A full-screen app redraws on a size change; the replay alone may have lost its screen.
 		go func() {
-			l.resize(cols, max(1, rows-1))
+			s.resize(a, l, cols, max(1, rows-1))
 			time.Sleep(50 * time.Millisecond)
-			l.resize(cols, rows)
+			s.resize(a, l, cols, rows)
 		}()
 	}
 
@@ -729,7 +844,7 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 		}
 		select {
 		case b := <-a.ch:
-			if c.Write(ctx, websocket.MessageBinary, b) != nil {
+			if c.Write(ctx, b.typ, b.data) != nil {
 				return
 			}
 		case <-a.gone:
@@ -743,7 +858,8 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 				return
 			}
 			for len(a.ch) > 0 {
-				if c.Write(ctx, websocket.MessageBinary, <-a.ch) != nil {
+				b := <-a.ch
+				if c.Write(ctx, b.typ, b.data) != nil {
 					return
 				}
 			}
@@ -769,10 +885,12 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 			if c.Write(ctx, websocket.MessageText, msg) != nil {
 				return
 			}
-			if l.ack != nil {
-				l.ack()
-			}
-			m.forget(s)
+			l.finish.Do(func() {
+				if l.ack != nil {
+					l.ack()
+				}
+				m.forget(s)
+			})
 			c.Close(websocket.StatusNormalClosure, "exited")
 			return
 		case <-ctx.Done():

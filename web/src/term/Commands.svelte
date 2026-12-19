@@ -86,7 +86,7 @@
     } else if (event === 'C') {
       if (c && !c.output) {
         c.output = point(c.input?.mark)
-        if (!replay && c.input) remember(pane.hostId, text(c, false))
+        if (!replay && c.input && !termStatus[pane.key]?.viewOnly) remember(pane.hostId, text(c, false))
       }
       if (!replay) {
         started = performance.now()

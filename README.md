@@ -31,25 +31,58 @@ ssh-agent auth uses `SSH_AUTH_SOCK` (mount the socket into the container to use 
 - Search by name, address, port, user, group or tag. Star a host to pin it above the groups across browsers.
 - **Transfers** tracks uploads, downloads and copies or moves across workspaces in this window. You can close the originating pane. Keep the page open to finish, cancel or retry transfers; reloading or logging out clears the list. Check both folders if a move was interrupted after its destination appeared.
 
+## Viewing a session in another browser
+
+Open a terminal that’s active in another window to follow its live output in **View only** mode. You can scroll, search and copy without sending input or resizing the shell. **Take over** moves control to this window; the previous window keeps watching.
+
+When closing a pane, **Detach** leaves the shell running under **Detached sessions** in the sidebar. Plain shells expire 30 minutes after the last window detaches. **End session** stops the shell and its jobs for every window, even when chosen from a viewer.
+
+## Terminal shortcuts
+
+Press **Ctrl+Alt+W** to send **Ctrl+W** without closing the browser tab (for example, to search in nano). Change it in **Settings → Shortcuts → Send Ctrl+W**.
+
+To use **Ctrl+W**, **Ctrl+T** and **Ctrl+N** directly, choose **Enter fullscreen** in the toolbar or command palette, not the browser’s F11 shortcut. Jumpdeck requests those keys in browsers that support Keyboard Lock over HTTPS or localhost. If capture is unavailable, Jumpdeck warns you and the browser may still handle those shortcuts. Press **Esc** or choose **Exit fullscreen** to release them.
+
 ## History and snippets
 
 Press **Alt+Shift+H** in a terminal or choose **History and snippets** from its menu. Search by command or snippet name, filter by host, then use ↑/↓ and Enter to insert at the cursor without running. **Save as snippet** also works from a command’s gutter menu. Snippets are encrypted on the server and can be shared across hosts or limited to one. Use unquoted `{{service}}` in `journalctl -fu {{service}}` to fill in an argument before inserting.
 
 Jumpdeck remembers single-line commands from shell integration (Bash, Zsh and Fish) in this window until reload or logout. Start a line with a space to skip it. **Save history** opts this browser into saving future commands encrypted on the server (500 most recent across hosts). Commands can contain secrets. **Stop saving** leaves existing entries intact; **Clear history** removes them without changing your shell’s own history. Deleting a host removes its saved history and host-only snippets.
 
-## Tunnels with Docker Compose
+## Tunnels
 
-**Local (L)** and **SOCKS (D)** listen where Jumpdeck runs, not in your browser. With the default bridge network, a listener bound to `127.0.0.1` is reachable only inside the container. “Listening” means the socket is open, not that Docker published it or the destination is reachable.
+Open **Tunnels → + New tunnel**, select the SSH host and choose a kind. **Bind** is where your client connects. **Destination** is the service at the other end. Enter the address and port in separate fields. Click **Save**, then **Start**. “Listening” means the port is open, not that the destination is reachable.
 
-To use a SOCKS proxy on the Docker host, for example:
+These examples assume Jumpdeck runs directly on a machine. If you use Docker, apply the [Compose adjustments](#tunnels-with-docker-compose) below. Jumpdeck’s machine is not necessarily the device running your browser.
 
-1. Under `services.jumpdeck.ports` in `deploy/compose.yaml`, uncomment `- "127.0.0.1:1080:1080"`. Keep the web port. Recreate with `docker compose -f deploy/compose.yaml up -d` (ends plain shells).
-2. In Tunnels, create a D tunnel on the desired SSH host, bind `0.0.0.0` port `1080`, save and click **Start**.
-3. Point your SOCKS5 client on the Docker host at `127.0.0.1:1080`. For L, publish the chosen bind port the same way and enter the destination as seen by the SSH host.
+| Kind | Bind address : port | Destination host : port | Try it |
+|---|---|---|---|
+| **L · Local** — open a dashboard running on the SSH host | `127.0.0.1:13000` on Jumpdeck | `127.0.0.1:3000` on the SSH host | On Jumpdeck’s machine, open `http://127.0.0.1:13000`. |
+| **R · Remote** — let the SSH host reach a development server running beside Jumpdeck | `127.0.0.1:9000` on the SSH host | `127.0.0.1:3000` on Jumpdeck’s machine | On the SSH host, run `curl http://127.0.0.1:9000`. |
+| **D · Dynamic** — browse through the SSH host | `127.0.0.1:1080` on Jumpdeck | The SOCKS5 client chooses each destination | On Jumpdeck’s machine, run `curl --proxy socks5h://127.0.0.1:1080 https://example.com`. `socks5h` sends hostnames through SSH for lookup. |
 
-The first port is on the Docker host, the second is inside Jumpdeck. Keep the host binding on loopback. The listener has no authentication; other containers on the same network can reach it. Don't enable all interfaces on a host-networked or native installation unless you intend to expose the tunnel.
+### Tunnels with Docker Compose
 
-**Remote (R)** listens on the SSH host and needs no Docker port mapping. The destination is reached from Jumpdeck: `127.0.0.1` means the container itself. Use a Compose service name for another container on the same network.
+**L and D:** With the default bridge network, binding to `127.0.0.1` inside Jumpdeck makes the tunnel container-only. To use it from the Docker host:
+
+1. In `deploy/compose.yaml`, keep the web port and uncomment just the tunnel mappings you need under `services.jumpdeck.ports`:
+   ```yaml
+   ports:
+     - "127.0.0.1:8080:8080"    # Jumpdeck web UI
+     - "127.0.0.1:13000:13000"  # L: dashboard
+     - "127.0.0.1:1080:1080"    # D: SOCKS5
+   ```
+2. Run `docker compose -f deploy/compose.yaml up -d` from the repository root. Recreating Jumpdeck ends plain shells.
+3. In **Tunnels**, set **Bind address** to `0.0.0.0` and **Bind port** to `13000` for L or `1080` for D. Keep the L destination unchanged. Save and start the tunnel, then try the table’s URL or command **on the Docker host**.
+
+The first port is on the Docker host; the second must match the tunnel’s bind port. For example, `127.0.0.1:8081:13000` changes the dashboard URL to `http://127.0.0.1:8081`. Keep the host address on loopback. The tunnel itself has no authentication, and other containers on the same network can reach it. Don’t bind to `0.0.0.0` on a native or host-networked installation unless you intend to expose the tunnel.
+
+**R:** Keep the SSH-side bind at `127.0.0.1:9000`. No Docker port mapping is needed. The destination is reached from inside Jumpdeck, so `127.0.0.1` means the Jumpdeck container, not the Docker host.
+
+- **Another container:** For a Compose service named `app` on the same network, set **Destination host** to `app` and **Destination port** to `3000` (its container port).
+- **Docker host:** Use `host.docker.internal` and port `3000`. On Linux Docker Engine, add `extra_hosts: ["host.docker.internal:host-gateway"]` under `services.jumpdeck` and recreate the container. The app must accept connections from the bridge network; a Linux service bound only to `127.0.0.1` won’t work.
+
+In either case, run `curl http://127.0.0.1:9000` **on the SSH host**.
 
 ## Backup and restore
 

@@ -76,6 +76,9 @@
   let held: Uint8Array[] | null = null // output received before 'replayed'
   let rtt = 0 // key to confirmed remote echo, including the SSH leg
   let live = false
+  let viewing = $state(false)
+  let showViewHint = $state(false)
+  let viewHintTimer: ReturnType<typeof setTimeout> | undefined
   let pasting = false
   let selecting = false
   let busyNotice = false
@@ -95,14 +98,27 @@
   let cmdTitle = ''
 
   const send = (m: object) => ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify(m))
-  const ready = () => live && ws?.readyState === WebSocket.OPEN
+  const connected = () => live && ws?.readyState === WebSocket.OPEN
+  const ready = () => !viewing && connected()
   const sendBytes = (b: Uint8Array<ArrayBuffer>) => {
     for (let i = 0; i < b.length; i += 64 * 1024) ws!.send(b.length <= 65536 ? b : b.subarray(i, i + 65536))
   }
 
+  function setView(view: boolean) {
+    viewing = view
+    st().viewOnly = view
+    term.options.disableStdin = view
+    if (!view) {
+      term.element!.style.zoom = ''
+      clearTimeout(viewHintTimer)
+      showViewHint = false
+    }
+    ctrl = alt = false
+  }
+
   function status(connection: string, connected = false) {
     live = connected
-    st().ready = connected
+    st().ready = connected && !viewing
     st().connection = connection
     busyNotice = false
     if (!connected) {
@@ -122,7 +138,11 @@
   }
 
   function fitNow() {
-    if (el.clientWidth && el.clientHeight) fit.fit()
+    if (!el.clientWidth || !el.clientHeight) return
+    if (!viewing) return fit.fit()
+    // Keep the writer's grid intact, including its bottom row in a smaller pane.
+    const screen = overlay.parentElement!
+    term.element!.style.zoom = String(Math.min(1, (el.clientWidth - 6) / screen.offsetWidth, (el.clientHeight - 4) / screen.offsetHeight))
   }
 
   async function start() {
@@ -160,6 +180,7 @@
     pane.sessionId = undefined
     resume = undefined
     termStatus[pane.key] = {}
+    setView(false)
     attempts = rtt = 0
     start()
   }
@@ -201,22 +222,22 @@
 
   // A socket can look open long after its network is gone (sleep, Wi-Fi change): ask, and reconnect if no answer.
   function probe(wait: number) {
-    if (!ready() || probing) return
+    if (!connected() || probing) return
     const asked = performance.now()
     send({ type: 'ping' })
     probing = setTimeout(() => {
       probing = undefined
-      if (heard < asked && ready()) connect()
+      if (heard < asked && connected()) connect()
     }, wait)
   }
 
   function wake() {
     if (document.hidden || disposed) return
-    if (ready()) probe(3000)
+    if (connected()) probe(3000)
     else if (st().connection === 'Offline') connect()
   }
 
-  function connect(takeover = false, retryBusy = true) {
+  function connect(takeover = false) {
     if (disposed) return
     clearTimeout(timer)
     clearTimeout(probing)
@@ -232,13 +253,9 @@
     held = []
     fitNow()
     const from = resume && resume.id === pane.sessionId ? `&offset=${resume.offset}` : ''
-    const sock = (ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/sessions/${pane.sessionId}?cols=${term.cols}&rows=${term.rows}&owner=${owner}${from}${takeover ? '&takeover=1' : ''}`))
+    const mode = takeover ? '&takeover=1' : viewing ? '&view=1' : ''
+    const sock = (ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/sessions/${pane.sessionId}?cols=${term.cols}&rows=${term.rows}&owner=${owner}${from}${mode}`))
     sock.binaryType = 'arraybuffer'
-    sock.onopen = () => {
-      if (sock !== ws || disposed) return
-      // The URL carries the size from before the WebGL renderer fitted the terminal; a resize while connecting was dropped.
-      send({ type: 'resize', cols: term.cols, rows: term.rows })
-    }
     sock.onmessage = (e) => {
       if (sock !== ws || disposed || ended) return
       heard = performance.now()
@@ -246,7 +263,19 @@
         const m = JSON.parse(e.data)
         if (m.type === 'step') {
           notice = { msg: m.message, action: 'Detach', run: () => detachPane(pane.key) }
+        } else if (m.type === 'resize' && viewing) {
+          term.resize(m.cols, m.rows)
+        } else if (m.type === 'clear' && viewing) {
+          commands.reset()
+          term.clear()
         } else if (m.type === 'replayed' && held) {
+          setView(!!m.view)
+          if (viewing) term.resize(m.cols, m.rows)
+          else {
+            fitNow()
+            // The pane may have changed size while attaching.
+            send({ type: 'resize', cols: term.cols, rows: term.rows })
+          }
           // Resumed: only the missed output, which continues the screen as it is (scroll position, selection, folds).
           // Else RIS + history in one write: the old screen stays until the new one is fully parsed, no half-drawn frame.
           const lead = m.resumed ? 0 : 2
@@ -267,7 +296,7 @@
             replaying = false
             commands.replayed()
             if (sock !== ws || ended) return
-            status(m.truncated ? 'Earlier output expired' : 'Connected', true)
+            status(viewing ? 'View only' : m.truncated ? 'Earlier output expired' : 'Connected', true)
             notice = null
             if (m.truncated && visible) toast(`${paneLabel(pane)}: earlier output is no longer in scrollback`)
           })
@@ -301,10 +330,9 @@
         pane.sessionId = undefined
         notice = { msg: 'Session no longer exists', action: 'New session', run: restart }
       } else if (e.code === 4000) {
-        status('Elsewhere')
-        // A reload can race the previous page's disconnect. Retry once without taking ownership.
-        if (retryBusy && e.reason === 'already attached') timer = setTimeout(() => connect(false, false), 500)
-        notice = { msg: 'Attached in another window', action: 'Take over', run: () => connect(true) }
+        // Another browser took control. Keep following output, even across reconnects.
+        setView(true)
+        connect()
       } else {
         status('Offline')
         const delay = Math.min(10000, 1000 * 2 ** attempts++)
@@ -314,7 +342,17 @@
     }
   }
 
+  function hintTakeover() {
+    if (showViewHint) return
+    showViewHint = true
+    viewHintTimer = setTimeout(() => (showViewHint = false), 2500)
+  }
+
   function canSend() {
+    if (viewing) {
+      hintTakeover()
+      return false
+    }
     if (ready() && (!peers || peers.every((k) => terms.get(k)?.ready()))) return true
     if (!busyNotice) toast('Input not sent: terminal not connected')
     busyNotice = true
@@ -409,6 +447,7 @@
   }
 
   function insert(command: string) {
+    if (viewing) return 'Take over before inserting a command.'
     if (!ready() || !visible) return 'Reconnect this terminal before inserting a command.'
     if (peers) return 'Stop broadcasting before inserting a command.'
     term.scrollToBottom()
@@ -438,6 +477,7 @@
   }
 
   function clipboard() {
+    if (viewing) return hintTakeover()
     if (!navigator.clipboard?.readText) return toast('Use the browser paste shortcut or Shift + right click')
     const generation = gen, group = peers
     navigator.clipboard.readText().then((text) => {
@@ -561,7 +601,7 @@
       ...commands.menu(),
       '-',
       // Server copies go too, so a reload does not bring the text back. Full-screen apps have no scrollback.
-      { label: 'Clear scrollback', disabled: term.buffer.active.type !== 'normal', run: () => { commands.reset(); term.clear(); send({ type: 'clear' }) } },
+      { label: 'Clear scrollback', disabled: !ready() || term.buffer.active.type !== 'normal', run: () => { commands.reset(); term.clear(); send({ type: 'clear' }) } },
       { label: 'Split right', hint: hint('splitRight'), run: () => splitPane(pane.key, 'row') },
       { label: 'Split down', hint: hint('splitDown'), run: () => splitPane(pane.key, 'col') },
       '-',
@@ -585,16 +625,17 @@
         term.focus()
       } else if (ctrlC) return true
     } else if (action === 'paste') {
-      if ((e.code === 'KeyV' && (e.ctrlKey || e.metaKey) && !e.altKey) || (e.shiftKey && e.code === 'Insert')) return false
+      if (!viewing && ((e.code === 'KeyV' && (e.ctrlKey || e.metaKey) && !e.altKey) || (e.shiftKey && e.code === 'Insert'))) return false
       clipboard()
     } else if (action === 'find') find.open()
     else if (action === 'history') commands.history()
     else if (action === 'copyMode') find.selectMode()
     else if (action === 'prevPrompt' || action === 'nextPrompt') commands.jump(action === 'prevPrompt' ? -1 : 1)
     else if (action === 'prevFailed' || action === 'nextFailed') commands.jump(action === 'prevFailed' ? -1 : 1, true)
-    else if (e.key === 'Backspace' && (e.ctrlKey || ctrl) && !e.shiftKey && !e.altKey && !alt && !e.metaKey && term.buffer.active.type === 'normal') {
+    else if (action === 'sendCtrlW' || (e.key === 'Backspace' && (e.ctrlKey || ctrl) && !e.shiftKey && !e.altKey && !alt && !e.metaKey && term.buffer.active.type === 'normal')) {
       // xterm sends Ctrl+H (one character). Let the shell erase a word with Ctrl+W.
-      term.input('\x17')
+      if (viewing) hintTakeover()
+      else term.input('\x17')
     } else if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
       const r = el.getBoundingClientRect()
       context(r.left + 8, r.top + 8)
@@ -612,7 +653,7 @@
     term.registerLinkProvider(fileLinks(term, (y) => commands?.cwdAt(y), (e, path, line, column) => follow(e) && editAt(pane.key, path, line, column), link))
     term.loadAddon(new UnicodeGraphemesAddon())
     // OSC 52 may set the local clipboard but never read it: reads answer ''.
-    term.loadAddon(new ClipboardAddon(undefined, { readText: () => '', writeText: (_, t) => void (!replaying && t && copyText(t)) }))
+    term.loadAddon(new ClipboardAddon(undefined, { readText: () => '', writeText: (_, t) => void (!viewing && !replaying && t && copyText(t)) }))
     term.loadAddon(new ImageAddon())
     // tmux 3.5a crashes on sixel once DA1 advertises it (the image addon adds "4"): tmux sessions get a reply
     // without it, so tmux draws placeholders instead. Registered after the addon, so it runs first.
@@ -649,10 +690,14 @@
       if (!replaying && !visible) st().bell = true
     })
 
+    // xterm emits onKey for terminal keystrokes even when disableStdin suppresses onData.
+    term.onKey(({ domEvent }) => {
+      if (viewing && !domEvent.repeat) hintTakeover()
+    })
     term.onData(input)
     term.onBinary((d) => ready() && sendBytes(Uint8Array.from(d, (c) => c.charCodeAt(0))))
     term.onResize(({ cols, rows }) => {
-      send({ type: 'resize', cols, rows })
+      if (ready()) send({ type: 'resize', cols, rows })
       pred.reset()
       drawPred()
     })
@@ -674,7 +719,7 @@
       e.preventDefault()
       e.stopPropagation()
       if ('pointerType' in e && e.pointerType === 'touch') return
-      if (prefs.rightClickPaste && navigator.clipboard) clipboard()
+      if (!viewing && prefs.rightClickPaste && navigator.clipboard) clipboard()
       else context(e.clientX, e.clientY)
     }, true)
 
@@ -714,6 +759,7 @@
     })
     const ro = new ResizeObserver(fitNow)
     ro.observe(el)
+    ro.observe(overlay.parentElement!)
     mounted = true
     start()
 
@@ -722,6 +768,7 @@
       stopTouch()
       clearTimeout(timer)
       clearTimeout(predTimer)
+      clearTimeout(viewHintTimer)
       clearTimeout(probing)
       clearInterval(beat)
       window.removeEventListener('online', wake)
@@ -772,12 +819,13 @@
   function dragover(e: DragEvent) {
     if (!e.dataTransfer?.types.includes('Files')) return
     e.preventDefault()
-    e.dataTransfer.dropEffect = 'copy'
+    e.dataTransfer.dropEffect = viewing ? 'none' : 'copy'
   }
 
   function drop(e: DragEvent) {
     if (!e.dataTransfer?.types.includes('Files')) return
     e.preventDefault()
+    if (viewing) return
     const dir = termStatus[pane.key]?.cwd ?? '.'
     uploadFiles(pane.key, pane.hostId, false, dir, dropped(e.dataTransfer), undefined, true)
   }
@@ -787,7 +835,7 @@
 </script>
 
 <div class="term-wrap" class:sync={!!peers} style:background={theme.background} style:--pred-bg={theme.background} style:--pred-fg={theme.foreground}>
-  <div class="term" bind:this={el} role="region" aria-label="Terminal on {paneLabel(pane)}, drop files to upload" ondragover={dragover} ondrop={drop}></div>
+  <div class="term" class:viewing bind:this={el} role="region" aria-label="Terminal on {paneLabel(pane)}, {viewing ? 'view only' : 'drop files to upload'}" ondragover={dragover} ondrop={drop}></div>
   {#if mounted}
     <Commands bind:this={commands} {term} {pane} {searching} onstart={() => { pred.reset(); drawPred(); cmdStart = performance.now(); cmdTitle = '' }}
       onfinish={finished} {paste} {insert} />
@@ -806,6 +854,12 @@
         {notice.msg}
         <button onclick={notice.run}>{notice.action}</button>
       {/if}
+    </div>
+  {/if}
+  {#if viewing && !notice}
+    <div class="viewer" role="status">
+      <span>{showViewHint ? 'View only — take over to send input.' : 'View only'}</span>
+      <button class:primary={showViewHint} onclick={() => { connect(true); term.focus() }} title="Move keyboard and resize control to this window">Take over</button>
     </div>
   {/if}
   <div class="keys" role="toolbar" aria-label="Terminal keys">
@@ -828,10 +882,14 @@
 <style>
   .term-wrap { flex-direction: column; }
   .term { min-height: 0; }
+  .term.viewing { overflow: auto; }
+  .viewing :global(.xterm) { width: max-content; }
+  .viewer { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 3px 8px; border-top: 1px solid var(--line); background: var(--bg3); color: var(--muted); }
+  .viewer button { flex: none; padding: 3px 8px; }
   .sync::after { content: ''; position: absolute; inset: 0; box-shadow: inset 0 0 0 2px var(--orange); pointer-events: none; z-index: 9; }
   .keys { display: none; flex: none; gap: 4px; padding: 4px; overflow-x: auto; background: var(--bg3); border-top: 1px solid var(--line); }
   @media (pointer: coarse) {
-    .term-wrap:not(:has(:global(.selection))) .keys { display: flex; }
+    .term-wrap:not(:has(.viewing, :global(.selection))) .keys { display: flex; }
     .keys button { min-height: 40px; }
     .term-notice { bottom: 56px; }
   }
