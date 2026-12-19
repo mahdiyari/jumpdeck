@@ -27,7 +27,10 @@ const (
 	// A poll may outlast pollEvery (s.polling skips ticks meanwhile): a loaded host answering slowly still gets
 	// samples, and a fresh dial (sshpool dialTimeout 20s) fits.
 	pollTimeout = 30 * time.Second
-	ringLen     = 360 // 1 h
+	// The furthest apart two successful polls in a row can be; further means polls failed, either side slept, or
+	// the host rebooted, and the chart shows a gap instead of one rate averaged over all of it.
+	maxGap  = pollEvery + 2*pollTimeout
+	ringLen = 360 // 1 h
 )
 
 // Sample is one poll, or an average over a minute or 15 minutes in history. CPU is busy time (not idle or waiting for
@@ -63,7 +66,6 @@ type hostState struct {
 	nets        []Net
 	info        *Info
 	prev        raw
-	prevT       time.Time
 	polling     bool
 }
 
@@ -284,17 +286,19 @@ func (p *Poller) poll(ctx context.Context, id int64) {
 		return
 	}
 	s.status, s.err, s.reach, s.disks, s.info = "ok", "", "up", r.disks, &r.info
-	if !s.prevT.IsZero() && r.cpuTotal >= s.prev.cpuTotal {
-		dt := now.Sub(s.prevT).Seconds()
+	// The host's uptime times the counters: unlike Jumpdeck's monotonic clock it keeps counting while either machine
+	// sleeps, and SSH latency doesn't skew it.
+	if dt := r.up - s.prev.up; s.prev.up > 0 && dt > 0 && dt <= maxGap.Seconds() && r.cpuTotal >= s.prev.cpuTotal {
 		smp := Sample{T: now.UnixMilli(), MemTotal: r.memTotal, MemUsed: r.memTotal - min(r.memAvail, r.memTotal),
 			Load1: r.info.Load[0]}
 		if d := float64(r.cpuTotal - s.prev.cpuTotal); d > 0 {
-			smp.CPU = 100 * (1 - float64(r.cpuIdle-s.prev.cpuIdle)/d)
+			// Idle can step back when a CPU goes offline (/proc/stat switches it to another counter).
+			smp.CPU = 100 * (1 - float64(r.cpuIdle-min(s.prev.cpuIdle, r.cpuIdle))/d)
 			smp.IOWait = 100 * float64(r.cpuIOWait-min(s.prev.cpuIOWait, r.cpuIOWait)) / d
 			smp.Steal = 100 * float64(r.cpuSteal-min(s.prev.cpuSteal, r.cpuSteal)) / d
 		}
 		rate := func(cur, prev uint64) float64 { // counters reset when a device or interface comes back
-			if cur < prev || dt <= 0 {
+			if cur < prev {
 				return 0
 			}
 			return float64(cur-prev) / dt
@@ -313,7 +317,7 @@ func (p *Poller) poll(ctx context.Context, id int64) {
 		}
 		s.ring = append(s.ring, smp)
 	}
-	s.prev, s.prevT = r, now
+	s.prev = r
 }
 
 // RemoteError is a command that ran on the host and failed; Msg is its stderr.

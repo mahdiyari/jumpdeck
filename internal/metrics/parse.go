@@ -47,7 +47,8 @@ type raw struct {
 	cpuTotal, cpuIdle, cpuIOWait, cpuSteal uint64
 	memTotal, memAvail                     uint64
 	rx, tx                                 uint64
-	diskR, diskW                           uint64 // bytes
+	diskR, diskW                           uint64  // bytes
+	up                                     float64 // seconds since boot, suspend included
 	nets                                   map[string][2]uint64
 	disks                                  []Disk
 	info                                   Info
@@ -72,8 +73,8 @@ func parse(out string) (raw, error) {
 	var nics map[string]bool
 	if len(sec) >= 11 {
 		if f := strings.Fields(sec[5]); len(f) > 0 {
-			up, _ := strconv.ParseFloat(f[0], 64)
-			r.info.Uptime = int64(up)
+			r.up, _ = strconv.ParseFloat(f[0], 64)
+			r.info.Uptime = int64(r.up)
 		}
 		r.info.Kernel = strings.TrimSpace(sec[6])
 		for _, line := range strings.Split(sec[7], "\n") {
