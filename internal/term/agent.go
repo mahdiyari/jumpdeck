@@ -133,8 +133,9 @@ func (a *agentInput) Write(p []byte) (int, error) {
 func (a *agentInput) resize(cols, rows int) { a.frame(termio.Resize, termio.Size(cols, rows)) }
 
 // attachAgent runs an agent client channel for the attachment. It reads the agent's replay, then pipes the live
-// output into a.ch. The first attach starts the session (s.launch).
-func (m *Manager) attachAgent(ctx context.Context, client *ssh.Client, s *Session, a *attachment, cols, rows int) (*live, *closeErr) {
+// output into a.ch. The first attach starts the session (s.launch). offset: how far the client has the output,
+// -1 for nothing; only offsets an agent reported are sent, so older agents never see the 'r' Hello.
+func (m *Manager) attachAgent(ctx context.Context, client *ssh.Client, s *Session, a *attachment, cols, rows int, offset int64) (*live, *closeErr) {
 	s.mu.Lock()
 	launch := s.launch
 	s.mu.Unlock()
@@ -162,7 +163,12 @@ func (m *Manager) attachAgent(ctx context.Context, client *ssh.Client, s *Sessio
 	}
 	in := &agentInput{w: stdin}
 	if err == nil {
-		err = in.frame(termio.Hello, append([]byte{'a'}, termio.Size(cols, rows)...))
+		hello := append([]byte{'a'}, termio.Size(cols, rows)...)
+		if offset >= 0 && launch == "" {
+			hello[0] = 'r'
+			hello = binary.BigEndian.AppendUint64(hello, uint64(offset))
+		}
+		err = in.frame(termio.Hello, hello)
 	}
 	if err != nil {
 		ss.Close()
@@ -195,7 +201,7 @@ func (m *Manager) attachAgent(ctx context.Context, client *ssh.Client, s *Sessio
 			return nil, unreachable(fmt.Errorf("agent stopped before replay: %w", err))
 		}
 		if typ == termio.Output {
-			if len(a.replay)+len(p) > termio.Scrollback+1024 {
+			if len(a.replay)+len(p) > termio.Scrollback+termio.AltScrollback+1024 {
 				stop()
 				ss.Close()
 				return nil, unreachable(errors.New("agent replay exceeds the scrollback limit"))
@@ -204,7 +210,10 @@ func (m *Manager) attachAgent(ctx context.Context, client *ssh.Client, s *Sessio
 		} else if typ == termio.Replay && len(p) == 1 {
 			a.truncated = p[0]&termio.Truncated != 0
 			a.detached = p[0]&termio.Detached != 0
+			a.resumed = p[0]&termio.Resumed != 0
 			ack = func() { in.frame(termio.Ack, nil) }
+		} else if typ == termio.Offset && len(p) == 8 {
+			a.offset = int64(binary.BigEndian.Uint64(p))
 		} else if typ == termio.Ready {
 			a.alt = len(p) > 0 && p[0] == 1
 			break

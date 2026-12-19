@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use crate::frame::{self, ACK, DETACHED, EXIT, HELLO, INPUT, OUTPUT, READY, REPLAY, RESIZE, TRUNCATED};
+use crate::frame::{self, ACK, DETACHED, EXIT, HELLO, INPUT, OFFSET, OUTPUT, READY, REPLAY, RESIZE, RESUMED, TRUNCATED};
 use crate::pty;
 use crate::replay::Ring;
 
@@ -188,9 +188,10 @@ fn serve(s: &Session, conn: UnixStream, id: u64) {
     let Ok(reader) = conn.try_clone() else { return };
     let mut reader = BufReader::new(reader);
     let hello = match frame::read(&mut reader) {
-        Ok((HELLO, p)) if p.len() == 5 => p,
+        Ok((HELLO, p)) if p.len() == 5 || (p.len() == 13 && p[0] == b'r') => p,
         _ => return, // e.g. `ls` checking that the socket is alive
     };
+    let since = hello.get(5..13).and_then(|b| b.try_into().ok()).map(u64::from_be_bytes);
     let _ = conn.set_read_timeout(None);
     if hello[0] == b'k' {
         let _ = s.finished.send(());
@@ -211,13 +212,18 @@ fn serve(s: &Session, conn: UnixStream, id: u64) {
 
     let Ok(handle) = conn.try_clone() else { return };
     let (tx, rx) = mpsc::sync_channel(16);
-    let (replay, alt, flags, pty) = {
+    let (replay, alt, flags, offset, pty) = {
         let mut st = s.state.lock().unwrap();
-        if let (Some(pty), Some((cols, rows))) = (&st.pty, frame::parse_size(&hello[1..])) {
+        if let (Some(pty), Some((cols, rows))) = (&st.pty, frame::parse_size(&hello[1..5])) {
             pty::resize(pty, cols, rows);
         }
-        let (replay, alt, truncated) = st.ring.replay();
-        let mut flags = if truncated { TRUNCATED } else { 0 };
+        let (replay, alt, mut flags) = match since.and_then(|o| st.ring.since(o)) {
+            Some(delta) => (delta, st.ring.alt(), RESUMED),
+            None => {
+                let (replay, alt, truncated) = st.ring.replay();
+                (replay, alt, if truncated { TRUNCATED } else { 0 })
+            }
+        };
         if let Some(code) = st.exit {
             flags |= DETACHED;
             let _ = tx.send((EXIT, code.to_be_bytes().to_vec()));
@@ -225,13 +231,14 @@ fn serve(s: &Session, conn: UnixStream, id: u64) {
         if let Some(old) = st.cur.replace(Client { id, tx, conn: handle }) {
             let _ = old.conn.shutdown(Shutdown::Both);
         }
-        (replay, alt, flags, st.pty.clone())
+        (replay, alt, flags, st.ring.offset(), st.pty.clone())
     };
     thread::scope(|sc| {
         sc.spawn(|| read_input(s, reader, id, pty.as_deref()));
         let w = &conn;
         let ok = frame::write(w, REPLAY, &[flags]).is_ok()
             && replay.chunks(32 << 10).all(|c| frame::write(w, OUTPUT, c).is_ok())
+            && frame::write(w, OFFSET, &offset.to_be_bytes()).is_ok()
             && frame::write(w, READY, &[u8::from(alt)]).is_ok();
         if ok {
             while let Ok((typ, p)) = rx.recv() {

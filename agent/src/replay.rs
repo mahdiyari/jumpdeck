@@ -4,44 +4,153 @@
 use std::io::Write;
 
 const SCROLLBACK: usize = 1 << 20;
+/// What is kept of a running full-screen app's output.
+const ALT_SCROLLBACK: usize = 256 << 10;
+/// How much of the newest output is kept for a reconnecting client to resume from.
+const RECENT: usize = 256 << 10;
 
-/// A fixed-size scrollback buffer that grows lazily up to SCROLLBACK bytes.
+/// What a reattaching client sees again. Output on the alternate screen (full-screen apps) is kept apart and
+/// dropped once the app leaves it, so a long-running top or vim never pushes the shell history out.
 #[derive(Default)]
 pub struct Ring {
-    buf: Vec<u8>,
-    pos: usize,     // next write position once full
-    wrapped: bool,  // old output was overwritten
-    head: Modes,    // state immediately before the oldest byte
+    main: Buffer,
+    alt: Buffer,  // output since the alternate screen was entered
+    live: Modes,  // state after the last byte written
+    entry: Modes, // state when the alternate screen was entered
+    recent: Recent,
 }
 
 impl Ring {
     pub fn write(&mut self, mut p: &[u8]) {
-        if p.len() >= SCROLLBACK {
-            self.head.feed(&self.buf[self.pos..]);
-            self.head.feed(&self.buf[..self.pos]);
-            self.head.feed(&p[..p.len() - SCROLLBACK]);
-            self.wrapped = !self.buf.is_empty() || p.len() > SCROLLBACK;
+        self.recent.write(p);
+        while !p.is_empty() {
+            let alt = self.live.alt;
+            let n = self.live.feed_screen(p);
+            if alt {
+                self.alt.write(&p[..n], ALT_SCROLLBACK);
+            } else {
+                self.main.write(&p[..n], SCROLLBACK);
+            }
+            if self.live.alt != alt {
+                if !alt {
+                    self.entry = self.live;
+                    self.alt = Buffer { head: self.live, ..Buffer::default() };
+                } else if p[n - 1] == b'c' {
+                    // RIS: the reset also clears the normal screen and its scrollback
+                    self.main.write(b"\x1bc", SCROLLBACK);
+                    self.alt = Buffer::default();
+                } else {
+                    let mut out = Vec::new();
+                    self.entry.diff(&mut out, &self.live);
+                    self.main.write(&out, SCROLLBACK);
+                    self.alt = Buffer::default();
+                }
+            }
+            p = &p[n..];
+        }
+    }
+
+    /// The position in the output just past the newest byte: what a client has once it got everything.
+    pub fn offset(&self) -> u64 {
+        self.recent.end
+    }
+
+    pub fn alt(&self) -> bool {
+        self.live.alt
+    }
+
+    /// The output after `offset`, which a client that has everything up to it can resume from. None when some
+    /// of it is no longer kept.
+    pub fn since(&self, offset: u64) -> Option<Vec<u8>> {
+        let t = &self.recent;
+        let n = usize::try_from(t.end.checked_sub(offset)?).ok().filter(|&n| n <= t.buf.len())?;
+        let (a, b) = (&t.buf[t.pos..], &t.buf[..t.pos]);
+        if n <= b.len() {
+            return Some(b[b.len() - n..].to_vec());
+        }
+        let mut out = Vec::with_capacity(n);
+        out.extend_from_slice(&a[a.len() - (n - b.len())..]);
+        out.extend_from_slice(b);
+        Some(out)
+    }
+
+    /// History, alternate screen active, and whether shell history was lost.
+    pub fn replay(&self) -> (Vec<u8>, bool, bool) {
+        let mut out = Vec::with_capacity(self.main.buf.len() + self.alt.buf.len() + 256);
+        let modes = self.main.replay(&mut out, &Modes::default());
+        if self.live.alt {
+            self.alt.replay(&mut out, &modes);
+        }
+        (out, self.live.alt, self.main.wrapped)
+    }
+}
+
+/// The newest output, up to RECENT bytes, as a ring that grows lazily.
+#[derive(Default)]
+struct Recent {
+    buf: Vec<u8>,
+    pos: usize, // next write position once full
+    end: u64,   // offset just past the newest byte
+}
+
+impl Recent {
+    fn write(&mut self, mut p: &[u8]) {
+        self.end += p.len() as u64;
+        if p.len() >= RECENT {
             self.buf.clear();
-            self.buf.extend_from_slice(&p[p.len() - SCROLLBACK..]);
+            self.buf.extend_from_slice(&p[p.len() - RECENT..]);
             self.pos = 0;
             return;
         }
-        let n = (SCROLLBACK - self.buf.len()).min(p.len());
+        let n = (RECENT - self.buf.len()).min(p.len());
         self.buf.extend_from_slice(&p[..n]);
         p = &p[n..];
         while !p.is_empty() {
-            let n = (SCROLLBACK - self.pos).min(p.len());
+            let n = (RECENT - self.pos).min(p.len());
+            self.buf[self.pos..self.pos + n].copy_from_slice(&p[..n]);
+            p = &p[n..];
+            self.pos = (self.pos + n) % RECENT;
+        }
+    }
+}
+
+/// A fixed-size buffer that grows lazily up to its size.
+#[derive(Default)]
+struct Buffer {
+    buf: Vec<u8>,
+    pos: usize,    // next write position once full
+    wrapped: bool, // old output was overwritten
+    head: Modes,   // state immediately before the oldest byte
+}
+
+impl Buffer {
+    fn write(&mut self, mut p: &[u8], size: usize) {
+        if p.len() >= size {
+            self.head.feed(&self.buf[self.pos..]);
+            self.head.feed(&self.buf[..self.pos]);
+            self.head.feed(&p[..p.len() - size]);
+            self.wrapped = !self.buf.is_empty() || p.len() > size;
+            self.buf.clear();
+            self.buf.extend_from_slice(&p[p.len() - size..]);
+            self.pos = 0;
+            return;
+        }
+        let n = (size - self.buf.len()).min(p.len());
+        self.buf.extend_from_slice(&p[..n]);
+        p = &p[n..];
+        while !p.is_empty() {
+            let n = (size - self.pos).min(p.len());
             self.head.feed(&self.buf[self.pos..self.pos + n]);
             self.buf[self.pos..self.pos + n].copy_from_slice(&p[..n]);
             p = &p[n..];
-            self.pos = (self.pos + n) % SCROLLBACK;
+            self.pos = (self.pos + n) % size;
             self.wrapped = true;
         }
     }
 
-    /// History, alternate screen active, and whether history was lost. Restore modes before replay:
-    /// appending escapes could interrupt a split UTF-8 or control sequence.
-    pub fn replay(&self) -> (Vec<u8>, bool, bool) {
+    /// Appends the buffer for a terminal in state `from` and returns the state after it. Modes are restored
+    /// before the bytes: appending escapes could interrupt a split UTF-8 or control sequence.
+    fn replay(&self, out: &mut Vec<u8>, from: &Modes) -> Modes {
         let mut modes = self.head;
         let (mut a, mut b) = (&self.buf[self.pos..], &self.buf[..self.pos]);
         if self.wrapped {
@@ -55,15 +164,12 @@ impl Ring {
                 (a, b) = (b, &[]);
             }
         }
-        let mut out = Vec::with_capacity(a.len() + b.len() + 128);
-        if self.wrapped {
-            modes.restore(&mut out);
-        }
+        from.diff(out, &modes);
         out.extend_from_slice(a);
         out.extend_from_slice(b);
         modes.feed(a);
         modes.feed(b);
-        (out, modes.alt, self.wrapped)
+        modes
     }
 }
 
@@ -85,8 +191,16 @@ struct Modes {
 }
 
 impl Modes {
-    fn feed(&mut self, p: &[u8]) {
-        for &b in p {
+    fn feed(&mut self, mut p: &[u8]) {
+        while !p.is_empty() {
+            p = &p[self.feed_screen(p)..];
+        }
+    }
+
+    /// Follows `p` up to and including a byte that switches screens; returns how many bytes it took.
+    fn feed_screen(&mut self, p: &[u8]) -> usize {
+        let alt = self.alt;
+        for (i, &b) in p.iter().enumerate() {
             match self.state {
                 0 if b == 0x1b => self.state = 1,
                 0 => {}
@@ -125,7 +239,11 @@ impl Modes {
                     _ => {}
                 },
             }
+            if self.alt != alt {
+                return i + 1;
+            }
         }
+        p.len()
     }
 
     fn apply(&mut self, on: bool) {
@@ -143,19 +261,27 @@ impl Modes {
         }
     }
 
-    fn restore(&self, out: &mut Vec<u8>) {
+    /// Appends what switches a terminal from these modes to `to`. The screen switch goes last.
+    fn diff(&self, out: &mut Vec<u8>, to: &Modes) {
+        let mut set = |m: u32, on: bool| {
+            let _ = write!(out, "\x1b[?{m}{}", if on { 'h' } else { 'l' });
+        };
         for (i, &(m, def)) in DEC_MODES.iter().enumerate() {
-            if self.flip[i] {
-                let _ = write!(out, "\x1b[?{m}{}", if def { 'l' } else { 'h' });
+            if self.flip[i] != to.flip[i] {
+                set(m, to.flip[i] != def);
             }
         }
-        for m in [self.mouse, self.encoding] {
-            if m != 0 {
-                let _ = write!(out, "\x1b[?{m}h");
+        for (old, new) in [(self.mouse, to.mouse), (self.encoding, to.encoding)] {
+            if old != new {
+                if new != 0 {
+                    set(new, true); // replaces the old one
+                } else {
+                    set(old, false);
+                }
             }
         }
-        if self.alt {
-            out.extend_from_slice(b"\x1b[?1049h");
+        if self.alt != to.alt {
+            set(1049, to.alt);
         }
     }
 }

@@ -105,11 +105,14 @@ type attachment struct {
 	kicked atomic.Bool
 	paused atomic.Bool
 	wake   chan struct{}
+	owner  string // the browser terminal that made it
 
 	replay    []byte
 	alt       bool
 	truncated bool
-	detached  bool // shell exited before this attachment
+	detached  bool  // shell exited before this attachment
+	resumed   bool  // replay continues the client's output from its offset
+	offset    int64 // just past the replay; -1 unknown (tmux, older agents)
 }
 
 func (a *attachment) end() { a.once.Do(func() { close(a.gone) }) }
@@ -358,21 +361,28 @@ func (m *Manager) janitor() {
 	}
 }
 
-// Claim the session and snapshot plain output under the pump's lock: no gaps or duplicates.
-func (s *Session) attach(takeover bool) *attachment {
+// Claim the session and snapshot plain output under the pump's lock: no gaps or duplicates. A browser terminal
+// may replace its own attachment (it reconnects after its socket died unnoticed); others need takeover.
+// offset: how far the client has the output, -1 for nothing.
+func (s *Session) attach(takeover bool, owner string, offset int64) *attachment {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if old := s.att; old != nil {
-		if !takeover {
+		if !takeover && (owner == "" || owner != old.owner) {
 			return nil
 		}
 		old.kicked.Store(true)
 		old.end()
 	}
-	a := &attachment{ch: make(chan []byte, 16), gone: make(chan struct{}), wake: make(chan struct{}, 1)}
+	a := &attachment{ch: make(chan []byte, 16), gone: make(chan struct{}), wake: make(chan struct{}, 1), owner: owner, offset: -1}
 	s.att = a
 	if s.Kind == kindPlain {
-		a.replay, a.alt, a.truncated = s.ring.Replay()
+		a.offset = s.ring.Offset()
+		if out, ok := s.ring.Since(offset); ok {
+			a.replay, a.resumed = out, true
+		} else {
+			a.replay, a.alt, a.truncated = s.ring.Replay()
+		}
 		select {
 		case <-s.done:
 			a.detached = true
@@ -525,7 +535,11 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 	if cols <= 0 || rows <= 0 || cols > 65535 || rows > 65535 {
 		cols, rows = 80, 24
 	}
-	a := s.attach(query.Get("takeover") == "1")
+	offset, err := strconv.ParseInt(query.Get("offset"), 10, 64)
+	if err != nil || offset < 0 {
+		offset = -1
+	}
+	a := s.attach(query.Get("takeover") == "1", query.Get("owner"), offset)
 	if a == nil {
 		c.Close(closeKicked, "already attached")
 		return
@@ -557,7 +571,7 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 				if s.Kind == kindTmux {
 					l, ce = m.attachTmux(ctx, client, s, a, cols, rows)
 				} else {
-					l, ce = m.attachAgent(ctx, client, s, a, cols, rows)
+					l, ce = m.attachAgent(ctx, client, s, a, cols, rows, offset)
 				}
 			}
 			s.connect.Unlock()
@@ -645,11 +659,15 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 		a.replay = a.replay[n:]
 	}
 	a.replay = nil
-	replayed, _ := json.Marshal(map[string]any{"type": "replayed", "kind": s.Kind, "truncated": a.truncated})
+	msg := map[string]any{"type": "replayed", "kind": s.Kind, "truncated": a.truncated, "resumed": a.resumed}
+	if a.offset >= 0 {
+		msg["offset"] = a.offset
+	}
+	replayed, _ := json.Marshal(msg)
 	if c.Write(ctx, websocket.MessageText, replayed) != nil {
 		return
 	}
-	if a.alt && !a.detached {
+	if a.alt && !a.detached && !a.resumed {
 		// A full-screen app redraws on a size change; the replay alone may have lost its screen.
 		go func() {
 			l.resize(cols, max(1, rows-1))

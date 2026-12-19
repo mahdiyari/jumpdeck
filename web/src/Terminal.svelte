@@ -2,6 +2,7 @@
   // Keep renderers stable: evicting on each tab switch stalls the GPU and Chrome drops contexts before GC.
   // WebKit can create a WebGL2 context but drop glyphs from xterm's atlas. Use its DOM renderer there.
   const webkit = /AppleWebKit\//.test(navigator.userAgent) && !/Chrome\//.test(navigator.userAgent)
+  const mac = /Mac|iPhone|iPad/.test(navigator.userAgent)
   const GL_MAX = webkit ? 0 : 12
   let glLive = 0
 </script>
@@ -27,6 +28,7 @@
   import { chime, copyText, fontStack, NERD_SYMBOLS } from './util'
   import { Predictor, type Screen } from './term/predict'
   import { terms } from './term/registry'
+  import { fileLinks } from './term/fileLinks'
 
   let {
     pane = $bindable(),
@@ -77,6 +79,11 @@
   let busyNotice = false
   let replaying = false
   let tmux = false // tmux-backed, as reported when this pane created the session
+  // Lets a reconnect replace this terminal's own attachment when its old socket died unnoticed.
+  const owner = Math.random().toString(36).slice(2)
+  let resume: { id: string; offset: number } | undefined // how far this terminal has its session's output
+  let heard = 0 // when the socket last delivered anything
+  let probing: ReturnType<typeof setTimeout> | undefined
 
   const pred = new Predictor()
   let overlay: HTMLDivElement
@@ -149,6 +156,7 @@
     if (disposed) return
     pane.cwd = st().cwd ?? pane.cwd
     pane.sessionId = undefined
+    resume = undefined
     termStatus[pane.key] = {}
     attempts = rtt = 0
     start()
@@ -189,9 +197,28 @@
     })
   }
 
+  // A socket can look open long after its network is gone (sleep, Wi-Fi change): ask, and reconnect if no answer.
+  function probe(wait: number) {
+    if (!ready() || probing) return
+    const asked = performance.now()
+    send({ type: 'ping' })
+    probing = setTimeout(() => {
+      probing = undefined
+      if (heard < asked && ready()) connect()
+    }, wait)
+  }
+
+  function wake() {
+    if (document.hidden || disposed) return
+    if (ready()) probe(3000)
+    else if (st().connection === 'Offline') connect()
+  }
+
   function connect(takeover = false, retryBusy = true) {
     if (disposed) return
     clearTimeout(timer)
+    clearTimeout(probing)
+    probing = undefined
     const old = ws
     ws = null
     old?.close()
@@ -202,7 +229,8 @@
     paused = false
     held = []
     fitNow()
-    const sock = (ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/sessions/${pane.sessionId}?cols=${term.cols}&rows=${term.rows}${takeover ? '&takeover=1' : ''}`))
+    const from = resume && resume.id === pane.sessionId ? `&offset=${resume.offset}` : ''
+    const sock = (ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/sessions/${pane.sessionId}?cols=${term.cols}&rows=${term.rows}&owner=${owner}${from}${takeover ? '&takeover=1' : ''}`))
     sock.binaryType = 'arraybuffer'
     sock.onopen = () => {
       if (sock !== ws || disposed) return
@@ -211,22 +239,28 @@
     }
     sock.onmessage = (e) => {
       if (sock !== ws || disposed || ended) return
+      heard = performance.now()
       if (typeof e.data === 'string') {
         const m = JSON.parse(e.data)
         if (m.type === 'step') {
           notice = { msg: m.message, action: 'Detach', run: () => detachPane(pane.key) }
         } else if (m.type === 'replayed' && held) {
-          // RIS + history in one write: the old screen stays until the new one is fully parsed, no half-drawn frame.
-          const buf = new Uint8Array(held.reduce((n, d) => n + d.length, 2))
-          buf.set([0x1b, 0x63])
-          held.reduce((o, d) => (buf.set(d, o), o + d.length), 2)
+          // Resumed: only the missed output, which continues the screen as it is (scroll position, selection, folds).
+          // Else RIS + history in one write: the old screen stays until the new one is fully parsed, no half-drawn frame.
+          const lead = m.resumed ? 0 : 2
+          const buf = new Uint8Array(held.reduce((n, d) => n + d.length, lead))
+          if (lead) buf.set([0x1b, 0x63])
+          held.reduce((o, d) => (buf.set(d, o), o + d.length), lead)
           held = null
           attempts = 0
+          resume = m.offset === undefined ? undefined : { id: pane.sessionId!, offset: m.offset }
           st().kind = m.kind ?? ui.sessions.find((s) => s.id === pane.sessionId)?.kind
           tmux = st().kind === 'tmux'
           replaying = true
-          commands.reset(true)
-          cmdStart = 0
+          if (!m.resumed) {
+            commands.reset(true)
+            cmdStart = 0
+          }
           output(buf, g, () => {
             replaying = false
             commands.replayed()
@@ -238,6 +272,7 @@
         } else if (m.type === 'exit') {
           ended = true
           ws = null
+          resume = undefined
           status('Ended')
           ui.sessions = ui.sessions.filter((s) => s.id !== pane.sessionId)
           pane.sessionId = undefined
@@ -249,6 +284,7 @@
       }
       const d = new Uint8Array(e.data)
       if (held) return void held.push(d)
+      if (resume) resume.offset += d.length
       if (!visible && !termStatus[pane.key]?.activity) st().activity = true
       output(d, g)
     }
@@ -257,6 +293,7 @@
       ws = null
       held = null
       if (e.code === 4404) {
+        resume = undefined
         status('Ended')
         ui.sessions = ui.sessions.filter((s) => s.id !== pane.sessionId)
         pane.sessionId = undefined
@@ -298,6 +335,8 @@
     }
     const b = enc.encode(d)
     sendBytes(b)
+    // Typing after a quiet spell (back from sleep, say): make sure the keys are going somewhere.
+    if (typed && performance.now() - heard > 5000) probe(3000)
     if (typed && peers) for (const k of peers) if (k !== pane.key) terms.get(k)!.send(b)
   }
 
@@ -491,6 +530,18 @@
     return stop
   }
 
+  // Links open on Ctrl+click (⌘+click on macOS) or a tap after the key row's Ctrl: a plain click only focuses.
+  function follow(e: MouseEvent) {
+    if (!(mac ? e.metaKey : e.ctrlKey) && !ctrl) return false
+    ctrl = false
+    return true
+  }
+  function tip(text = '') {
+    el.title = text ? `${text}\n${mac ? '⌘' : 'Ctrl'}+click to open` : ''
+  }
+  const link = { hover: (_: MouseEvent, text: string) => tip(text), leave: () => tip() }
+  const openUrl = (e: MouseEvent, uri: string) => follow(e) && window.open(uri, '_blank', 'noopener')
+
   function context(x: number, y: number) {
     menu = { x, y, items: [
       { label: 'Copy', hint: hint('copy'), disabled: !term.hasSelection(), run: () => copyText(term.getSelection()) },
@@ -534,10 +585,12 @@
   }
 
   onMount(() => {
-    term = new Terminal({ allowProposedApi: true, ...opts() })
+    // OSC 8 links show their target on hover; xterm's default would ask with confirm().
+    term = new Terminal({ allowProposedApi: true, linkHandler: { activate: openUrl, ...link }, ...opts() })
     fit = new FitAddon()
     term.loadAddon(fit)
-    term.loadAddon(new WebLinksAddon())
+    term.loadAddon(new WebLinksAddon(openUrl, link))
+    term.registerLinkProvider(fileLinks(term, (y) => commands?.cwdAt(y), (e, path, line, column) => follow(e) && editAt(pane.key, path, line, column), link))
     term.loadAddon(new UnicodeGraphemesAddon())
     // OSC 52 may set the local clipboard but never read it: reads answer ''.
     term.loadAddon(new ClipboardAddon(undefined, { readText: () => '', writeText: (_, t) => void (!replaying && t && copyText(t)) }))
@@ -628,8 +681,13 @@
         term.focus()
       }),
     )
-    const onVisibility = () => !document.hidden && visible && seen()
+    const onVisibility = () => {
+      if (!document.hidden && visible) seen()
+      wake()
+    }
     document.addEventListener('visibilitychange', onVisibility)
+    window.addEventListener('online', wake)
+    const beat = setInterval(() => performance.now() - heard > 10000 && probe(5000), 10000)
 
     terms.set(pane.key, {
       term, ready, send: sendBytes, paste: pasteHere, restart: restartLive,
@@ -645,6 +703,9 @@
       stopTouch()
       clearTimeout(timer)
       clearTimeout(predTimer)
+      clearTimeout(probing)
+      clearInterval(beat)
+      window.removeEventListener('online', wake)
       window.removeEventListener('pointerup', release)
       window.removeEventListener('pointercancel', release)
       window.removeEventListener('blur', release)
@@ -721,7 +782,7 @@
   <div class="term" bind:this={el} role="region" aria-label="Terminal on {paneLabel(pane)}, drop files to upload" ondragover={dragover} ondrop={drop}></div>
   {#if mounted}
     <Commands bind:this={commands} {term} {pane} {searching} onstart={() => { pred.reset(); drawPred(); cmdStart = performance.now(); cmdTitle = '' }}
-      onfinish={finished} {paste} openFile={(path, line, column) => editAt(pane.key, path, line, column)} />
+      onfinish={finished} {paste} />
     <Find bind:this={find} bind:showing={searching} {term} {pane} lastRange={() => commands.lastRange()} {visible} {focused} />
   {/if}
   {#if menu}

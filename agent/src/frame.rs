@@ -3,7 +3,9 @@
 
 use std::io::{self, Read, Write};
 
-pub const HELLO: u8 = 1; // client, first frame: b'a' attach or b'k' kill, then a size
+/// Client, first frame: b'a' attach or b'k' kill, then a size; or b'r' attach, a size and the u64 offset the
+/// client has output up to, to get only what follows (see RESUMED).
+pub const HELLO: u8 = 1;
 pub const INPUT: u8 = 2; // client: keyboard input
 pub const RESIZE: u8 = 3; // client: a size
 pub const OUTPUT: u8 = 4; // agent: terminal output
@@ -11,9 +13,11 @@ pub const READY: u8 = 5; // agent: replay sent; one byte, 1 if the alternate scr
 pub const EXIT: u8 = 6; // agent: the shell's exit status, i32
 pub const REPLAY: u8 = 7; // agent, before READY: replay flags and support for ACK
 pub const ACK: u8 = 8; // client: exit delivered, discard the retained session
+pub const OFFSET: u8 = 9; // agent, before READY: u64 offset just past the replay, for a later b'r' HELLO
 
 pub const TRUNCATED: u8 = 1;
 pub const DETACHED: u8 = 2;
+pub const RESUMED: u8 = 4; // the replay continues from the b'r' HELLO's offset; else it is the whole history
 
 /// Bounds a payload, so a corrupt stream cannot make the reader allocate without limit.
 const MAX: usize = 1 << 20;

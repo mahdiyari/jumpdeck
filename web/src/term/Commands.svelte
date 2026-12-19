@@ -6,17 +6,15 @@
   import { copyText } from '../util'
   import Menu, { type MenuItem } from '../Menu.svelte'
   import Icon from '../Icon.svelte'
-  import { fileLinks } from './fileLinks'
   import { hint } from './shortcuts'
 
-  let { term, pane, searching, onstart, onfinish, paste, openFile }: {
+  let { term, pane, searching, onstart, onfinish, paste }: {
     term: Terminal
     pane: Pane
     searching: boolean
     onstart: () => void
     onfinish: (code: number) => void
     paste: (text: string) => void
-    openFile: (path: string, line: number, column: number) => void
   } = $props()
 
   type Point = { mark: IMarker; x: number }
@@ -106,6 +104,11 @@
     const end = to.mark.line - (to.x ? 0 : 1)
     if (end < start || (start === to.mark.line && from.x >= to.x)) return
     return { start, end }
+  }
+
+  // The directory a command on row y ran in: relative paths in its output resolve against it.
+  export function cwdAt(y: number) {
+    return commands.findLast((c) => c.prompt.line >= 0 && c.prompt.line <= y)?.cwd ?? cwd()
   }
 
   export function lastRange() {
@@ -300,11 +303,9 @@
     }
     const ro = new ResizeObserver(measure)
     ro.observe(screen)
-    const links = fileLinks(term, (y) => commands.findLast((c) => c.prompt.line >= 0 && c.prompt.line <= y)?.cwd ?? cwd(), openFile)
     const listeners = [
       term.parser.registerOscHandler(133, osc),
       term.parser.registerEscHandler({ final: 'c' }, () => (reset(replay), false)),
-      term.registerLinkProvider(links),
       term.onRender(draw),
       term.onResize(measure),
       term.buffer.onBufferChange(() => (dirty = true)),

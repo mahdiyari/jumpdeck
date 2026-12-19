@@ -13,7 +13,12 @@ function resolve(path: string, cwd?: string) {
   return '/' + parts.join('/')
 }
 
-export function fileLinks(term: Terminal, cwd: (y: number) => string | undefined, openFile: (path: string, line: number, column: number) => void) {
+export function fileLinks(
+  term: Terminal,
+  cwd: (y: number) => string | undefined,
+  openFile: (e: MouseEvent, path: string, line: number, column: number) => void,
+  hover: Pick<ILink, 'hover' | 'leave'>,
+) {
   return {
     provideLinks(y, callback) {
       const b = term.buffer.active
@@ -57,8 +62,9 @@ export function fileLinks(term: Terminal, cwd: (y: number) => string | undefined
         links.push({
           text,
           range: { start, end },
-          activate: () => {
-            if (!term.hasSelection() && term.buffer.active.type === 'normal' && term.modes.mouseTrackingMode === 'none') openFile(path, +line, Number(col) || 1)
+          ...hover,
+          activate: (e) => {
+            if (!term.hasSelection() && term.buffer.active.type === 'normal' && term.modes.mouseTrackingMode === 'none') openFile(e, path, +line, Number(col) || 1)
           },
         })
       }
