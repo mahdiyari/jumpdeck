@@ -159,26 +159,28 @@ func (s *Server) listHosts(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-func (s *Server) saveHost(w http.ResponseWriter, r *http.Request) error {
-	var h store.Host
-	if err := readJSON(r, &h); err != nil {
+func (s *Server) favoriteHost(w http.ResponseWriter, r *http.Request) error {
+	id, err := pathID(r)
+	if err != nil {
 		return err
 	}
-	h.ID = 0
-	var old store.Host
-	if r.Method == http.MethodPut {
-		id, err := pathID(r)
-		if err != nil {
-			return err
-		}
-		if old, err = s.st.Host(id); err != nil {
-			return err
-		}
-		h.ID = id
+	var b struct{ Favorite *bool }
+	if err := readJSON(r, &b); err != nil {
+		return err
 	}
+	if b.Favorite == nil {
+		return errf(400, "favorite required")
+	}
+	if err := s.st.SetFavorite(id, *b.Favorite); err != nil {
+		return err
+	}
+	return ok(w)
+}
+
+func (s *Server) hostRoute(h *store.Host) ([]store.Host, error) {
 	h.Name, h.Hostname, h.Username = strings.TrimSpace(h.Name), strings.TrimSpace(h.Hostname), strings.TrimSpace(h.Username)
 	if h.Hostname == "" || h.Username == "" {
-		return errf(400, "hostname and username required")
+		return nil, errf(400, "hostname and username required")
 	}
 	if h.Name == "" {
 		h.Name = h.Hostname
@@ -187,35 +189,89 @@ func (s *Server) saveHost(w http.ResponseWriter, r *http.Request) error {
 		h.Port = 22
 	}
 	if h.Port < 1 || h.Port > 65535 {
-		return errf(400, "bad port")
+		return nil, errf(400, "bad port")
 	}
 	switch h.Auth {
 	case "agent":
 		h.CredentialID = nil
 	case "credential":
 		if h.CredentialID == nil {
-			return errf(400, "choose a credential")
+			return nil, errf(400, "choose a credential")
 		}
 		if _, err := s.st.Credential(*h.CredentialID); err != nil {
-			return errf(400, "unknown credential")
+			return nil, errf(400, "unknown credential")
 		}
 	default:
-		return errf(400, "auth must be agent or credential")
-	}
-	if h.JumpHostID != nil {
-		if *h.JumpHostID == h.ID {
-			return errf(400, "a host cannot be its own jump host")
-		}
-		if _, err := s.st.Host(*h.JumpHostID); err != nil {
-			return errf(400, "unknown jump host")
-		}
+		return nil, errf(400, "auth must be agent or credential")
 	}
 	switch h.Persist {
 	case "":
 		h.Persist = "agent"
 	case "agent", "tmux", "off":
 	default:
-		return errf(400, "persist must be agent, tmux or off")
+		return nil, errf(400, "persist must be agent, tmux or off")
+	}
+	route, err := s.pool.Route(*h)
+	if err != nil {
+		return nil, errf(400, "%v", err)
+	}
+	return route, nil
+}
+
+func (s *Server) testHost(w http.ResponseWriter, r *http.Request) error {
+	var h store.Host
+	if err := readJSON(r, &h); err != nil {
+		return err
+	}
+	route, err := s.hostRoute(&h)
+	if err != nil {
+		return err
+	}
+	if err := s.pool.Test(r.Context(), route); err != nil {
+		return upstream(err)
+	}
+	return ok(w)
+}
+
+func (s *Server) saveHost(w http.ResponseWriter, r *http.Request) error {
+	var h store.Host
+	if err := readJSON(r, &h); err != nil {
+		return err
+	}
+	h.ID = 0
+	if r.Method == http.MethodPut {
+		id, err := pathID(r)
+		if err != nil {
+			return err
+		}
+		if id == 0 {
+			return store.ErrNotFound
+		}
+		h.ID = id
+	}
+	affected, err := s.storeHost(&h)
+	if err != nil {
+		return err
+	}
+	s.pool.Close(affected...)
+	s.pool.Retry()
+	writeJSON(w, 200, s.view(h))
+	return nil
+}
+
+func (s *Server) storeHost(h *store.Host) ([]int64, error) {
+	// Two edits validated separately could make each host the other's jump host.
+	s.hostMu.Lock()
+	defer s.hostMu.Unlock()
+	var old store.Host
+	if h.ID != 0 {
+		var err error
+		if old, err = s.st.Host(h.ID); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := s.hostRoute(h); err != nil {
+		return nil, err
 	}
 	tags := h.Tags[:0]
 	for _, t := range h.Tags {
@@ -232,16 +288,10 @@ func (s *Server) saveHost(w http.ResponseWriter, r *http.Request) error {
 		var err error
 		affected, err = s.st.ConnectionUsers(h.ID, 0)
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
-	if err := s.st.SaveHost(&h); err != nil {
-		return err
-	}
-	s.pool.Close(affected...)
-	s.pool.Retry()
-	writeJSON(w, 200, s.view(h))
-	return nil
+	return affected, s.st.SaveHost(h)
 }
 
 func (s *Server) deleteHost(w http.ResponseWriter, r *http.Request) error {
@@ -249,7 +299,10 @@ func (s *Server) deleteHost(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	// Deleting a jump host would quietly make the hosts behind it connect directly.
+	// Reserve the host through session teardown: a newly added jump reference
+	// would silently turn into a direct connection on deletion (ON DELETE SET NULL).
+	s.hostMu.Lock()
+	defer s.hostMu.Unlock()
 	users, err := s.st.JumpUsers(id)
 	if err != nil {
 		return err

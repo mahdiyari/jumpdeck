@@ -160,11 +160,42 @@
     return () => removeEventListener('beforeunload', stop)
   })
 
+  let search = $state('')
   const groups = $derived.by(() => {
-    const m = new Map<string, Host[]>()
-    for (const h of ui.hosts) m.set(h.group, [...(m.get(h.group) ?? []), h])
-    return [...m]
+    const query = search.trim().toLowerCase().split(/\s+/)
+    const m = new Map<string | null, Host[]>()
+    const favorites: Host[] = []
+    for (const h of ui.hosts) {
+      if (query[0]) {
+        const text = `${h.name} ${h.username}@${h.hostname}:${h.port} ${h.group} ${h.tags.join(' ')}`.toLowerCase()
+        if (!query.every((t) => text.includes(t))) continue
+      }
+      if (h.favorite) favorites.push(h)
+      else {
+        const group = m.get(h.group)
+        if (group) group.push(h)
+        else m.set(h.group, [h])
+      }
+    }
+    const result = [...m]
+    if (favorites.length) result.unshift([null, favorites])
+    return result
   })
+
+  let starring = $state<number[]>([])
+  async function favorite(h: Host) {
+    const favorite = !h.favorite
+    starring.push(h.id)
+    try {
+      await api('PUT', `/api/hosts/${h.id}/favorite`, { favorite })
+      const current = ui.hosts.find((x) => x.id === h.id)
+      if (current) current.favorite = favorite
+    } catch (e) {
+      fail(e)
+    } finally {
+      starring = starring.filter((id) => id !== h.id)
+    }
+  }
   const detached = $derived(ui.sessions.filter((s) => !ws.panes.some((p) => p.sessionId === s.id)))
 
   const dot = (h: Host) =>
@@ -654,11 +685,16 @@
       Jumpdeck
       <button class="icon" title="All hosts overview" aria-label="All hosts overview" onclick={() => open('overview', 0)}><Icon name="gauge" /></button>
     </div>
+    <input class="host-search" type="search" placeholder="Search hosts" aria-label="Search hosts" title="Search by name, address, user, group or tag"
+      bind:value={search} onkeydown={(e) => { if (e.key === 'Escape') search = '' }} />
     <nav class="hosts" aria-label="Hosts">
       {#each groups as [g, hs] (g)}
-        {#if g}<div class="group">{g}</div>{/if}
+        {#if g === null}<div class="group">Favorites</div>
+        {:else if g || groups[0][0] === null}<div class="group">{g || 'Ungrouped'}</div>{/if}
         {#each hs as h (h.id)}
           <div class="host" role="presentation" onpointerdown={(e) => dragStart(e, { kind: 'host', id: h.id }, h.name)}>
+            <button class="icon favorite" class:starred={h.favorite} title={h.favorite ? 'Remove from favorites' : 'Add to favorites'}
+              aria-pressed={h.favorite} aria-label="Favorite {h.name}" disabled={starring.includes(h.id)} onclick={() => favorite(h)}><Icon name="star" size={14} /></button>
             <button class="host-main" onclick={() => open('term', h.id)} title="{h.username}@{h.hostname}:{h.port} (drag onto a pane to split it)">
               <span class="dot {dot(h)}" title="{h.state}, reach {h.reach}"></span>
               <span class="name" style:color={prefs.hostColors[h.id]}>{h.name}</span>
@@ -680,7 +716,7 @@
           </div>
         {/each}
       {:else}
-        <p class="muted pad">No hosts yet.</p>
+        <p class="muted pad">{ui.hosts.length ? 'No matching hosts.' : 'No hosts yet.'}</p>
       {/each}
     </nav>
     {#if ws.templates.length}

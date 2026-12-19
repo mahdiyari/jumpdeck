@@ -204,17 +204,18 @@ type Host struct {
 	Group          string   `json:"group"`
 	Tags           []string `json:"tags"`
 	Sort           int      `json:"sort"`
+	Favorite       bool     `json:"favorite"`
 	MetricsEnabled bool     `json:"metricsEnabled"`
 	Persist        string   `json:"persist"` // terminal sessions: agent | tmux | off
 }
 
-const hostCols = "id, name, hostname, port, username, auth, credential_id, jump_host_id, group_name, tags, sort, metrics_enabled, persist"
+const hostCols = "id, name, hostname, port, username, auth, credential_id, jump_host_id, group_name, tags, sort, metrics_enabled, persist, favorite"
 
 func scanHost(sc interface{ Scan(...any) error }) (Host, error) {
 	var h Host
 	var tags string
 	err := sc.Scan(&h.ID, &h.Name, &h.Hostname, &h.Port, &h.Username, &h.Auth, &h.CredentialID,
-		&h.JumpHostID, &h.Group, &tags, &h.Sort, &h.MetricsEnabled, &h.Persist)
+		&h.JumpHostID, &h.Group, &tags, &h.Sort, &h.MetricsEnabled, &h.Persist, &h.Favorite)
 	if err == nil {
 		err = json.Unmarshal([]byte(tags), &h.Tags)
 	}
@@ -243,6 +244,11 @@ func (s *Store) Host(id int64) (Host, error) {
 	return h, notFound(err)
 }
 
+// SetFavorite is independent of connection settings, even when another window has the host form open.
+func (s *Store) SetFavorite(id int64, favorite bool) error {
+	return affected(s.db.Exec("UPDATE hosts SET favorite = ? WHERE id = ?", favorite, id))
+}
+
 func (s *Store) SaveHost(h *Host) error {
 	if h.Tags == nil {
 		h.Tags = []string{}
@@ -257,12 +263,13 @@ func (s *Store) SaveHost(h *Host) error {
 		if err != nil {
 			return err
 		}
+		h.Favorite = false
 		h.ID, err = res.LastInsertId()
 		return err
 	}
-	return affected(s.db.Exec(`UPDATE hosts SET name = ?, hostname = ?, port = ?, username = ?, auth = ?,
+	return notFound(s.db.QueryRow(`UPDATE hosts SET name = ?, hostname = ?, port = ?, username = ?, auth = ?,
 		credential_id = ?, jump_host_id = ?, group_name = ?, tags = ?, sort = ?, metrics_enabled = ?, persist = ?
-		WHERE id = ?`, append(args, h.ID)...))
+		WHERE id = ? RETURNING favorite`, append(args, h.ID)...).Scan(&h.Favorite))
 }
 
 // ConnectionUsers includes every host that reaches SSH through the changed host or credential.

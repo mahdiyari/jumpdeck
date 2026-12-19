@@ -130,7 +130,13 @@ tr:hover .row-actions, tr:focus-within .row-actions, .row-actions.always { opaci
 .layout { display: flex; height: 100%; }
 .sidebar { width: 240px; flex: none; display: flex; flex-direction: column; background: var(--bg2); border-right: 1px solid var(--line); }
 .brand { display: flex; align-items: center; justify-content: space-between; padding: 6px 6px 6px 12px; font-weight: 600; letter-spacing: 0.02em; }
-.hosts { flex: 1; overflow-y: auto; }
+.host-search { margin: 0 8px 6px; min-width: 0; background: var(--bg); }
+.hosts .host-main { padding-left: 2px; }
+.hosts button.favorite { padding-inline: 7px; }
+.hosts .starred, .hosts button.favorite:hover { color: var(--warn); }
+.starred .i-star { fill: currentColor; }
+.hosts { flex: 1; min-height: 56px; overflow-y: auto; }
+.sidebar { overflow-y: auto; }
 .group { padding: 8px 12px 2px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
 .host { position: relative; display: flex; }
 .host-main {

@@ -48,6 +48,7 @@ type Server struct {
 	totpLast    int64
 	ids         map[int64]*idNames // per host, see names
 	edits       sync.Map           // host and path currently being saved
+	hostMu      sync.Mutex         // serialize jump-chain validation and host saves
 }
 
 func New(cfg Config, st *store.Store, v *vault.Vault, pool *sshpool.Pool, terms *term.Manager,
@@ -77,6 +78,8 @@ func (s *Server) Handler() http.Handler {
 
 	authed("GET /api/hosts", s.listHosts)
 	authed("POST /api/hosts", s.saveHost)
+	authed("POST /api/hosts/test", s.testHost)
+	authed("PUT /api/hosts/{id}/favorite", s.favoriteHost)
 	authed("PUT /api/hosts/{id}", s.saveHost)
 	authed("DELETE /api/hosts/{id}", s.deleteHost)
 	authed("POST /api/hosts/{id}/connect", s.connectHost)

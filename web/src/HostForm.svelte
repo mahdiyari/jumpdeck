@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte'
+  import { onDestroy, onMount } from 'svelte'
   import Modal from './Modal.svelte'
   import { ui, api, askOk, fail, prefs, type Credential, type Host } from './state.svelte'
 
@@ -22,19 +22,50 @@
   let f = $state(init())
   let creds = $state<Credential[]>([])
   let busy = $state(false)
+  let testing = $state<AbortController>()
+  let result = $state<{ ok: boolean; text: string }>()
+  let portInput: HTMLInputElement
 
   onMount(() => void api<Credential[]>('GET', '/api/credentials').then((c) => (creds = c), fail))
+  onDestroy(() => testing?.abort())
 
-  async function save(e: SubmitEvent) {
-    e.preventDefault()
-    if (f.auth === 'credential' && f.credentialId === null) return fail(new Error('Choose a credential'))
+  function hostBody() {
     const { color, ...fields } = f
-    const body = {
+    return {
       ...fields,
       credentialId: f.auth === 'credential' ? f.credentialId : null,
       tags: f.tags.split(',').map((s) => s.trim()).filter(Boolean),
       sort: host?.sort ?? 0,
     }
+  }
+
+  function clearTest() {
+    testing?.abort()
+    testing = undefined
+    result = undefined
+  }
+
+  async function testConnection() {
+    clearTest()
+    if (!portInput.reportValidity()) return
+    const request = new AbortController()
+    testing = request
+    try {
+      await api('POST', '/api/hosts/test', { id: host?.id, ...hostBody() }, undefined, request.signal)
+      if (!request.signal.aborted) result = { ok: true, text: 'SSH login successful.' }
+    } catch (e) {
+      if (!request.signal.aborted) result = { ok: false, text: e instanceof Error ? e.message : String(e) }
+    } finally {
+      if (testing === request) testing = undefined
+    }
+  }
+
+  async function save(e: SubmitEvent) {
+    e.preventDefault()
+    if (busy || testing) return
+    if (f.auth === 'credential' && f.credentialId === null) return fail(new Error('Choose a credential'))
+    const color = f.color
+    const body = hostBody()
     if (host && (host.hostname !== body.hostname.trim() || host.port !== body.port || host.username !== body.username.trim() ||
         host.auth !== body.auth || host.credentialId !== body.credentialId || host.jumpHostId !== body.jumpHostId)) {
       if (!await askOk(`Change connection for ${host.name}?`, 'This disconnects SSH on this host and hosts that use it as a jump host. Plain shells end. Sessions on the old server or account may no longer be reachable.', 'Save and disconnect', true)) return
@@ -55,11 +86,11 @@
 </script>
 
 <Modal title={host ? `Edit ${host.name}` : 'Add host'} {onclose}>
-  <form class="form" onsubmit={save}>
+  <form class="form" onsubmit={save} oninput={clearTest} onchange={clearTest}>
     <label>Name <input bind:value={f.name} required /></label>
     <div class="row">
       <label class="grow">Hostname <input bind:value={f.hostname} required spellcheck="false" /></label>
-      <label class="narrow">Port <input type="number" bind:value={f.port} min="1" max="65535" required /></label>
+      <label class="narrow">Port <input type="number" bind:this={portInput} bind:value={f.port} min="1" max="65535" required /></label>
     </div>
     <label>Username <input bind:value={f.username} required spellcheck="false" autocomplete="off" /></label>
     <div class="row">
@@ -88,6 +119,14 @@
         {#each ui.hosts.filter((h) => h.id !== host?.id) as h (h.id)}<option value={h.id}>{h.name}</option>{/each}
       </select>
     </label>
+    <div class="row" style:align-items="center">
+      <button type="button" disabled={busy} onclick={testing ? clearTest : testConnection}>
+        {testing ? 'Stop test' : 'Test connection'}
+      </button>
+      <span role="status" class="grow wrap" class:error={result && !result.ok} style:color={result?.ok ? 'var(--ok)' : undefined}>
+        {testing ? 'Testing SSH login…' : result?.text}
+      </span>
+    </div>
     <label>Group <input bind:value={f.group} list="jd-groups" /></label>
     <datalist id="jd-groups">
       {#each [...new Set(ui.hosts.map((h) => h.group).filter(Boolean))] as g (g)}<option value={g}></option>{/each}
@@ -119,7 +158,7 @@
     <label class="check"><input type="checkbox" bind:checked={f.metricsEnabled} /> Collect stats (CPU, memory, disk)</label>
     <div class="row end">
       <button type="button" onclick={onclose}>Cancel</button>
-      <button class="primary" disabled={busy}>Save</button>
+      <button class="primary" disabled={busy || !!testing}>Save</button>
     </div>
   </form>
 </Modal>

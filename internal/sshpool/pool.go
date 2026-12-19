@@ -514,58 +514,110 @@ func (p *Pool) Close(hostIDs ...int64) {
 	}
 }
 
+// Route resolves the destination and its jump hosts, nearest to the destination first.
+func (p *Pool) Route(h store.Host) ([]store.Host, error) {
+	route := []store.Host{h}
+	for id := h.JumpHostID; id != nil; {
+		for i := range route {
+			if route[i].ID == *id {
+				return nil, errors.New("jump host chain contains a loop")
+			}
+		}
+		if len(route) > maxJumpDepth {
+			return nil, fmt.Errorf("at most %d jump hosts allowed", maxJumpDepth)
+		}
+		jh, err := p.st.Host(*id)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, errors.New("unknown jump host")
+		}
+		if err != nil {
+			return nil, fmt.Errorf("jump host: %w", err)
+		}
+		route = append(route, jh)
+		id = jh.JumpHostID
+	}
+	return route, nil
+}
+
+// Test authenticates over a private route without opening a session or touching pooled clients.
+func (p *Pool) Test(ctx context.Context, route []store.Host) error {
+	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
+	defer cancel()
+	var jump *ssh.Client
+	for i, h := range slices.Backward(route) {
+		client, err := p.connect(ctx, h, jump)
+		if err != nil {
+			if i > 0 {
+				return fmt.Errorf("jump host %s: %w", h.Name, err)
+			}
+			return err
+		}
+		if jump == nil && i > 0 {
+			// Closing the outer transport interrupts even a blocked forwarded channel.
+			stop := context.AfterFunc(ctx, func() { client.Close() })
+			defer stop()
+		}
+		defer client.Close()
+		jump = client
+	}
+	return ctx.Err()
+}
+
 func (p *Pool) dial(ctx context.Context, hostID int64) (*ssh.Client, error) {
 	h, err := p.st.Host(hostID)
 	if err != nil {
 		return nil, err
 	}
-	// A loop would make get() wait on its own in-flight dial.
-	for id, n := h.JumpHostID, 0; id != nil; n++ {
-		if *id == hostID || n >= maxJumpDepth {
-			return nil, errors.New("jump host chain loops or is too deep")
-		}
-		jh, err := p.st.Host(*id)
-		if err != nil {
-			return nil, fmt.Errorf("jump host: %w", err)
-		}
-		id = jh.JumpHostID
+	if h.JumpHostID == nil {
+		return p.connect(ctx, h, nil)
 	}
-	addr := net.JoinHostPort(h.Hostname, strconv.Itoa(h.Port))
-	cfg, cleanup, err := p.config(h)
+	// A loop would make Get wait on its own in-flight dial.
+	route, err := p.Route(h)
+	if err != nil {
+		return nil, err
+	}
+	progress.Step(ctx, "Connecting through %s", route[1].Name)
+	jump, release, err := p.Get(ctx, *h.JumpHostID)
+	if err != nil {
+		return nil, fmt.Errorf("jump host: %w", err)
+	}
+	client, err := p.connect(ctx, h, jump)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	go func() { client.Wait(); release() }()
+	return client, nil
+}
+
+func (p *Pool) connect(ctx context.Context, h store.Host, jump *ssh.Client) (*ssh.Client, error) {
+	cfg, cleanup, err := p.config(ctx, h)
 	if err != nil {
 		return nil, err
 	}
 	defer cleanup()
 
+	addr := net.JoinHostPort(h.Hostname, strconv.Itoa(h.Port))
+	progress.Step(ctx, "Connecting to %s@%s", h.Username, addr)
 	var nc net.Conn
-	jumpRelease := func() {}
-	if h.JumpHostID != nil {
-		jh, _ := p.st.Host(*h.JumpHostID)
-		progress.Step(ctx, "Connecting to %s@%s through %s", h.Username, addr, jh.Name)
-		jc, rel, err := p.get(ctx, *h.JumpHostID, false)
-		if err != nil {
-			return nil, fmt.Errorf("jump host: %w", err)
-		}
-		if nc, err = jc.client.DialContext(ctx, "tcp", addr); err != nil {
-			rel()
+	if jump != nil {
+		if nc, err = jump.DialContext(ctx, "tcp", addr); err != nil {
 			return nil, fmt.Errorf("via jump host: %w", err)
 		}
-		jumpRelease = rel
 	} else {
-		progress.Step(ctx, "Connecting to %s@%s", h.Username, addr)
 		var d net.Dialer
 		if nc, err = d.DialContext(ctx, "tcp", addr); err != nil {
 			return nil, err
 		}
 	}
-	if dl, ok := ctx.Deadline(); ok {
-		nc.SetDeadline(dl)
-	}
 	progress.Step(ctx, "Logging in")
+	stop := context.AfterFunc(ctx, func() { nc.Close() })
 	cc, chans, reqs, err := ssh.NewClientConn(nc, addr, cfg)
+	if !stop() {
+		return nil, ctx.Err()
+	}
 	if err != nil {
 		nc.Close()
-		jumpRelease()
 		var hk *HostKeyError
 		if errors.As(err, &hk) {
 			return nil, hk
@@ -578,14 +630,11 @@ func (p *Pool) dial(ctx context.Context, hostID int64) (*ssh.Client, error) {
 		}
 		return nil, err
 	}
-	nc.SetDeadline(time.Time{})
-	client := ssh.NewClient(cc, chans, reqs)
-	go func() { client.Wait(); jumpRelease() }()
 	slog.Info("ssh connected", "host", h.Name, "addr", addr)
-	return client, nil
+	return ssh.NewClient(cc, chans, reqs), nil
 }
 
-func (p *Pool) config(h store.Host) (*ssh.ClientConfig, func(), error) {
+func (p *Pool) config(ctx context.Context, h store.Host) (*ssh.ClientConfig, func(), error) {
 	cfg := &ssh.ClientConfig{
 		User:            h.Username,
 		HostKeyCallback: p.hostKeyCallback(h.Hostname, h.Port),
@@ -602,11 +651,17 @@ func (p *Pool) config(h store.Host) (*ssh.ClientConfig, func(), error) {
 		if sock == "" {
 			return nil, nil, errors.New("ssh-agent auth selected but SSH_AUTH_SOCK is not set")
 		}
-		ac, err := net.Dial("unix", sock)
+		var d net.Dialer
+		ac, err := d.DialContext(ctx, "unix", sock)
 		if err != nil {
 			return nil, nil, fmt.Errorf("ssh-agent: %w", err)
 		}
-		cleanup = func() { ac.Close() }
+		stop := context.AfterFunc(ctx, func() { ac.Close() })
+		cleanup = func() {
+			if stop() {
+				ac.Close()
+			}
+		}
 		cfg.Auth = []ssh.AuthMethod{ssh.PublicKeysCallback(agent.NewClient(ac).Signers)}
 	case "credential":
 		if h.CredentialID == nil {
