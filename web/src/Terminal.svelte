@@ -27,6 +27,7 @@
   import Find from './term/Find.svelte'
   import { hint, shortcut } from './term/shortcuts'
   import { chime, copyText, fontStack, NERD_SYMBOLS } from './util'
+  import { terminalFont } from './fonts.svelte'
   import { Predictor, type Screen } from './term/predict'
   import { terms } from './term/registry'
   import { fileLinks } from './term/fileLinks'
@@ -455,7 +456,7 @@
   }
 
   const opts = () => ({
-    fontFamily: fontStack(prefs.fontFamily),
+    fontFamily: fontStack(terminalFont.family),
     fontSize,
     fontWeight: prefs.fontWeight,
     lineHeight: prefs.lineHeight,
@@ -723,7 +724,7 @@
 
   $effect(() => {
     Object.assign(term.options, opts())
-    overlay.style.font = `${prefs.fontWeight} ${fontSize}px ${fontStack(prefs.fontFamily)}`
+    overlay.style.font = `${prefs.fontWeight} ${fontSize}px ${term.options.fontFamily}`
     if (!prefs.ligatures && lig) lig.dispose(), (lig = undefined)
     // Loaded on demand: the addon is large and off by default.
     else if (prefs.ligatures && !lig)

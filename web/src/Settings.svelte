@@ -9,6 +9,7 @@
   import Backup from './Backup.svelte'
   import { ui, api, askOk, fail, toast, prefs, defaultPrefs, themes, termTheme, type Credential, type TermPrefs } from './state.svelte'
   import { chime, copyText, fontStack } from './util'
+  import { fonts, selectedFont, systemFont, terminalFont } from './fonts.svelte'
   import { actions, hint, rebind, shortcutGroups, type Action } from './term/shortcuts'
   import Icon, { type IconName } from './Icon.svelte'
 
@@ -59,22 +60,8 @@
   const ansi = { red: '#cd3131', green: '#0dbc79', yellow: '#e5e510', blue: '#2472c8', magenta: '#bc3fbc', cyan: '#11a8cd' }
   const palette = (k: ThemeKey) => ({ ...ansi, ...termTheme(k) })
 
-  const fonts = [
-    { label: 'System monospace', value: defaultPrefs.fontFamily },
-    { label: 'JetBrains Mono', value: '"JetBrains Mono", monospace' },
-    { label: 'Fira Code', value: '"Fira Code", monospace' },
-    { label: 'Cascadia Code', value: '"Cascadia Code", monospace' },
-    { label: 'Source Code Pro', value: '"Source Code Pro", monospace' },
-    { label: 'Ubuntu Mono', value: '"Ubuntu Mono", monospace' },
-    { label: 'Menlo', value: 'Menlo, monospace' },
-    { label: 'Consolas', value: 'Consolas, monospace' },
-    { label: 'JetBrainsMono Nerd Font', value: '"JetBrainsMono Nerd Font", "JetBrainsMono NF", monospace' },
-    { label: 'FiraCode Nerd Font', value: '"FiraCode Nerd Font", "FiraCode NF", monospace' },
-    { label: 'MesloLGS NF (powerlevel10k)', value: '"MesloLGS NF", "MesloLGS Nerd Font", monospace' },
-    { label: 'Hack Nerd Font', value: '"Hack Nerd Font", "Hack NF", monospace' },
-    { label: 'CaskaydiaCove Nerd Font', value: '"CaskaydiaCove Nerd Font", "CaskaydiaCove NF", monospace' },
-  ]
-  let customFont = $state(!fonts.some((f) => f.value === prefs.fontFamily))
+  const isCustom = () => prefs.fontFamily !== systemFont && !selectedFont(prefs.fontFamily)
+  let customFont = $state(isCustom())
   const p = $derived(palette(prefs.theme))
   const filteredKnown = $derived(known.filter((k) => `${k.host}:${k.port} ${k.keyType} ${k.fingerprint}`.toLowerCase().includes(knownFilter.toLowerCase())))
 
@@ -101,7 +88,7 @@
 
   function reset(keys: (keyof TermPrefs)[]) {
     for (const k of keys) (prefs as Record<string, unknown>)[k] = defaultPrefs[k]
-    customFont = !fonts.some((f) => f.value === prefs.fontFamily)
+    customFont = isCustom()
   }
 
   const loadCreds = () => api<Credential[]>('GET', '/api/credentials').then((r) => (creds = r), fail)
@@ -228,7 +215,7 @@
           class="preview"
           style:background={p.background}
           style:color={p.foreground}
-          style:font-family={fontStack(prefs.fontFamily)}
+          style:font-family={fontStack(terminalFont.family)}
           style:font-size="{prefs.fontSize}px"
           style:font-weight={prefs.fontWeight}
           style:letter-spacing="{prefs.letterSpacing}px"
@@ -271,10 +258,12 @@
           <div class="item">
             <div class="text">
               <strong>Font</strong>
-              <span class="muted">Must be installed on this computer. Nerd Font icons (prompts, file icons) work with any font: Jumpdeck ships them.</span>
+              <span class="muted" role="status">{terminalFont.status}</span>
+              <span class="muted">Nerd Font icons work with every font.</span>
             </div>
             <div class="ctl col">
-              <select aria-label="Font" value={customFont ? '' : prefs.fontFamily} onchange={(e) => pickFont(e.currentTarget.value)}>
+              <select aria-label="Font" value={customFont ? '' : selectedFont(prefs.fontFamily)?.value ?? systemFont} onchange={(e) => pickFont(e.currentTarget.value)}>
+                <option value={systemFont}>System monospace</option>
                 {#each fonts as f (f.value)}<option value={f.value}>{f.label}</option>{/each}
                 <option value="">Custom…</option>
               </select>

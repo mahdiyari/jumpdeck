@@ -114,10 +114,10 @@ export const themes = {
 
 export const defaultPrefs: TermPrefs = {
   uiTheme: 'system',
-  fontFamily: 'ui-monospace, "Cascadia Mono", "JetBrains Mono", "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace',
-  fontSize: 13,
+  fontFamily: '"JetBrains Mono", monospace',
+  fontSize: 14,
   fontWeight: 400,
-  lineHeight: 1,
+  lineHeight: 1.1,
   letterSpacing: 0,
   minimumContrastRatio: 1,
   screenReaderMode: false,
