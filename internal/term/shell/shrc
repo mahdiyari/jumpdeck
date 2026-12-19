@@ -1,0 +1,57 @@
+# Jumpdeck runs POSIX shells (sh, ash, dash) with ENV pointing here: behave like a login shell, then add shell
+# integration. POSIX sh has no hook before a command runs, so only prompts are marked: OSC 7 (cwd), OSC 133 A
+# (a prompt starts) and OSC 2 (title). Keep it POSIX: dash and BusyBox ash read it.
+[ -r /etc/profile ] && . /etc/profile
+[ -r "$HOME/.profile" ] && . "$HOME/.profile"
+# A profile may point ENV at the user's own file for interactive shells: read it, and leave it for child shells.
+case ${ENV-} in
+*/.jumpdeck/shrc) unset ENV ;;
+?*) [ -r "$ENV" ] && . "$ENV" ;;
+esac
+
+# Inside Jumpdeck's tmux (JUMPDECK_TMUX, set at launch), OSC 7/133 go through DCS passthrough because tmux would
+# swallow them; titles reach the browser via set-titles.
+if [ -n "${JUMPDECK_TMUX-}" ]; then
+	__jd_osc() { printf '\033Ptmux;\033\033]%s\007\033\\' "$1"; }
+else
+	__jd_osc() { printf '\033]%s\007' "$1"; }
+fi
+unset JUMPDECK_TMUX
+__jd_host=$(uname -n)
+
+# Percent-encodes what a file URL cannot carry as is; the browser encodes the rest.
+__jd_url() {
+	__jd_r=$1 __jd_u=
+	while :; do
+		case $__jd_r in
+		*[%#?]*)
+			__jd_h=${__jd_r%%[%#?]*}
+			__jd_r=${__jd_r#"$__jd_h"}
+			case $__jd_r in
+			%*) __jd_u=$__jd_u$__jd_h%25 ;;
+			\#*) __jd_u=$__jd_u$__jd_h%23 ;;
+			*) __jd_u=$__jd_u$__jd_h%3F ;;
+			esac
+			__jd_r=${__jd_r#?}
+			;;
+		*)
+			__jd_u=$__jd_u$__jd_r
+			return
+			;;
+		esac
+	done
+}
+
+# Runs while the prompt is expanded, just before it is printed.
+__jd_prompt() {
+	__jd_url "$PWD"
+	__jd_osc "7;file://$__jd_host$__jd_u"
+	__jd_t=$PWD
+	case $__jd_t in "$HOME" | "$HOME"/*) __jd_t="~${__jd_t#"$HOME"}" ;; esac
+	printf '\033]2;%s\007' "${USER:-${LOGNAME-}}@${__jd_host%%.*}: $__jd_t"
+	__jd_osc '133;A'
+}
+
+# To stderr, not into the prompt: BusyBox ash would read backslashes in it (tmux passthrough ends in ESC \) as
+# prompt escapes, and line editors would count the sequences as prompt width.
+PS1='$(__jd_prompt >&2)'"${PS1-}"

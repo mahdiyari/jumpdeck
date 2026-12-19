@@ -122,6 +122,8 @@ func (m *Manager) prepare(ctx context.Context, client *ssh.Client, hostID int64,
 		r.launch = `env "ZDOTDIR=$HOME/.jumpdeck/zsh" ` + sh + " -l"
 	case "fish":
 		r.launch = sh + ` -l -C "source ~/.jumpdeck/integration.fish"`
+	case "sh", "ash", "dash":
+		r.launch = `env "ENV=$HOME/.jumpdeck/shrc" ` + sh + " -i"
 	default:
 		r.launch = sh + " -l"
 	}
