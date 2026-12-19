@@ -625,7 +625,8 @@
   nav button:hover:not(:disabled) { background: var(--bg3); color: var(--fg); }
   nav button.on { background: var(--bg3); color: var(--fg); box-shadow: inset 2px 0 var(--accent); }
 
-  .content { overflow: auto; padding: 20px 28px 28px; }
+  /* Positioned: the visually hidden radio inputs below must scroll with the content, not stretch the dialog. */
+  .content { position: relative; overflow: auto; padding: 20px 28px 28px; }
   .head { margin-bottom: 16px; }
   .head h3 { font-size: 16px; color: var(--fg); text-transform: none; letter-spacing: 0; margin: 0 0 4px; }
   .head p { margin: 0; }
