@@ -32,16 +32,19 @@ export class Predictor {
   // Judge predictions in order against the screen after output; a wrong or expired one ends the epoch.
   update(s: Screen, now: number, ttl: number) {
     if (s.alt) return this.reset()
+    let latency: number | undefined
     while (this.preds.length) {
       const p = this.preds[0]
       const erase = p.cx === p.x
       const passed = erase ? s.y === p.y && s.x <= p.x : s.y > p.y || (s.y === p.y && s.x >= p.cx)
       if (passed) {
         if (s.cell(p.x, p.y) !== p.ch) return this.reset()
+        latency ??= now - p.t
         this.preds.shift()
         this.confirmed = true
       } else if (now - p.t > ttl || s.y < p.y || (erase && (s.y !== p.y || s.x > p.x + 1))) return this.reset()
-      else return
+      else break
     }
+    return latency
   }
 }

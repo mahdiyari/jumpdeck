@@ -1,38 +1,37 @@
 <script lang="ts" module>
-  // Terminals holding a WebGL context, least recently shown first. Browsers cap live contexts (Chrome ~16) and drop
-  // the oldest past that, so hidden terminals give theirs up once more are needed, not on hiding: dropping one makes
-  // xterm redraw the screen as DOM, slow for a busy full-screen app like btop, and showing it again rebuilds it.
+  // Keep renderers stable: evicting on each tab switch stalls the GPU and Chrome drops contexts before GC.
   const GL_MAX = 12
-  const glLive: { shown: boolean; off: () => void }[] = []
+  let glLive = 0
 </script>
 
 <script lang="ts">
   import { onMount, untrack } from 'svelte'
-  import { Terminal, type IMarker } from '@xterm/xterm'
+  import { Terminal } from '@xterm/xterm'
   import { FitAddon } from '@xterm/addon-fit'
   import { WebglAddon } from '@xterm/addon-webgl'
-  import { SearchAddon } from '@xterm/addon-search'
   import { WebLinksAddon } from '@xterm/addon-web-links'
   import { UnicodeGraphemesAddon } from '@xterm/addon-unicode-graphemes'
   import { ClipboardAddon } from '@xterm/addon-clipboard'
   import { ImageAddon } from '@xterm/addon-image'
   import type { LigaturesAddon } from '@xterm/addon-ligatures'
   import '@xterm/xterm/css/xterm.css'
-  import { api, uploadInto, dropped, uploadLabel, fail, toast, hostName, ui, termStatus, prefs, termTheme, defaultPrefs, type Session } from './state.svelte'
-  import Icon from './Icon.svelte'
-  import { closePane, type Pane } from './workspace.svelte'
+  import { api, uploadInto, dropped, uploadLabel, fail, toast, hostName, ui, termStatus, prefs, termTheme, askOk, type Session } from './state.svelte'
+  import { closePane, detachPane, endSession, focusPane, paneLabel, paneOf, splitPane, type Pane } from './workspace.svelte'
+  import { editAt } from './Editor.svelte'
+  import Menu, { type MenuItem } from './Menu.svelte'
+  import Commands from './term/Commands.svelte'
+  import Find from './term/Find.svelte'
+  import { hint, shortcut } from './term/shortcuts'
   import { chime, copyText, fontStack, NERD_SYMBOLS } from './util'
   import { Predictor, type Screen } from './term/predict'
   import { terms } from './term/registry'
 
-  // sync: typed input also goes to the peers (the pane keys of the workspace, this one included).
   let {
     pane = $bindable(),
     visible,
     focused,
-    sync,
     peers,
-  }: { pane: Pane; visible: boolean; focused: boolean; sync: boolean; peers: string[] } = $props()
+  }: { pane: Pane; visible: boolean; focused: boolean; peers: string[] | null } = $props()
 
   const HIGH = 512 * 1024
   const LOW = 128 * 1024
@@ -42,21 +41,22 @@
   const report = /^\x1b(\[[<M]|\[[IO]$|\[[\d;?>=]*\$?[Rcnty]$|[P\]_])/
 
   let el: HTMLDivElement
-  let searchInput = $state<HTMLInputElement>()
-  let searching = $state(false)
-  let query = $state('')
+  let mounted = $state(false)
+  let find = $state.raw<Find>()!
+  let commands = $state.raw<Commands>()!
+  let menu = $state<{ x: number; y: number; items: MenuItem[] } | null>(null)
+  let fontDelta = $state(0)
+  const fontSize = $derived(Math.max(8, Math.min(32, prefs.fontSize + fontDelta)))
   let notice = $state<null | { msg: string; action: string; run: () => void }>(null)
   let uploading = $state('')
   let ctrl = $state(false)
   let alt = $state(false)
   const theme = $derived(termTheme())
 
-  let term: Terminal
+  let term = $state.raw<Terminal>()!
   let fit: FitAddon
-  let search: SearchAddon
   let lig: LigaturesAddon | undefined
   let gl: WebglAddon | undefined
-  const glSlot = { shown: false, off: glOff }
   let ws: WebSocket | null = null
   let disposed = false
   let ended = false
@@ -67,19 +67,37 @@
   let pending = 0
   let paused = false
   let held: Uint8Array[] | null = null // output received before 'replayed'
-  let rtt = 0 // smoothed ping round trip, ms
+  let rtt = 0 // key to confirmed remote echo, including the SSH leg
+  let live = false
+  let pasting = false
+  let selecting = false
+  let busyNotice = false
+  let replaying = false
   let tmux = false // tmux-backed, as reported when this pane created the session
 
   const pred = new Predictor()
   let overlay: HTMLDivElement
   let predTimer: ReturnType<typeof setTimeout> | undefined
 
-  let prompts: IMarker[] = []
   let cmdStart = 0
   let cmdTitle = ''
 
   const send = (m: object) => ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify(m))
-  const sendBytes = (b: Uint8Array<ArrayBuffer>) => ws?.readyState === WebSocket.OPEN && ws.send(b)
+  const ready = () => live && ws?.readyState === WebSocket.OPEN
+  const sendBytes = (b: Uint8Array<ArrayBuffer>) => {
+    for (let i = 0; i < b.length; i += 64 * 1024) ws!.send(b.length <= 65536 ? b : b.subarray(i, i + 65536))
+  }
+
+  function status(connection: string, connected = false) {
+    live = connected
+    st().ready = connected
+    st().connection = connection
+    busyNotice = false
+    if (!connected) {
+      pred.reset()
+      drawPred()
+    }
+  }
 
   function st() {
     termStatus[pane.key] ??= {}
@@ -99,6 +117,7 @@
     notice = null
     ended = false
     if (!pane.sessionId) {
+      status('Starting')
       fitNow()
       // Setup steps as dim lines; the shell's screen (RIS + replay) replaces them, a failure leaves them in view.
       let logged = false
@@ -106,11 +125,15 @@
       try {
         const body = { hostId: pane.hostId, cols: term.cols, rows: term.rows, ...(pane.cwd ? { cwd: pane.cwd } : {}) }
         const s = await api<Session>('POST', '/api/sessions', body, (step, ms) => log(`\x1b[2m${(ms / 1000).toFixed(1).padStart(5)}s  ${step}…\x1b[0m`))
+        if (!ui.sessions.some((x) => x.id === s.id)) ui.sessions.push(s)
+        if (disposed) return
         pane.sessionId = s.id
+        st().kind = s.kind
         born = performance.now()
         tmux = s.kind === 'tmux'
       } catch (e) {
         if (disposed) return
+        status('Failed')
         if (logged) log(`\x1b[31m       ✗  ${(e as Error).message}\x1b[0m`)
         notice = { msg: (e as Error).message, action: 'Retry', run: start }
         return
@@ -120,66 +143,102 @@
   }
 
   function restart() {
+    if (disposed) return
+    pane.cwd = st().cwd ?? pane.cwd
     pane.sessionId = undefined
+    termStatus[pane.key] = {}
+    attempts = rtt = 0
     start()
   }
 
-  function output(d: Uint8Array, g: number) {
-    pending += d.length
-    if (!paused && pending > HIGH) {
-      paused = true
-      send({ type: 'pause' })
+  async function restartLive() {
+    const id = pane.sessionId
+    if (!id || !ready() || !await askOk(`Restart ${paneLabel(pane)}?`, 'End this session and its jobs, then open a new shell in the same directory.', 'Restart', true)) return
+    if (!ready() || id !== pane.sessionId || disposed) return
+    ended = true
+    status('Restarting')
+    ws?.close()
+    try {
+      await endSession(id)
+      restart()
+    } catch (e) {
+      fail(e)
+      ended = false
+      connect()
     }
+  }
+
+  function flow() {
+    const stop = selecting || pending > (paused ? LOW : HIGH)
+    if (paused === stop) return
+    paused = stop
+    send({ type: paused ? 'pause' : 'resume' })
+  }
+
+  function output(d: Uint8Array, g: number, done?: () => void) {
+    pending += d.length
+    flow()
     term.write(d, () => {
-      if (g !== gen) return
+      if (g !== gen || disposed) return
       pending -= d.length
-      if (paused && pending < LOW) {
-        paused = false
-        send({ type: 'resume' })
-      }
+      flow()
+      done?.()
     })
   }
 
-  function connect() {
+  function connect(takeover = false, retryBusy = true) {
     if (disposed) return
     clearTimeout(timer)
     const old = ws
     ws = null
     old?.close()
     const g = ++gen
+    status('Attaching')
+    notice = { msg: 'Attaching to shell…', action: 'Detach', run: () => detachPane(pane.key) }
     pending = 0
     paused = false
     held = []
     fitNow()
-    const sock = (ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/sessions/${pane.sessionId}?cols=${term.cols}&rows=${term.rows}`))
+    const sock = (ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/sessions/${pane.sessionId}?cols=${term.cols}&rows=${term.rows}${takeover ? '&takeover=1' : ''}`))
     sock.binaryType = 'arraybuffer'
     sock.onopen = () => {
-      attempts = 0
-      notice = null
+      if (sock !== ws || disposed) return
       // The URL carries the size from before the WebGL renderer fitted the terminal; a resize while connecting was dropped.
       send({ type: 'resize', cols: term.cols, rows: term.rows })
     }
     sock.onmessage = (e) => {
+      if (sock !== ws || disposed || ended) return
       if (typeof e.data === 'string') {
         const m = JSON.parse(e.data)
-        if (m.type === 'replayed' && held) {
+        if (m.type === 'step') {
+          notice = { msg: m.message, action: 'Detach', run: () => detachPane(pane.key) }
+        } else if (m.type === 'replayed' && held) {
           // RIS + history in one write: the old screen stays until the new one is fully parsed, no half-drawn frame.
           const buf = new Uint8Array(held.reduce((n, d) => n + d.length, 2))
           buf.set([0x1b, 0x63])
           held.reduce((o, d) => (buf.set(d, o), o + d.length), 2)
           held = null
-          pred.reset()
-          prompts = []
+          attempts = 0
+          st().kind = m.kind ?? ui.sessions.find((s) => s.id === pane.sessionId)?.kind
+          tmux = st().kind === 'tmux'
+          replaying = true
+          commands.reset(true)
           cmdStart = 0
-          output(buf, g)
-        } else if (m.type === 'pong') {
-          const s = performance.now() - m.t
-          rtt = rtt ? rtt * 0.8 + s * 0.2 : s
+          output(buf, g, () => {
+            replaying = false
+            commands.replayed()
+            if (sock !== ws || ended) return
+            status(m.truncated ? 'Earlier output expired' : 'Connected', true)
+            notice = null
+            if (m.truncated && visible) toast(`${paneLabel(pane)}: earlier output is no longer in scrollback`)
+          })
         } else if (m.type === 'exit') {
           ended = true
-          // Exit or Ctrl+D means done: the pane goes. A shell that died at once (broken rc file, no login shell) or by a
-          // signal (crash, OOM, kill: 128+n; -1 unknown) keeps its pane, so the reason stays readable.
-          if (m.code >= 0 && m.code < 128 && performance.now() - born > 3000) return void closePane(pane.key)
+          ws = null
+          status('Ended')
+          ui.sessions = ui.sessions.filter((s) => s.id !== pane.sessionId)
+          pane.sessionId = undefined
+          if (!m.detached && m.code === 0 && performance.now() - born > 3000) return detachPane(pane.key)
           term.write(`\r\n\x1b[2m[session ended${m.code ? `, exit code ${m.code}` : ''}]\x1b[0m\r\n`)
           notice = { msg: 'Session ended', action: 'Restart', run: restart }
         }
@@ -193,19 +252,36 @@
     sock.onclose = (e) => {
       if (sock !== ws || disposed || ended) return
       ws = null
-      if (e.code === 4404) notice = { msg: 'Session no longer exists', action: 'New session', run: restart }
-      else if (e.code === 4000) notice = { msg: 'Attached in another window', action: 'Take over', run: connect }
-      else {
+      held = null
+      if (e.code === 4404) {
+        status('Ended')
+        ui.sessions = ui.sessions.filter((s) => s.id !== pane.sessionId)
+        pane.sessionId = undefined
+        notice = { msg: 'Session no longer exists', action: 'New session', run: restart }
+      } else if (e.code === 4000) {
+        status('Elsewhere')
+        // A reload can race the previous page's disconnect. Retry once without taking ownership.
+        if (retryBusy && e.reason === 'already attached') timer = setTimeout(() => connect(false, false), 500)
+        notice = { msg: 'Attached in another window', action: 'Take over', run: () => connect(true) }
+      } else {
+        status('Offline')
         const delay = Math.min(10000, 1000 * 2 ** attempts++)
-        notice = { msg: `${(e.code === 4502 && e.reason) || 'Disconnected'}, reconnecting in ${delay / 1000}s`, action: 'Reconnect now', run: connect }
+        notice = { msg: `${(e.code === 4502 && e.reason) || 'Disconnected'}, retry in ${delay / 1000}s`, action: 'Reconnect now', run: () => connect() }
         timer = setTimeout(connect, delay)
       }
     }
   }
 
-  // Typed input (keys, pastes, key row): applies the key row's one-shot modifiers, predicts, broadcasts.
+  function canSend() {
+    if (ready() && (!peers || peers.every((k) => terms.get(k)?.ready()))) return true
+    if (!busyNotice) toast('Input not sent: terminal not connected')
+    busyNotice = true
+    return false
+  }
+
   function input(d: string) {
-    const typed = !report.test(d)
+    const typed = !pasting && !report.test(d)
+    if (typed ? !canSend() : !ready()) return
     if (typed) {
       if (ctrl && d.length === 1) {
         const c = d.toUpperCase().charCodeAt(0)
@@ -213,40 +289,32 @@
       }
       if (alt) d = '\x1b' + d
       ctrl = alt = false
-      if (prefs.predictiveEcho === 'on' || (prefs.predictiveEcho === 'auto' && rtt > 30)) pred.input(d, screen(), performance.now())
+      if (prefs.predictiveEcho !== 'off' && d.length === 1 && pred.preds.length < 128) pred.input(d, screen(), performance.now())
       else pred.reset()
       drawPred()
     }
     const b = enc.encode(d)
     sendBytes(b)
-    if (typed && sync) for (const k of peers) if (k !== pane.key) terms.get(k)?.(b)
+    if (typed && peers) for (const k of peers) if (k !== pane.key) terms.get(k)!.send(b)
   }
 
   function glOn() {
-    glSlot.shown = true
-    const i = glLive.indexOf(glSlot)
-    if (i >= 0) glLive.splice(i, 1)
-    glLive.push(glSlot)
-    if (!gl) {
-      try {
-        const addon = (gl = new WebglAddon())
-        addon.onContextLoss(() => (gl === addon ? glOff() : addon.dispose()))
-        term.loadAddon(addon)
-      } catch {
-        glOff()
-      }
-    }
-    for (const o of glLive.filter((o) => !o.shown)) {
-      if (glLive.length <= GL_MAX) break
-      o.off()
+    if (gl || glLive >= GL_MAX) return
+    try {
+      gl = new WebglAddon()
+      glLive++
+      gl.onContextLoss(glOff)
+      term.loadAddon(gl)
+    } catch {
+      glOff()
     }
   }
 
   function glOff() {
-    gl?.dispose()
+    if (!gl) return
+    gl.dispose()
     gl = undefined
-    const i = glLive.indexOf(glSlot)
-    if (i >= 0) glLive.splice(i, 1)
+    glLive--
   }
 
   function screen(): Screen {
@@ -256,6 +324,11 @@
 
   function drawPred() {
     clearTimeout(predTimer)
+    if (pred.preds.length) predTimer = setTimeout(judge, 200)
+    if (!visible || !pred.confirmed || !pred.preds.length || (prefs.predictiveEcho !== 'on' && rtt <= 30)) {
+      if (overlay.firstChild) overlay.replaceChildren()
+      return
+    }
     const b = term.buffer.active
     const scr = overlay.parentElement!
     const w = scr.clientWidth / term.cols
@@ -268,29 +341,61 @@
         return s
       }),
     )
-    // Re-judge while predictions are pending so unconfirmed ones expire even without output.
-    if (pred.preds.length) predTimer = setTimeout(judge, 200)
   }
 
   function judge() {
-    pred.update(screen(), performance.now(), 1000 + 2 * rtt)
+    const sample = pred.update(screen(), performance.now(), 1000 + 2 * rtt)
+    if (sample !== undefined) {
+      rtt = rtt ? rtt * 0.8 + sample * 0.2 : sample
+      st().latency = Math.round(rtt)
+    }
     drawPred()
   }
 
-  // Asks before a paste that would run lines immediately (no bracketed paste mode).
-  function pasteOk(text: string) {
-    if (!prefs.confirmMultilinePaste || term.modes.bracketedPasteMode || !/[\r\n]/.test(text)) return true
-    const lines = text.replace(/[\r\n]+$/, '').split(/\r\n|\r|\n/)
-    const preview = lines.slice(0, 5).map((l) => (l.length > 80 ? l.slice(0, 80) + '…' : l))
-    const ok = confirm(`Paste ${lines.length} line${lines.length > 1 ? 's' : ''}? They run immediately.\n\n${preview.join('\n')}${lines.length > 5 ? '\n…' : ''}`)
+  // Wrap each paste according to the receiving program, never the originating pane.
+  function pasteHere(text: string) {
+    pred.reset()
+    drawPred()
+    pasting = true
+    try {
+      term.paste(text)
+    } finally {
+      pasting = false
+    }
+  }
+
+  async function paste(text: string) {
+    if (!text || !canSend()) return
+    const group = peers, generation = gen
+    const dest = (group ?? [pane.key]).map((k) => terms.get(k)!)
+    const unsafe = () => dest.some((d) => !d.term.modes.bracketedPasteMode)
+    const multiline = /[\r\n]/.test(text)
+    const risky = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text)
+    if (risky || (multiline && (group || (prefs.confirmMultilinePaste && unsafe())))) {
+      const names = group ? group.map((k) => paneLabel(paneOf(k)!)).join(', ') : paneLabel(pane)
+      const preview = text.split(/\r\n?|\n/, 9)
+      if (preview.length > 8) preview.splice(7, 2, '… more lines')
+      for (const [i, l] of preview.entries()) {
+        preview[i] = l.slice(0, 160).replace(/[\x00-\x1f\x7f]/g, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, '0')}`) + (l.length > 160 ? '…' : '')
+      }
+      const warning = risky ? 'Includes control characters.' : unsafe() ? 'Lines may run immediately.' : 'This paste goes to multiple terminals.'
+      if (!await askOk(`Paste into ${names}?`, warning, 'Paste', true, preview)) return
+      if (disposed || generation !== gen || peers !== group || !canSend() || dest.some((d) => !d.ready())) return toast('Paste cancelled: destinations changed')
+    }
+    for (const d of dest) d.paste(text)
     term.focus()
-    return ok
+  }
+
+  function clipboard() {
+    if (!navigator.clipboard?.readText) return toast('Use the browser paste shortcut or Shift + right click')
+    const generation = gen, group = peers
+    navigator.clipboard.readText().then((text) => {
+      if (!disposed && visible && generation === gen && group === peers) return paste(text)
+    }, fail)
   }
 
   function finished(code: number) {
     const dur = cmdStart && performance.now() - cmdStart
-    const mark = prompts.at(-1)
-    if (cmdStart && code && mark && !mark.isDisposed) term.registerDecoration({ marker: mark, width: 1 })?.onRender((e) => e.classList.add('cmd-fail'))
     cmdStart = 0
     if (dur < LONG || (visible && !document.hidden)) return
     const ok = code === 0
@@ -300,39 +405,139 @@
       const n = new Notification(hostName(pane.hostId), { body: `${cmdTitle || st().title || 'Command'}: ${ok ? 'done' : `exit ${code}`}` })
       n.onclick = () => {
         window.focus()
+        focusPane(pane.key)
         n.close()
       }
     }
   }
 
-  // Scrolls to the previous (-1) or next (1) shell prompt.
-  function jump(dir: number) {
-    const y = term.buffer.active.viewportY
-    const lines = prompts.filter((m) => !m.isDisposed).map((m) => m.line)
-    const t = dir < 0 ? lines.findLast((l) => l < y) : lines.find((l) => l > y)
-    if (t !== undefined) term.scrollToLine(t)
-    else if (dir > 0) term.scrollToBottom()
-  }
-
   const opts = () => ({
     fontFamily: fontStack(prefs.fontFamily),
-    fontSize: prefs.fontSize,
+    fontSize,
+    fontWeight: prefs.fontWeight,
+    lineHeight: prefs.lineHeight,
+    letterSpacing: prefs.letterSpacing,
+    minimumContrastRatio: prefs.minimumContrastRatio,
+    screenReaderMode: prefs.screenReaderMode,
     theme,
     cursorStyle: prefs.cursorStyle,
     cursorBlink: prefs.cursorBlink,
     scrollback: prefs.scrollback,
   })
 
+  // Use the terminal's grid, not browser text selection (the WebGL surface is a canvas).
+  function touchSelection() {
+    const screen = overlay.parentElement!
+    let anchor = -1, y = 0, moved = false
+    let hold: number | undefined
+    function cell(t: Touch) {
+      const r = screen.getBoundingClientRect()
+      const col = Math.max(0, Math.min(term.cols - 1, Math.floor((t.clientX - r.left) * term.cols / r.width)))
+      const row = Math.max(0, Math.min(term.rows - 1, Math.floor((t.clientY - r.top) * term.rows / r.height)))
+      return (term.buffer.active.viewportY + row) * term.cols + col
+    }
+    function stop() {
+      clearTimeout(hold)
+      if (anchor >= 0) {
+        anchor = -1
+        selecting = false
+        flow()
+      }
+    }
+    screen.addEventListener('touchstart', (e) => {
+      stop()
+      if (e.touches.length !== 1 || term.modes.mouseTrackingMode !== 'none') return
+      const t = e.touches[0]
+      y = t.clientY
+      moved = false
+      hold = window.setTimeout(() => {
+        anchor = cell(t)
+        selecting = true
+        flow()
+        term.select(anchor % term.cols, Math.floor(anchor / term.cols), 1)
+      }, 450)
+    }, { passive: true })
+    screen.addEventListener('touchmove', (e) => {
+      if (e.touches.length !== 1 || term.modes.mouseTrackingMode !== 'none') return
+      const t = e.touches[0]
+      if (anchor >= 0) {
+        const end = cell(t), start = Math.min(anchor, end)
+        term.select(start % term.cols, Math.floor(start / term.cols), Math.abs(anchor - end) + 1)
+      } else {
+        if (Math.abs(y - t.clientY) < 5 && !moved) return
+        clearTimeout(hold)
+        moved = true
+        const height = screen.clientHeight / term.rows
+        const lines = Math.trunc((y - t.clientY) / height)
+        if (lines) term.scrollLines(lines)
+        y -= lines * height
+      }
+      if (e.cancelable) e.preventDefault()
+      e.stopPropagation()
+    }, { passive: false, capture: true })
+    screen.addEventListener('touchend', (e) => {
+      if (anchor >= 0) {
+        if (e.cancelable) e.preventDefault()
+        const t = e.changedTouches[0]
+        if (prefs.copyOnSelect) copyText(term.getSelection())
+        else context(t.clientX, t.clientY)
+      }
+      stop()
+    })
+    screen.addEventListener('touchcancel', stop)
+    return stop
+  }
+
+  function context(x: number, y: number) {
+    menu = { x, y, items: [
+      { label: 'Copy', hint: hint('copy'), disabled: !term.hasSelection(), run: () => copyText(term.getSelection()) },
+      { label: 'Paste', hint: hint('paste'), disabled: !ready(), run: clipboard },
+      { label: 'Keyboard selection', hint: hint('copyMode'), run: () => find.selectMode() },
+      { label: 'Find…', hint: hint('find'), run: () => find.open() },
+      ...commands.menu(),
+      '-',
+      { label: 'Clear scrollback', run: () => { commands.reset(); term.clear() } },
+      { label: 'Split right', hint: hint('splitRight'), run: () => splitPane(pane.key, 'row') },
+      { label: 'Split down', hint: hint('splitDown'), run: () => splitPane(pane.key, 'col') },
+      '-',
+      { label: 'Detach', hint: hint('detach'), disabled: !pane.sessionId, run: () => detachPane(pane.key) },
+      { label: 'Restart session…', disabled: !ready(), run: restartLive },
+      { label: 'Close pane…', run: () => closePane(pane.key) },
+    ] }
+  }
+
+  function key(e: KeyboardEvent) {
+    if (e.type !== 'keydown' || e.isComposing) return true
+    if (find.key(e)) return false
+    const action = shortcut(e)
+    if (action === 'fontUp' || action === 'fontDown' || action === 'fontReset') {
+      const size = Math.min(32, Math.max(8, fontSize + (action === 'fontUp' ? 1 : -1)))
+      fontDelta = action === 'fontReset' ? 0 : size - prefs.fontSize
+    } else if (action === 'copy') {
+      if (term.hasSelection()) copyText(term.getSelection())
+    } else if (action === 'paste') {
+      if ((e.code === 'KeyV' && (e.ctrlKey || e.metaKey) && !e.altKey) || (e.shiftKey && e.code === 'Insert')) return false
+      clipboard()
+    } else if (action === 'find') find.open()
+    else if (action === 'copyMode') find.selectMode()
+    else if (action === 'prevPrompt' || action === 'nextPrompt') commands.jump(action === 'prevPrompt' ? -1 : 1)
+    else if (action === 'prevFailed' || action === 'nextFailed') commands.jump(action === 'prevFailed' ? -1 : 1, true)
+    else if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+      const r = el.getBoundingClientRect()
+      context(r.left + 8, r.top + 8)
+    } else return true
+    e.preventDefault()
+    return false
+  }
+
   onMount(() => {
     term = new Terminal({ allowProposedApi: true, ...opts() })
     fit = new FitAddon()
-    search = new SearchAddon()
     term.loadAddon(fit)
-    term.loadAddon(search)
     term.loadAddon(new WebLinksAddon())
     term.loadAddon(new UnicodeGraphemesAddon())
     // OSC 52 may set the local clipboard but never read it: reads answer ''.
-    term.loadAddon(new ClipboardAddon(undefined, { readText: () => '', writeText: (_, t) => void (t && copyText(t)) }))
+    term.loadAddon(new ClipboardAddon(undefined, { readText: () => '', writeText: (_, t) => void (!replaying && t && copyText(t)) }))
     term.loadAddon(new ImageAddon())
     // tmux 3.5a crashes on sixel once DA1 advertises it (the image addon adds "4"): tmux sessions get a reply
     // without it, so tmux draws placeholders instead. Registered after the addon, so it runs first.
@@ -352,6 +557,7 @@
     overlay = document.createElement('div')
     overlay.className = 'pred'
     term.element!.querySelector('.xterm-screen')!.append(overlay)
+    const stopTouch = touchSelection()
 
     term.parser.registerOscHandler(7, (d) => {
       try {
@@ -360,74 +566,57 @@
       } catch {}
       return true
     })
-    term.parser.registerOscHandler(133, (d) => {
-      const [k, code] = d.split(';')
-      if (k === 'A') prompts = [...prompts.filter((m) => !m.isDisposed), term.registerMarker(0)]
-      else if (k === 'C') (cmdStart = performance.now()), (cmdTitle = '')
-      else if (k === 'D') finished(Number(code) || 0)
-      return true
-    })
     term.onTitleChange((t) => {
       st().title = t
       if (cmdStart && !cmdTitle) cmdTitle = t
     })
     term.onBell(() => {
-      if (!visible) st().bell = true
+      if (!replaying && !visible) st().bell = true
     })
 
     term.onData(input)
-    term.onBinary((d) => sendBytes(Uint8Array.from(d, (c) => c.charCodeAt(0))))
+    term.onBinary((d) => ready() && sendBytes(Uint8Array.from(d, (c) => c.charCodeAt(0))))
     term.onResize(({ cols, rows }) => {
       send({ type: 'resize', cols, rows })
       pred.reset()
       drawPred()
     })
-    term.onWriteParsed(() => pred.preds.length && judge())
+    term.onWriteParsed(() => {
+      if (pred.preds.length) judge()
+      else if (pred.confirmed) pred.reset()
+    })
     term.onScroll(drawPred)
-    term.attachCustomKeyEventHandler((e) => {
-      if (e.type !== 'keydown' || !e.ctrlKey || e.altKey || e.metaKey) return true
-      const zoom = ({ '=': 1, '+': 1, '-': -1, '0': 0 } as Record<string, number>)[e.key]
-      if (zoom !== undefined) {
-        e.preventDefault()
-        prefs.fontSize = zoom ? Math.min(32, Math.max(8, prefs.fontSize + zoom)) : defaultPrefs.fontSize
-        return false
-      }
-      if (!e.shiftKey) return true
-      if (e.code === 'KeyC') {
-        e.preventDefault()
-        copyText(term.getSelection())
-        return false
-      }
-      // Skip xterm and let the browser fire its native paste event, which xterm handles.
-      if (e.code === 'KeyV') return false
-      if (e.code === 'KeyF') {
-        e.preventDefault()
-        searching = true
-        return false
-      }
-      if (e.code === 'ArrowUp' || e.code === 'ArrowDown') {
-        e.preventDefault()
-        jump(e.code === 'ArrowUp' ? -1 : 1)
-        return false
-      }
-      return true
-    })
+    term.attachCustomKeyEventHandler(key)
 
-    // Capture phase: runs before xterm's own paste handler on its textarea.
-    el.addEventListener(
-      'paste',
-      (e) => {
-        if (pasteOk(e.clipboardData?.getData('text/plain') ?? '')) return
-        e.preventDefault()
-        e.stopPropagation()
-      },
-      true,
-    )
-    el.addEventListener('contextmenu', (e) => {
-      if (!prefs.rightClickPaste || !navigator.clipboard?.readText) return
+    el.addEventListener('paste', (e) => {
+      if (!e.clipboardData) return
       e.preventDefault()
-      navigator.clipboard.readText().then((t) => t && pasteOk(t) && term.paste(t), fail)
+      e.stopPropagation()
+      paste(e.clipboardData.getData('text/plain'))
+    }, true)
+    el.addEventListener('contextmenu', (e) => {
+      if (e.shiftKey || term.modes.mouseTrackingMode !== 'none') return
+      e.preventDefault()
+      e.stopPropagation()
+      if ('pointerType' in e && e.pointerType === 'touch') return
+      if (prefs.rightClickPaste && navigator.clipboard) clipboard()
+      else context(e.clientX, e.clientY)
+    }, true)
+
+    // Throttle streaming output during a drag, but don't pause applications using mouse reporting.
+    const release = () => {
+      if (!selecting) return
+      selecting = false
+      flow()
+    }
+    el.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || e.pointerType !== 'mouse' || (term.modes.mouseTrackingMode !== 'none' && !e.shiftKey)) return
+      selecting = true
+      flow()
     })
+    window.addEventListener('pointerup', release)
+    window.addEventListener('pointercancel', release)
+    window.addEventListener('blur', release)
     // After xterm's document-level mouseup has finished the selection.
     el.addEventListener('mouseup', () =>
       setTimeout(() => {
@@ -439,17 +628,23 @@
     const onVisibility = () => !document.hidden && visible && seen()
     document.addEventListener('visibilitychange', onVisibility)
 
-    terms.set(pane.key, sendBytes)
+    terms.set(pane.key, {
+      term, ready, send: sendBytes, paste: pasteHere, restart: restartLive,
+      lastRange: () => commands?.lastRange(), find: (options) => find.open(options),
+    })
     const ro = new ResizeObserver(fitNow)
     ro.observe(el)
-    const ping = setInterval(() => send({ type: 'ping', t: performance.now() }), 5000)
+    mounted = true
     start()
 
     return () => {
       disposed = true
+      stopTouch()
       clearTimeout(timer)
       clearTimeout(predTimer)
-      clearInterval(ping)
+      window.removeEventListener('pointerup', release)
+      window.removeEventListener('pointercancel', release)
+      window.removeEventListener('blur', release)
       document.removeEventListener('visibilitychange', onVisibility)
       document.fonts.removeEventListener('loadingdone', onFonts)
       terms.delete(pane.key)
@@ -462,7 +657,7 @@
 
   $effect(() => {
     Object.assign(term.options, opts())
-    overlay.style.font = `${prefs.fontSize}px ${fontStack(prefs.fontFamily)}`
+    overlay.style.font = `${prefs.fontWeight} ${fontSize}px ${fontStack(prefs.fontFamily)}`
     if (!prefs.ligatures && lig) lig.dispose(), (lig = undefined)
     // Loaded on demand: the addon is large and off by default.
     else if (prefs.ligatures && !lig)
@@ -471,7 +666,7 @@
         .catch(() => (lig = undefined))
     fitNow()
     pred.reset()
-    drawPred()
+    untrack(drawPred)
   })
 
   $effect(() => {
@@ -479,33 +674,17 @@
       untrack(seen)
       untrack(glOn)
       requestAnimationFrame(fitNow)
-    } else {
-      glSlot.shown = false
     }
   })
 
   // Several terminals can be on screen; only the focused pane's takes the keyboard.
   $effect(() => {
-    if (focused && visible) requestAnimationFrame(() => term.focus())
+    if (!focused || !visible) return
+    const frame = requestAnimationFrame(() => {
+      if (!document.querySelector('dialog[open], [popover]:popover-open[role=menu]')) term.focus()
+    })
+    return () => cancelAnimationFrame(frame)
   })
-
-  $effect(() => {
-    if (searching) searchInput?.focus()
-  })
-
-  function closeSearch() {
-    searching = false
-    search.clearDecorations()
-    term.focus()
-  }
-
-  function searchKey(e: KeyboardEvent) {
-    if (e.key === 'Enter') {
-      e.preventDefault()
-      if (e.shiftKey) search.findPrevious(query)
-      else search.findNext(query)
-    } else if (e.key === 'Escape') closeSearch()
-  }
 
   function dragover(e: DragEvent) {
     if (!e.dataTransfer?.types.includes('Files')) return
@@ -535,16 +714,15 @@
   const arrow = (c: string) => (term.modes.applicationCursorKeysMode ? '\x1bO' : '\x1b[') + c
 </script>
 
-<div class="term-wrap" class:sync style:background={theme.background} style:--pred-bg={theme.background} style:--pred-fg={theme.foreground}>
-  <div class="term" bind:this={el} role="region" aria-label="Terminal, drop files to upload" ondragover={dragover} ondrop={drop}></div>
-  {#if sync}<span class="badge">synced input</span>{/if}
-  {#if searching}
-    <div class="term-search">
-      <input bind:this={searchInput} bind:value={query} onkeydown={searchKey} placeholder="Search" aria-label="Search terminal" />
-      <button class="icon" aria-label="Previous match" onclick={() => search.findPrevious(query)}><Icon name="chevron-up" /></button>
-      <button class="icon" aria-label="Next match" onclick={() => search.findNext(query)}><Icon name="chevron-down" /></button>
-      <button class="icon" aria-label="Close search" onclick={closeSearch}><Icon name="x" /></button>
-    </div>
+<div class="term-wrap" class:sync={!!peers} style:background={theme.background} style:--pred-bg={theme.background} style:--pred-fg={theme.foreground}>
+  <div class="term" bind:this={el} role="region" aria-label="Terminal on {paneLabel(pane)}, drop files to upload" ondragover={dragover} ondrop={drop}></div>
+  {#if mounted}
+    <Commands bind:this={commands} {term} {pane} onstart={() => { pred.reset(); drawPred(); cmdStart = performance.now(); cmdTitle = '' }}
+      onfinish={finished} {paste} openFile={(path, line, column) => editAt(pane.key, path, line, column)} />
+    <Find bind:this={find} {term} {pane} lastRange={() => commands.lastRange()} {visible} {focused} />
+  {/if}
+  {#if menu}
+    <Menu {...menu} label="Terminal actions" onclose={() => (menu = null)} />
   {/if}
   {#if notice || uploading}
     <div class="term-notice" role="status">
@@ -556,6 +734,9 @@
     </div>
   {/if}
   <div class="keys" role="toolbar" aria-label="Terminal keys">
+    <button onpointerdown={keep} aria-label="Terminal actions" onclick={(e) => context(e.clientX, e.clientY)}>···</button>
+    <button onpointerdown={keep} onclick={() => find.selectMode()}>Select</button>
+    <button onpointerdown={keep} onclick={clipboard}>Paste</button>
     <button onpointerdown={keep} onclick={() => term.input('\x1b')}>Esc</button>
     <button onpointerdown={keep} onclick={() => term.input('\t')}>Tab</button>
     <button onpointerdown={keep} aria-pressed={ctrl} onclick={() => (ctrl = !ctrl)}>Ctrl</button>
@@ -573,14 +754,16 @@
   .term-wrap { flex-direction: column; }
   .term { min-height: 0; }
   .sync::after { content: ''; position: absolute; inset: 0; box-shadow: inset 0 0 0 2px var(--orange); pointer-events: none; z-index: 9; }
-  .badge { position: absolute; left: 8px; bottom: 8px; z-index: 10; padding: 1px 6px; border-radius: 3px; background: var(--orange); color: var(--on-color); font-size: 11px; font-weight: 600; pointer-events: none; }
   .keys { display: none; flex: none; gap: 4px; padding: 4px; overflow-x: auto; background: var(--bg3); border-top: 1px solid var(--line); }
-  @media (pointer: coarse) { .keys { display: flex; } }
+  @media (pointer: coarse) {
+    .term-wrap:not(:has(:global(.selection))) .keys { display: flex; }
+    .keys button { min-height: 40px; }
+    .term-notice { bottom: 56px; }
+  }
   .keys button { flex: none; min-width: 38px; padding: 6px 8px; font-family: var(--mono); }
   .keys button[aria-pressed='true'] { background: var(--accent); color: var(--on-color); }
   /* xterm.css paints the viewport black, which shows as a dark fringe at fractional edges of light themes */
   .term :global(.xterm-viewport) { background-color: transparent; }
   .term :global(.pred) { position: absolute; inset: 0; z-index: 7; pointer-events: none; }
   .term :global(.pred span) { position: absolute; white-space: pre; background: var(--pred-bg); color: color-mix(in srgb, var(--pred-fg) 60%, var(--pred-bg)); text-decoration: underline; }
-  .term :global(.cmd-fail) { width: 3px !important; margin-left: -5px; background: var(--bad); }
 </style>

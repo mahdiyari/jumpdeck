@@ -16,7 +16,12 @@ set -e JUMPDECK_TMUX
 function __jd_prompt --on-event fish_prompt
     __jd_osc "7;file://$hostname"(string escape --style=url -- $PWD)
     __jd_osc '133;A'
-    # shortcut: fish draws the prompt after this event, so B lands before the prompt text; good enough for marks.
+end
+
+# The fish_prompt event fires before the prompt is rendered. Mark input after its last character.
+functions --copy fish_prompt __jd_fish_prompt
+function fish_prompt
+    __jd_fish_prompt
     __jd_osc '133;B'
 end
 

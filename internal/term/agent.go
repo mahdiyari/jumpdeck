@@ -15,7 +15,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 
 	"github.com/mahdiyari/jumpdeck/internal/progress"
@@ -64,9 +63,9 @@ func agentSum(name string) (string, error) {
 	return sum, nil
 }
 
-// installAgent puts the host's build in ~/.jumpdeck unless it is there already (have: the host's .sum file), and
-// checks that it runs: home may be mounted noexec. The .sum goes last, so an interrupted install is redone.
-func installAgent(ctx context.Context, client *ssh.Client, sc *sftp.Client, dir, uname, have string) error {
+// The checksum records a complete upload, not permission to run it. Probe execution separately so a noexec
+// mount never causes repeated uploads and changing the mount options takes effect on the next launch.
+func (m *Manager) installAgent(ctx context.Context, client *ssh.Client, hostID int64, dir, uname, have string, runs bool) error {
 	arch := agentArch(uname)
 	if arch == "" {
 		return fmt.Errorf("no agent build for %q", uname)
@@ -77,8 +76,16 @@ func installAgent(ctx context.Context, client *ssh.Client, sc *sftp.Client, dir,
 		return err
 	}
 	if have == sum {
+		if !runs {
+			return errors.New("installed agent cannot run (check ~/.jumpdeck permissions or noexec)")
+		}
 		return nil
 	}
+	sc, release, err := m.pool.SFTP(ctx, hostID)
+	if err != nil {
+		return err
+	}
+	defer release()
 	f, err := agents.Open(name)
 	if err != nil {
 		return err
@@ -92,11 +99,14 @@ func installAgent(ctx context.Context, client *ssh.Client, sc *sftp.Client, dir,
 	if err := upload(sc, dir+"/jumpdeck-agent", f, 0o755); err != nil {
 		return err
 	}
+	if err := upload(sc, dir+"/jumpdeck-agent.sum", strings.NewReader(sum), 0o600); err != nil {
+		return err
+	}
 	progress.Step(ctx, "Checking that the agent runs")
 	if _, err := output(client, agentCmd+" ls"); err != nil {
 		return fmt.Errorf("agent does not run: %w", err)
 	}
-	return upload(sc, dir+"/jumpdeck-agent.sum", strings.NewReader(sum), 0o644)
+	return nil
 }
 
 // agentInput frames keyboard input and resizes for an agent client; both come from more than one goroutine.
@@ -124,23 +134,21 @@ func (a *agentInput) resize(cols, rows int) { a.frame(termio.Resize, termio.Size
 
 // attachAgent runs an agent client channel for the attachment. It reads the agent's replay, then pipes the live
 // output into a.ch. The first attach starts the session (s.launch).
-func (m *Manager) attachAgent(ctx context.Context, s *Session, a *attachment, cols, rows int) (*live, []byte, bool, *closeErr) {
-	client, release, err := m.pool.Get(ctx, s.HostID)
-	if err != nil {
-		return nil, nil, false, unreachable(err)
-	}
-	defer release()
+func (m *Manager) attachAgent(ctx context.Context, client *ssh.Client, s *Session, a *attachment, cols, rows int) (*live, *closeErr) {
 	s.mu.Lock()
 	launch := s.launch
 	s.mu.Unlock()
 	cmd := agentCmd + " attach " + s.ID
 	if launch != "" {
+		progress.Step(ctx, "Starting the shell with the Jumpdeck agent")
 		cmd = agentCmd + " new " + s.ID + " " + strconv.Itoa(cols) + " " + strconv.Itoa(rows) + " " + launch
+	} else {
+		progress.Step(ctx, "Attaching to the Jumpdeck agent")
 	}
 
 	ss, err := client.NewSession()
 	if err != nil {
-		return nil, nil, false, unreachable(err)
+		return nil, unreachable(err)
 	}
 	var stderr bytes.Buffer
 	ss.Stderr = &stderr
@@ -158,33 +166,47 @@ func (m *Manager) attachAgent(ctx context.Context, s *Session, a *attachment, co
 	}
 	if err != nil {
 		ss.Close()
-		return nil, nil, false, unreachable(err)
+		return nil, unreachable(err)
 	}
 
 	br := bufio.NewReaderSize(stdout, 64<<10)
 	stop := context.AfterFunc(ctx, func() { ss.Close() })
-	var replay []byte
-	alt := false
+	progress.Step(ctx, "Restoring terminal output")
+	var ack func()
 	for {
 		typ, p, err := termio.ReadFrame(br)
 		if err != nil {
 			stop()
+			if !errors.Is(err, io.EOF) {
+				ss.Close() // malformed stream: the bridge may still be waiting for input
+			}
 			werr := ss.Wait()
 			ss.Close()
 			var ee *ssh.ExitError
 			if errors.As(werr, &ee) && ee.ExitStatus() == 3 {
 				m.forget(s)
-				return nil, nil, false, &closeErr{closeNotFound, "session ended"}
+				return nil, &closeErr{closeNotFound, "The agent session no longer exists"}
 			}
 			if msg := strings.TrimSpace(stderr.String()); msg != "" {
 				err = errors.New(msg)
+			} else if werr != nil && errors.Is(err, io.EOF) {
+				err = werr
 			}
-			return nil, nil, false, unreachable(err)
+			return nil, unreachable(fmt.Errorf("agent stopped before replay: %w", err))
 		}
 		if typ == termio.Output {
-			replay = append(replay, p...)
+			if len(a.replay)+len(p) > termio.Scrollback+1024 {
+				stop()
+				ss.Close()
+				return nil, unreachable(errors.New("agent replay exceeds the scrollback limit"))
+			}
+			a.replay = append(a.replay, p...)
+		} else if typ == termio.Replay && len(p) == 1 {
+			a.truncated = p[0]&termio.Truncated != 0
+			a.detached = p[0]&termio.Detached != 0
+			ack = func() { in.frame(termio.Ack, nil) }
 		} else if typ == termio.Ready {
-			alt = len(p) > 0 && p[0] == 1
+			a.alt = len(p) > 0 && p[0] == 1
 			break
 		}
 	}
@@ -196,7 +218,7 @@ func (m *Manager) attachAgent(ctx context.Context, s *Session, a *attachment, co
 	s.mu.Unlock()
 
 	done := make(chan struct{})
-	l := &live{ss: ss, in: in, resize: in.resize, done: done}
+	l := &live{ss: ss, in: in, resize: in.resize, done: done, ack: ack}
 	go func() {
 		defer close(done)
 		for {
@@ -214,9 +236,10 @@ func (m *Manager) attachAgent(ctx context.Context, s *Session, a *attachment, co
 			case termio.Exit:
 				if len(p) == 4 {
 					l.exit, l.exited = int(int32(binary.BigEndian.Uint32(p))), true
+					return
 				}
 			}
 		}
 	}()
-	return l, replay, alt, nil
+	return l, nil
 }

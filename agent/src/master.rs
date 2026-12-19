@@ -6,7 +6,7 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::FromRawFd;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
@@ -17,23 +17,25 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use crate::frame::{self, EXIT, HELLO, INPUT, OUTPUT, READY, RESIZE};
+use crate::frame::{self, ACK, DETACHED, EXIT, HELLO, INPUT, OUTPUT, READY, REPLAY, RESIZE, TRUNCATED};
 use crate::pty;
-use crate::replay::{Modes, Ring};
+use crate::replay::Ring;
 
 const KILL_GRACE: Duration = Duration::from_secs(5);
+const EXIT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 struct Session {
-    pty: File,
     pid: i32,
     state: Mutex<State>,
+    finished: mpsc::Sender<()>, // explicit kill or delivery of the final output and exit status
 }
 
 #[derive(Default)]
 struct State {
+    pty: Option<Arc<File>>, // dropped when the child exits, before draining its final output
     ring: Ring,
-    modes: Modes,
     cur: Option<Client>,
+    exit: Option<i32>,
 }
 
 struct Client {
@@ -60,6 +62,9 @@ pub fn run(spec: &[String]) -> ! {
     };
     let dir = crate::sock_dir();
     if let Err(e) = fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir) {
+        fail(&e)
+    }
+    if let Err(e) = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)) {
         fail(&e)
     }
     let path = dir.join(format!("{id}.sock"));
@@ -92,11 +97,14 @@ pub fn run(spec: &[String]) -> ! {
     drop((shell, tty)); // our copies of the terminal: the PTY hangs up once the shell's are gone
     drop(ready);
 
-    let s = Arc::new(Session { pty: master, pid: child.id() as i32, state: Mutex::default() });
+    let master = Arc::new(master);
+    let state = State { pty: Some(master.clone()), ..State::default() };
+    let (finished, finish_rx) = mpsc::channel();
+    let s = Arc::new(Session { pid: child.id() as i32, state: Mutex::new(state), finished });
     let (done_tx, done_rx) = mpsc::channel();
     {
         let s = s.clone();
-        thread::spawn(move || pump(&s, done_tx));
+        thread::spawn(move || pump(&s, &master, done_tx));
     }
     {
         let s = s.clone();
@@ -110,24 +118,27 @@ pub fn run(spec: &[String]) -> ! {
     }
 
     let status = child.wait();
-    let _ = fs::remove_file(&path); // from now on the session is gone for new attaches
+    s.state.lock().unwrap().pty = None;
     // Background jobs may still hold the terminal open; don't wait on them for long.
     let _ = done_rx.recv_timeout(Duration::from_secs(1));
     let code = match status {
         Ok(st) => st.code().unwrap_or_else(|| 128 + st.signal().unwrap_or(0)),
         Err(_) => -1,
     };
-    let tx = s.state.lock().unwrap().cur.as_ref().map(|c| c.tx.clone());
+    let tx = {
+        let mut st = s.state.lock().unwrap();
+        st.exit = Some(code);
+        st.cur.as_ref().map(|c| c.tx.clone())
+    };
     if let Some(tx) = tx {
-        let _ = tx.send((EXIT, code.to_be_bytes().to_vec()));
-        // The writer hangs up once the exit frame is out.
-        for _ in 0..50 {
-            if s.state.lock().unwrap().cur.is_none() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
+        // A stalled client must not prevent expiry.
+        thread::spawn(move || {
+            let _ = tx.send((EXIT, code.to_be_bytes().to_vec()));
+        });
     }
+    // Keep only the in-memory ring and exit status behind the private socket. A failed transfer can retry.
+    let _ = finish_rx.recv_timeout(EXIT_TTL);
+    let _ = fs::remove_file(&path);
     std::process::exit(0)
 }
 
@@ -147,24 +158,25 @@ fn listen(path: &Path) -> io::Result<Option<UnixListener>> {
 
 /// Copies terminal output into the replay state and to the client. Blocking on a slow client stops reading the
 /// PTY, which throttles the shell instead of buffering here.
-fn pump(s: &Session, done: mpsc::Sender<()>) {
+fn pump(s: &Session, mut pty: &File, done: mpsc::Sender<()>) {
     let mut buf = vec![0; 32 << 10];
     loop {
-        let n = match (&s.pty).read(&mut buf) {
+        let n = match pty.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => break, // EIO once the shell and everything it started have closed the terminal
         };
-        let chunk = buf[..n].to_vec();
         let tx = {
             let mut st = s.state.lock().unwrap();
-            st.ring.write(&chunk);
-            st.modes.feed(&chunk);
+            if st.exit.is_some() {
+                break;
+            }
+            st.ring.write(&buf[..n]);
             st.cur.as_ref().map(|c| c.tx.clone())
         };
         if let Some(tx) = tx {
-            let _ = tx.send((OUTPUT, chunk));
+            let _ = tx.send((OUTPUT, buf[..n].to_vec()));
         }
     }
     let _ = done.send(());
@@ -181,39 +193,54 @@ fn serve(s: &Session, conn: UnixStream, id: u64) {
     };
     let _ = conn.set_read_timeout(None);
     if hello[0] == b'k' {
-        // SAFETY: signals the shell's process group.
-        unsafe { libc::kill(-s.pid, libc::SIGHUP) };
-        let pid = s.pid;
-        thread::spawn(move || {
-            thread::sleep(KILL_GRACE);
-            unsafe { libc::kill(-pid, libc::SIGKILL) };
-        });
+        let _ = s.finished.send(());
+        // A retained exit has no process group to signal; its PID may have been reused.
+        for signal in [libc::SIGHUP, libc::SIGKILL] {
+            if signal == libc::SIGKILL {
+                thread::sleep(KILL_GRACE);
+            }
+            let st = s.state.lock().unwrap();
+            if st.pty.is_none() {
+                break;
+            }
+            // SAFETY: signals the shell's process group.
+            unsafe { libc::kill(-s.pid, signal) };
+        }
         return;
-    }
-    if let Some((cols, rows)) = frame::parse_size(&hello[1..]) {
-        pty::resize(&s.pty, cols, rows);
     }
 
     let Ok(handle) = conn.try_clone() else { return };
     let (tx, rx) = mpsc::sync_channel(16);
-    let (replay, alt) = {
+    let (replay, alt, flags, pty) = {
         let mut st = s.state.lock().unwrap();
+        if let (Some(pty), Some((cols, rows))) = (&st.pty, frame::parse_size(&hello[1..])) {
+            pty::resize(pty, cols, rows);
+        }
+        let (replay, alt, truncated) = st.ring.replay();
+        let mut flags = if truncated { TRUNCATED } else { 0 };
+        if let Some(code) = st.exit {
+            flags |= DETACHED;
+            let _ = tx.send((EXIT, code.to_be_bytes().to_vec()));
+        }
         if let Some(old) = st.cur.replace(Client { id, tx, conn: handle }) {
             let _ = old.conn.shutdown(Shutdown::Both);
         }
-        let mut replay = st.ring.bytes();
-        replay.extend(st.modes.restore());
-        (replay, st.modes.alt)
+        (replay, alt, flags, st.pty.clone())
     };
     thread::scope(|sc| {
-        sc.spawn(|| read_input(s, reader, id));
+        sc.spawn(|| read_input(s, reader, id, pty.as_deref()));
         let w = &conn;
-        let ok = replay.chunks(32 << 10).all(|c| frame::write(w, OUTPUT, c).is_ok())
+        let ok = frame::write(w, REPLAY, &[flags]).is_ok()
+            && replay.chunks(32 << 10).all(|c| frame::write(w, OUTPUT, c).is_ok())
             && frame::write(w, READY, &[u8::from(alt)]).is_ok();
         if ok {
-            // Ends when the client is dropped (its sender goes with it) or after the exit frame.
-            for (typ, p) in rx {
-                if frame::write(w, typ, &p).is_err() || typ == EXIT {
+            while let Ok((typ, p)) = rx.recv() {
+                if frame::write(w, typ, &p).is_err() {
+                    break;
+                }
+                if typ == EXIT {
+                    // read_input drops the sender on ACK or disconnect. Older clients wait for EOF.
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
                     break;
                 }
             }
@@ -222,15 +249,22 @@ fn serve(s: &Session, conn: UnixStream, id: u64) {
     });
 }
 
-fn read_input(s: &Session, mut r: BufReader<UnixStream>, id: u64) {
+fn read_input(s: &Session, mut r: BufReader<UnixStream>, id: u64, pty: Option<&File>) {
     while let Ok((typ, p)) = frame::read(&mut r) {
-        match typ {
-            INPUT => {
-                let _ = (&s.pty).write_all(&p); // fails only once the shell is gone; the exit frame follows
+        match (typ, pty) {
+            (ACK, _) => {
+                let st = s.state.lock().unwrap();
+                if st.exit.is_some() && st.cur.as_ref().is_some_and(|c| c.id == id) {
+                    let _ = s.finished.send(());
+                }
+                break;
             }
-            RESIZE => {
+            (INPUT, Some(mut pty)) => {
+                let _ = pty.write_all(&p);
+            }
+            (RESIZE, Some(pty)) => {
                 if let Some((cols, rows)) = frame::parse_size(&p) {
-                    pty::resize(&s.pty, cols, rows);
+                    pty::resize(pty, cols, rows);
                 }
             }
             _ => {}

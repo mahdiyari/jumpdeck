@@ -3,6 +3,7 @@ package term
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"embed"
 	"errors"
 	"fmt"
@@ -14,9 +15,12 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
+
+	"github.com/mahdiyari/jumpdeck/internal/progress"
 )
 
 //go:embed all:shell
@@ -25,14 +29,50 @@ var shellFiles embed.FS
 // tmuxCmd runs Jumpdeck's own tmux server, so the user's tmux is untouched. -u: UTF-8 whatever the locale.
 const tmuxCmd = `tmux -u -L jumpdeck -f "$HOME/.jumpdeck/tmux.conf"`
 
-// probeScript runs under sh and prints: tmux -V, login shell, $HOME, 1 if terminfo has tmux-256color, uname -sm,
-// and the installed agent's checksum.
+// Hash the embedded files once. Check their presence in the same probe so deleting a file repairs the install.
+type shellFile struct {
+	name string
+	data []byte
+}
+
+var integration, shellSum, checkFiles = func() ([]shellFile, string, string) {
+	var files []shellFile
+	var check strings.Builder
+	hash := sha256.New()
+	err := fs.WalkDir(shellFiles, "shell", func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		data, err := shellFiles.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		name := strings.TrimPrefix(p, "shell/")
+		files = append(files, shellFile{name, data})
+		fmt.Fprintf(hash, "%s:%d:", name, len(data))
+		hash.Write(data)
+		fmt.Fprintf(&check, `[ -r "$d/%s" ] && `, name)
+		return nil
+	})
+	if err != nil {
+		panic(err)
+	}
+	return files, fmt.Sprintf("%x", hash.Sum(nil)), check.String()
+}()
+
+// The first seven lines are tmux version, shell, home, terminfo, machine, agent checksum, integration stamp.
+// Session lists and successful probes follow in the same SSH command.
 // No backslash pairs or single quotes inside: it is single-quoted for whatever the login shell is (fish too).
-const probeScript = `v=$(tmux -V 2>/dev/null); s=${SHELL:-$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f7)}; t=0; ` +
+var probeScript = `v=$(tmux -V 2>/dev/null); s=${SHELL:-$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f7)}; t=0; ` +
 	`for f in "$HOME"/.terminfo/*/tmux-256color /etc/terminfo/*/tmux-256color /lib/terminfo/*/tmux-256color ` +
 	`/usr/share/terminfo/*/tmux-256color /usr/lib/terminfo/*/tmux-256color; do [ -e "$f" ] && t=1; done; ` +
 	`infocmp tmux-256color >/dev/null 2>&1 && t=1; ` +
-	`printf "%s\n" "$v" "$s" "$HOME" "$t" "$(uname -sm)" "$(cat "$HOME/.jumpdeck/jumpdeck-agent.sum" 2>/dev/null)"`
+	`d="$HOME/.jumpdeck"; printf "%s\n" "$v" "$s" "$HOME" "$t" "$(uname -sm)" ` +
+	`"$([ -f "$d/jumpdeck-agent" ] && cat "$d/jumpdeck-agent.sum" 2>/dev/null)" ` +
+	`"$(` + checkFiles + `cat "$d/shell.sum" 2>/dev/null)"`
+
+const sessionProbe = `; if [ -n "$v" ]; then ` + tmuxCmd + ` list-sessions -F "#{session_name}" 2>/dev/null; echo tmux-ok; fi; ` +
+	`[ -x "$d/jumpdeck-agent" ] && "$d/jumpdeck-agent" ls 2>/dev/null && echo agent-ok; :`
 
 type remote struct {
 	tmux   bool   // tmux >= 2.6
@@ -42,15 +82,19 @@ type remote struct {
 
 var tmuxVersion = regexp.MustCompile(`(\d+)\.(\d+)`)
 
-// prepare probes the host and uploads the shell integration, and with wantAgent the agent.
-// An error means: plain shell, no integration.
-func (m *Manager) prepare(ctx context.Context, client *ssh.Client, hostID int64, wantAgent bool) (remote, error) {
-	out, err := output(client, "sh -c "+ShellQuote(probeScript))
+// prepare needs only one SSH command on a warm host, no SFTP. An error means plain shell, no integration.
+func (m *Manager) prepare(ctx context.Context, client *ssh.Client, hostID int64, persist string) (remote, error) {
+	script := probeScript
+	if persist != "off" {
+		script += sessionProbe
+	}
+	started := time.Now()
+	out, err := output(client, "sh -c "+ShellQuote(script))
 	if err != nil {
 		return remote{}, fmt.Errorf("probe: %w", err)
 	}
 	f := strings.Split(string(out), "\n")
-	if len(f) < 6 || !strings.HasPrefix(f[2], "/") {
+	if len(f) < 8 || !strings.HasPrefix(f[2], "/") {
 		return remote{}, errors.New("probe: unexpected output")
 	}
 	ver, sh, home := f[0], f[1], f[2]
@@ -82,36 +126,44 @@ func (m *Manager) prepare(ctx context.Context, client *ssh.Client, hostID int64,
 		r.launch = sh + " -l"
 	}
 
-	sc, release, err := m.pool.SFTP(ctx, hostID)
-	if err != nil {
-		return remote{}, err
-	}
-	defer release()
 	dir := home + "/.jumpdeck"
-	if err := sc.MkdirAll(dir + "/zsh"); err != nil {
-		return remote{}, err
-	}
-	if err := sc.Chmod(dir, 0o700); err != nil {
-		return remote{}, err
-	}
-	err = fs.WalkDir(shellFiles, "shell", func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return err
-		}
-		data, err := shellFiles.ReadFile(p)
+	stamp := shellSum + ":" + term
+	if f[6] != stamp {
+		progress.Step(ctx, "Installing shell integration")
+		sc, release, err := m.pool.SFTP(ctx, hostID)
 		if err != nil {
-			return err
+			return remote{}, err
 		}
-		if p == "shell/tmux.conf" {
-			data = append(data, "set -gq default-terminal "+term+"\n"...)
+		defer release()
+		if err := sc.MkdirAll(dir + "/zsh"); err != nil {
+			return remote{}, err
 		}
-		return upload(sc, dir+strings.TrimPrefix(p, "shell"), bytes.NewReader(data), 0o644)
-	})
-	if err != nil {
-		return remote{}, err
+		if err := sc.Chmod(dir, 0o700); err != nil {
+			return remote{}, err
+		}
+		for _, file := range integration {
+			var src io.Reader = bytes.NewReader(file.data)
+			if file.name == "tmux.conf" {
+				src = io.MultiReader(src, strings.NewReader("set -gq default-terminal "+term+"\n"))
+			}
+			if err := upload(sc, dir+"/"+file.name, src, 0o644); err != nil {
+				return remote{}, err
+			}
+		}
+		if err := upload(sc, dir+"/shell.sum", strings.NewReader(stamp), 0o600); err != nil {
+			return remote{}, err
+		}
 	}
-	if wantAgent {
-		if err := installAgent(ctx, client, sc, dir, f[4], f[5]); err != nil {
+	if persist == "off" {
+		return r, nil
+	}
+	alive := make(map[string]bool, len(f)-7)
+	for _, name := range f[7:] {
+		alive[name] = true
+	}
+	m.prune(hostID, started, alive)
+	if persist == kindAgent {
+		if err := m.installAgent(ctx, client, hostID, dir, f[4], f[5], alive["agent-ok"]); err != nil {
 			slog.Warn("jumpdeck-agent unavailable", "host", hostID, "err", err)
 		} else {
 			r.agent = true
@@ -151,12 +203,18 @@ func output(client *ssh.Client, cmd string) ([]byte, error) {
 		return nil, err
 	}
 	defer ss.Close()
-	return ss.Output(cmd)
+	var stderr bytes.Buffer
+	ss.Stderr = &stderr
+	out, err := ss.Output(cmd)
+	if err != nil && stderr.Len() != 0 {
+		err = fmt.Errorf("%s: %w", strings.TrimSpace(stderr.String()), err)
+	}
+	return out, err
 }
 
 // run is output on the host's pooled connection.
 func (m *Manager) run(ctx context.Context, hostID int64, cmd string) ([]byte, error) {
-	client, release, err := m.pool.Get(ctx, hostID)
+	client, release, err := m.pool.Terminal(ctx, hostID)
 	if err != nil {
 		return nil, err
 	}
@@ -170,7 +228,7 @@ func tmuxName(id string) string { return "jd-" + id }
 func (m *Manager) tmuxGone(ctx context.Context, s *Session) (bool, error) {
 	_, err := m.run(ctx, s.HostID, tmuxCmd+" has-session -t "+tmuxName(s.ID))
 	var ee *ssh.ExitError
-	if errors.As(err, &ee) {
+	if errors.As(err, &ee) && ee.ExitStatus() == 1 {
 		return true, nil
 	}
 	return false, err
@@ -178,26 +236,19 @@ func (m *Manager) tmuxGone(ctx context.Context, s *Session) (bool, error) {
 
 // prune forgets the host's saved sessions that are gone (tmux server or agent crashed, host rebooted),
 // so they stop showing as detached. Unstarted and attached sessions are left alone.
-func (m *Manager) prune(client *ssh.Client, hostID int64) {
-	// tmux names are jd-ID, the agent's are bare IDs.
-	out, err := output(client, tmuxCmd+" list-sessions -F '#{session_name}' 2>/dev/null; "+agentCmd+" ls 2>/dev/null")
-	var ee *ssh.ExitError
-	if err != nil && !errors.As(err, &ee) { // a failing exit status = no tmux server or no agent, i.e. no sessions
-		return
-	}
-	alive := map[string]bool{}
-	for _, n := range strings.Fields(string(out)) {
-		alive[n] = true
-	}
+func (m *Manager) prune(hostID int64, started time.Time, alive map[string]bool) {
 	var gone []*Session
 	m.mu.Lock()
 	for _, s := range m.sessions {
+		if s.HostID != hostID || !alive[s.Kind+"-ok"] {
+			continue
+		}
 		s.mu.Lock()
 		name := s.ID
 		if s.Kind == kindTmux {
 			name = tmuxName(s.ID)
 		}
-		if s.HostID == hostID && s.Kind != kindPlain && s.launch == "" && s.att == nil && !alive[name] {
+		if s.launch == "" && s.att == nil && s.detachedAt.Before(started) && !alive[name] {
 			gone = append(gone, s)
 		}
 		s.mu.Unlock()

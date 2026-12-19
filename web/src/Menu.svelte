@@ -35,7 +35,8 @@
 
   function ontoggle(e: ToggleEvent) {
     if (e.newState !== 'closed') return
-    opener?.focus()
+    // A menu action can already have focused a search field or another pane.
+    if (document.activeElement === document.body || el.contains(document.activeElement)) opener?.focus()
     onclose()
   }
 

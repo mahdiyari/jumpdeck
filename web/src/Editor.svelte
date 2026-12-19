@@ -1,3 +1,15 @@
+<script lang="ts" module>
+  import { editFile } from './workspace.svelte'
+
+  // A newly opened editor may still be loading; keep the destination until its document is ready.
+  const targets = $state<Record<string, { line: number; column: number }>>({})
+
+  export function editAt(from: string, path: string, line: number, column: number) {
+    const key = editFile(from, path)
+    if (key) targets[key] = { line, column }
+  }
+</script>
+
 <script lang="ts">
   import { onMount } from 'svelte'
   import { prefs, uiDark, ask, askOk, fail, handleError, ApiError, touched, dirOf } from './state.svelte'
@@ -203,6 +215,7 @@
     return () => {
       gone = true
       dirty.delete(pane.key)
+      delete targets[pane.key]
       view?.destroy()
     }
   })
@@ -215,6 +228,16 @@
   $effect(() => {
     void prefs.fontSize
     view?.requestMeasure()
+  })
+
+  $effect(() => {
+    const target = targets[pane.key]
+    if (!target || !view || loading || err || !visible) return
+    const doc = view.state.doc
+    const line = doc.line(Math.max(1, Math.min(target.line, doc.lines)))
+    const anchor = Math.min(line.to, line.from + Math.max(0, target.column - 1))
+    view.dispatch({ selection: { anchor }, scrollIntoView: true })
+    delete targets[pane.key]
   })
 
   $effect(() => {

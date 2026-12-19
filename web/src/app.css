@@ -189,6 +189,25 @@ tr:hover .row-actions, tr:focus-within .row-actions, .row-actions.always { opaci
 .badge.warn { color: var(--warn); }
 .badge.act { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
 .bc-all[aria-pressed='true'] { color: var(--orange); }
+.tname { color: var(--host, inherit); }
+.kind { flex: none; max-width: 42%; margin-left: 6px; color: var(--muted); font: 10px var(--mono); text-overflow: ellipsis; overflow: hidden; }
+.kind.warn { color: var(--warn); }
+.broadcast { display: flex; align-items: center; gap: 12px; padding: 4px 10px; color: var(--orange); background: var(--bg2); border-bottom: 1px solid currentColor; }
+.broadcast span { flex: 1; overflow-wrap: anywhere; }
+.broadcast button { color: var(--on-color); background: var(--orange); }
+@media (max-width: 700px) {
+  .sidebar { display: none; }
+  .sidebar.expanded { display: flex; position: absolute; inset: 0 auto 0 0; width: min(85vw, 300px); z-index: 50; }
+  .scrim { position: absolute; inset: 0; z-index: 49; background: #0008; border: 0; }
+  .tools { gap: 0; padding: 0; }
+  .tab { flex: 0 0 min(184px, 100%); min-width: 124px; }
+  .tab .ttitle { display: none; }
+  .tab .kind { max-width: 32%; }
+  .tools button { min-height: 36px; padding: 6px; }
+  .tools button:disabled, .tools .bc-all { display: none; }
+  .empty { padding: 16px; text-align: center; }
+  .host-main { min-height: 40px; }
+}
 
 /* tiling: panes are positioned from the layout tree (Workspace.svelte); dividers sit on top of the pane edges */
 .panes { flex: 1; min-height: 0; position: relative; }
@@ -221,7 +240,7 @@ tr:hover .row-actions, tr:focus-within .row-actions, .row-actions.always { opaci
 .term-wrap { position: relative; background: var(--term); display: flex; }
 .term { flex: 1; min-width: 0; padding: 4px 0 0 6px; }
 .term-search { position: absolute; top: 6px; right: 16px; display: flex; gap: 2px; padding: 4px; background: var(--bg3); border: 1px solid var(--line); border-radius: 4px; z-index: 10; }
-.term-notice { position: absolute; bottom: 10px; right: 16px; display: flex; align-items: center; gap: 10px; padding: 6px 10px; background: var(--bg3); border: 1px solid var(--line); border-radius: 4px; z-index: 10; }
+.term-notice { position: absolute; bottom: 10px; right: 16px; max-width: calc(100% - 24px); overflow-wrap: anywhere; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 6px 10px; background: var(--bg3); border: 1px solid var(--line); border-radius: 4px; z-index: 10; }
 
 /* files */
 .files { display: flex; flex-direction: column; container-type: inline-size; }

@@ -1,6 +1,7 @@
 // Workspaces are the tab bar's tabs; each holds a tiling layout of panes (terminals, file browsers, stats). The state is
 // saved on the server, so another browser or device reopens the same workspaces on the same live sessions.
-import { api, fail, ui, termStatus, hostName, askOk } from './state.svelte'
+import { api, ApiError, fail, ui, termStatus, hostName, ask, askOk, toast } from './state.svelte'
+import { workspaceSave } from './workspace-save'
 import { uid } from './util'
 import { leaves, split, remove, replace, prune, swap, arrange, rects, neighbor, presets, type Node, type Preset, type Split, type Dir } from './layout'
 
@@ -22,10 +23,9 @@ export type Pane = {
   sudo?: boolean // files and edit panes: as root, through sudo
   link?: string // a files pane following this terminal pane's folder
 }
-// sync: typed input goes to every terminal of the workspace. preset: the last layout preset applied (for cycling).
-export type Space = { key: string; name?: string; layout: Node; focus: string; zoom?: boolean; sync?: boolean; preset?: Preset }
+export type Space = { key: string; name?: string; layout: Node; focus: string; zoom?: boolean; preset?: Preset }
 // A saved layout: a workspace's arrangement and what each pane opens, reopened in one go.
-export type Template = { key: string; name: string; layout: Node; panes: Record<string, { type: Pane['type']; hostId: number; cwd?: string; path?: string }>; sync?: boolean }
+export type Template = { key: string; name: string; layout: Node; panes: Record<string, { type: Pane['type']; hostId: number; cwd?: string; path?: string }> }
 
 export type DragItem =
   | { kind: 'pane'; key: string }
@@ -47,6 +47,13 @@ export const paneName = (p: Pane) => p.name || paneLabel(p)
 export function spaceName(s: Space) {
   const p = paneOf(s.focus)
   return s.name || (p ? paneName(p) : '')
+}
+
+export function focusPane(key: string) {
+  const s = spaceOf(key)
+  if (!s) return
+  s.focus = key
+  ws.active = s.key
 }
 
 export function newPane(type: Pane['type'], hostId: number, extra: Partial<Pane> = {}): string {
@@ -104,7 +111,14 @@ export function splitPane(at: string, dir?: Split['dir'], type: Pane['type'] = '
   const s = spaceOf(at)
   const p = paneOf(at)
   const hostId = extra.hostId ?? p?.hostId
-  if (s && p && (type === 'overview' || ui.hosts.some((h) => h.id === hostId))) place(s, at, { tab: newPane(type, hostId!, extra) }, dir)
+  if (!s || !p || (type !== 'overview' && !ui.hosts.some((h) => h.id === hostId))) return
+  if (type === 'term' && hostId === p.hostId && !extra.cwd) {
+    const cwd = termStatus[at]?.cwd ?? p.cwd
+    if (cwd) extra = { ...extra, cwd }
+  }
+  const key = newPane(type, hostId!, extra)
+  place(s, at, { tab: key }, dir)
+  return key
 }
 
 // Opens `path` (absolute) of pane `from`'s host in an editor pane next to `from`, or focuses the one already open on that file.
@@ -115,8 +129,8 @@ export function editFile(from: string, path: string) {
   const p = ws.panes.find((x) => x.type === 'edit' && x.hostId === f?.hostId && x.path === path && !!x.sudo === sudo)
   const s = p && spaceOf(p.key)
   if (!p || !s) return splitPane(from, undefined, 'edit', { path, sudo: sudo || undefined })
-  s.focus = p.key
-  ws.active = s.key
+  focusPane(p.key)
+  return p.key
 }
 
 // Editor panes with unsaved changes (kept by Editor.svelte): closing one asks first, leaving the page warns.
@@ -128,23 +142,62 @@ async function discard(keys: string[]) {
   return !d.length || askOk('Discard unsaved changes?', d.length > 1 ? 'These files have unsaved changes:' : `${d[0]} has unsaved changes.`, 'Discard', true, d.length > 1 ? d : undefined)
 }
 
-// Closes a pane for good: its terminal session ends, an editor's unsaved changes are dropped once confirmed.
-export async function closePane(key: string) {
-  if (await discard([key])) end(key)
-}
+const recent: string[] = []
 
-function end(key: string) {
+export function detachPane(key: string) {
   const p = paneOf(key)
-  if (p?.sessionId) api('DELETE', `/api/sessions/${p.sessionId}`).catch(() => {})
+  if (!p) return
+  if (p.sessionId) {
+    recent.push(p.sessionId)
+    if (recent.length > 50) recent.shift()
+  }
   delete termStatus[key]
   take(key)
   ws.panes = ws.panes.filter((x) => x.key !== key)
 }
 
-export async function closeSpace(s: Space) {
-  const ks = leaves(s.layout)
-  if (await discard(ks)) for (const k of ks) end(k)
+export function reopen() {
+  while (recent.length) {
+    const id = recent.pop()
+    const session = ui.sessions.find((s) => s.id === id)
+    if (session && !ws.panes.some((p) => p.sessionId === id)) return open('term', session.hostId, { sessionId: id })
+  }
+  toast('No recently detached terminals')
 }
+
+export async function endSession(id: string) {
+  try {
+    await api('DELETE', `/api/sessions/${id}`)
+  } catch (e) {
+    if (!(e instanceof ApiError && e.status === 404)) throw e
+  }
+  ui.sessions = ui.sessions.filter((s) => s.id !== id)
+}
+
+async function closePanes(keys: string[]) {
+  const sessions = keys.flatMap((k) => paneOf(k)?.sessionId ?? [])
+  if (!(await discard(keys))) return
+  if (sessions.length) {
+    const result = await ask({
+      title: sessions.length === 1 ? 'Close terminal?' : `Close ${sessions.length} terminals?`,
+      message: 'Detach keeps shells running. Plain shells expire after 30 minutes detached. Ending a session stops its jobs.',
+      list: keys.filter((k) => paneOf(k)?.sessionId).map((k) => paneLabel(paneOf(k)!)),
+      buttons: [{ label: 'Cancel', value: '' }, { label: sessions.length === 1 ? 'End session' : 'End sessions', value: 'end', danger: true }, { label: 'Detach', value: 'detach', primary: true }],
+    })
+    if (!result) return
+    if (result.button === 'end') {
+      try {
+        await Promise.all(sessions.map(endSession))
+      } catch (e) {
+        return fail(e)
+      }
+    }
+  }
+  for (const key of keys) detachPane(key)
+}
+
+export const closePane = (key: string) => closePanes([key])
+export const closeSpace = (s: Space) => closePanes(leaves(s.layout))
 
 // Moves a pane into a new workspace right after its own; the view stays where it is.
 export function breakOut(key: string) {
@@ -243,7 +296,7 @@ export function saveTemplate(s: Space, name: string) {
     const p = paneOf(k)!
     panes[k] = { type: p.type, hostId: p.hostId, cwd: termStatus[k]?.cwd ?? p.cwd, path: p.path }
   }
-  const t = { key: uid(), name, layout: $state.snapshot(s.layout), panes, sync: s.sync }
+  const t = { key: uid(), name, layout: $state.snapshot(s.layout), panes }
   ws.templates = [...ws.templates.filter((x) => x.name !== name), t]
 }
 
@@ -258,14 +311,12 @@ export function openTemplate(t: Template) {
       : remove(layout, k)
   }
   if (!layout) return fail(new Error(`The hosts of "${t.name}" no longer exist`))
-  ws.active = addSpace(layout, { name: t.name, sync: t.sync })
+  ws.active = addSpace(layout, { name: t.name })
 }
 
 // --- persistence ---
 
-let loaded = false
-let saved = '' // last state sent
-let timer: ReturnType<typeof setTimeout> | undefined
+const persistence = workspaceSave(ws)
 
 // Before workspaces, this browser kept {tabs, layout, focus, zoom} (or older {tabs, active, right}) in localStorage.
 function fromLocal() {
@@ -282,8 +333,7 @@ function fromLocal() {
 // Loads the saved workspaces, keeping only panes whose host and session still exist. Call after ui.hosts and
 // ui.sessions are fresh.
 export async function load() {
-  loaded = false
-  let st = await api<Partial<typeof ws>>('GET', '/api/state')
+  let st = await persistence.load()
   if (!st.spaces) st = fromLocal()
   const panes = (st.panes ?? []).filter(
     (p) => p.type === 'overview' || (ui.hosts.some((h) => h.id === p.hostId) && (p.type !== 'term' || ui.sessions.some((s) => s.id === p.sessionId))),
@@ -294,7 +344,7 @@ export async function load() {
     const layout = prune(s.layout, keep)
     if (!layout) continue
     const ls = leaves(layout)
-    spaces.push({ ...s, layout, focus: ls.includes(s.focus) ? s.focus : ls[0], zoom: !!s.zoom && ls.length > 1 })
+    spaces.push({ key: s.key, name: s.name, preset: s.preset, layout, focus: ls.includes(s.focus) ? s.focus : ls[0], zoom: !!s.zoom && ls.length > 1 })
   }
   // A pane in no workspace (a save cut short) gets one of its own.
   for (const p of panes) if (!spaces.some((s) => leaves(s.layout).includes(p.key))) spaces.push({ key: uid(), layout: { tab: p.key }, focus: p.key })
@@ -302,31 +352,9 @@ export async function load() {
   ws.spaces = spaces
   ws.templates = st.templates ?? []
   ws.active = spaces.some((s) => s.key === st.active) ? st.active! : (spaces[0]?.key ?? '')
-  saved = JSON.stringify(ws)
-  loaded = true
-}
-
-// shortcut: last write wins; two windows open at once overwrite each other's workspaces. Sync live if that bites.
-function save(s: string, keepalive = false) {
-  saved = s
-  fetch('/api/state', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: s, keepalive }).then(
-    (r) => (r.ok ? localStorage.removeItem('jd.tabs') : (saved = '')),
-    () => (saved = ''),
-  )
+  persistence.ready()
 }
 
 $effect.root(() => {
-  $effect(() => {
-    const s = JSON.stringify(ws)
-    if (!loaded || s === saved) return
-    clearTimeout(timer)
-    timer = setTimeout(() => save(s), 500)
-  })
-})
-
-addEventListener('pagehide', () => {
-  const s = JSON.stringify(ws)
-  if (!loaded || s === saved) return
-  clearTimeout(timer)
-  save(s, true)
+  $effect(() => persistence.changed(JSON.stringify(ws)))
 })

@@ -1,3 +1,5 @@
+import type { Action } from './term/shortcuts'
+
 export type Host = {
   id: number
   name: string
@@ -51,6 +53,10 @@ export type HostKey = {
 
 // Live per-terminal state, keyed by Pane.key. Written by Terminal.svelte, read by the tab bar. Not persisted.
 export type TermStatus = {
+  ready?: boolean
+  kind?: Session['kind']
+  latency?: number
+  connection?: string
   title?: string // last OSC 0/2 title from the shell
   cwd?: string // last OSC 7 directory
   activity?: boolean // output while not visible
@@ -59,10 +65,19 @@ export type TermStatus = {
 }
 export const termStatus = $state<Record<string, TermStatus>>({})
 
+type ShortcutScheme = 'classic' | 'browser'
 export type TermPrefs = {
   uiTheme: 'system' | 'dark' | 'light'
   fontFamily: string
   fontSize: number
+  fontWeight: number
+  lineHeight: number
+  letterSpacing: number
+  minimumContrastRatio: number
+  screenReaderMode: boolean
+  hostColors: Record<number, string>
+  shortcutScheme: ShortcutScheme
+  shortcuts: Record<ShortcutScheme, Partial<Record<Action, string>>>
   theme: keyof typeof themes | 'auto' // auto: jumpdeck with the dark UI, light with the light one
   cursorStyle: 'block' | 'bar' | 'underline'
   cursorBlink: boolean
@@ -100,6 +115,14 @@ export const defaultPrefs: TermPrefs = {
   uiTheme: 'system',
   fontFamily: 'ui-monospace, "Cascadia Mono", "JetBrains Mono", "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace',
   fontSize: 13,
+  fontWeight: 400,
+  lineHeight: 1,
+  letterSpacing: 0,
+  minimumContrastRatio: 1,
+  screenReaderMode: false,
+  hostColors: {},
+  shortcutScheme: 'classic',
+  shortcuts: { classic: {}, browser: {} },
   theme: 'auto',
   cursorStyle: 'block',
   cursorBlink: true,
@@ -280,17 +303,19 @@ export async function api<T = any>(method: string, path: string, body?: unknown,
   const retry = () => api<T>(method, path, body, onstep, signal)
   if (res.ok && res.headers.get('Content-Type') === 'application/x-ndjson') {
     let buf = ''
+    // Read through EOF: returning from the iterator on the result line cancels the HTTP response.
+    let final: { result: T } | { status: number; body: Record<string, any> } | undefined
     for await (const chunk of res.body!.pipeThrough(new TextDecoderStream())) {
       const lines = (buf + chunk).split('\n')
       buf = lines.pop()!
       for (const line of lines) {
         const m = JSON.parse(line)
         if ('step' in m) onstep?.(m.step, m.ms)
-        else if ('result' in m) return m.result
-        else return handleError(path.split('?')[0], m.status, m.body, retry)
+        else final = m
       }
     }
-    throw new Error('connection to Jumpdeck lost')
+    if (!final) throw new Error('connection to Jumpdeck lost')
+    return 'result' in final ? final.result : handleError(path.split('?')[0], final.status, final.body, retry)
   }
   if (res.ok) return res.status === 204 ? (null as T) : res.json()
   const data = await res.json().catch(() => ({ error: res.statusText || `HTTP ${res.status}` }))

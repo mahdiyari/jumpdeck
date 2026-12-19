@@ -9,6 +9,11 @@ pub const RESIZE: u8 = 3; // client: a size
 pub const OUTPUT: u8 = 4; // agent: terminal output
 pub const READY: u8 = 5; // agent: replay sent; one byte, 1 if the alternate screen is on
 pub const EXIT: u8 = 6; // agent: the shell's exit status, i32
+pub const REPLAY: u8 = 7; // agent, before READY: replay flags and support for ACK
+pub const ACK: u8 = 8; // client: exit delivered, discard the retained session
+
+pub const TRUNCATED: u8 = 1;
+pub const DETACHED: u8 = 2;
 
 /// Bounds a payload, so a corrupt stream cannot make the reader allocate without limit.
 const MAX: usize = 1 << 20;

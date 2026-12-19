@@ -1,0 +1,3 @@
+ALTER TABLE ui_state ADD COLUMN version INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE ui_state ADD COLUMN write_id TEXT NOT NULL DEFAULT '';
+INSERT OR IGNORE INTO ui_state (id, data) VALUES (1, '{}');

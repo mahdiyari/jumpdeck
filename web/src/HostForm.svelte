@@ -1,12 +1,13 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import Modal from './Modal.svelte'
-  import { ui, api, fail, type Credential, type Host } from './state.svelte'
+  import { ui, api, fail, prefs, type Credential, type Host } from './state.svelte'
 
   let { host, onclose, onsaved }: { host: Host | null; onclose: () => void; onsaved: () => void } = $props()
 
   const init = (h = host) => ({
     name: h?.name ?? '',
+    color: h ? prefs.hostColors[h.id] ?? '' : '',
     hostname: h?.hostname ?? '',
     port: h?.port ?? 22,
     username: h?.username ?? '',
@@ -27,15 +28,18 @@
   async function save(e: SubmitEvent) {
     e.preventDefault()
     if (f.auth === 'credential' && f.credentialId === null) return fail(new Error('Choose a credential'))
+    const { color, ...fields } = f
     const body = {
-      ...f,
+      ...fields,
       credentialId: f.auth === 'credential' ? f.credentialId : null,
       tags: f.tags.split(',').map((s) => s.trim()).filter(Boolean),
       sort: host?.sort ?? 0,
     }
     busy = true
     try {
-      await api(host ? 'PUT' : 'POST', host ? `/api/hosts/${host.id}` : '/api/hosts', body)
+      const { id } = await api<Host>(host ? 'PUT' : 'POST', host ? `/api/hosts/${host.id}` : '/api/hosts', body)
+      if (color) prefs.hostColors[id] = color
+      else delete prefs.hostColors[id]
       onsaved()
       onclose()
     } catch (e) {
@@ -85,6 +89,10 @@
       {#each [...new Set(ui.hosts.map((h) => h.group).filter(Boolean))] as g (g)}<option value={g}></option>{/each}
     </datalist>
     <label>Tags <input bind:value={f.tags} placeholder="comma, separated" /></label>
+    <div class="row">
+      <label class="check"><input type="checkbox" checked={!!f.color} onchange={(e) => (f.color = e.currentTarget.checked ? '#e3564e' : '')} /> Mark host with color (this browser)</label>
+      {#if f.color}<input type="color" aria-label="Host color" bind:value={f.color} />{/if}
+    </div>
     <label>
       Keep terminals alive
       <select bind:value={f.persist} aria-describedby="persist-hint">

@@ -451,23 +451,35 @@ func (s *Server) stopTunnel(w http.ResponseWriter, r *http.Request) error {
 // --- UI state (workspaces, saved layouts) ---
 
 func (s *Server) getState(w http.ResponseWriter, r *http.Request) error {
-	data, err := s.st.UIState()
+	data, version, err := s.st.UIState()
 	if err != nil {
 		return err
 	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Version", strconv.FormatInt(version, 10))
 	w.Header().Set("Content-Type", "application/json")
 	_, err = io.WriteString(w, data)
 	return err
 }
 
 func (s *Server) putState(w http.ResponseWriter, r *http.Request) error {
+	q := r.URL.Query()
+	version, err := strconv.ParseInt(q.Get("version"), 10, 64)
+	if err != nil || version < 0 || len(q.Get("write")) > 64 || len(q.Get("after")) > 64 {
+		return errf(http.StatusBadRequest, "invalid workspace version or write ID")
+	}
 	var data json.RawMessage
 	if err := readJSON(r, &data); err != nil {
 		return err
 	}
-	if err := s.st.SetUIState(string(data)); err != nil {
+	next, err := s.st.SetUIState(string(data), version, q.Get("write"), q.Get("after"))
+	if err != nil {
 		return err
 	}
+	if next == 0 {
+		return errf(http.StatusConflict, "workspaces changed elsewhere")
+	}
+	w.Header().Set("X-Version", strconv.FormatInt(next, 10))
 	return ok(w)
 }
 

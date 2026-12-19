@@ -20,6 +20,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -79,11 +80,11 @@ type Session struct {
 	done    chan struct{}
 	exit    int
 
-	mu sync.Mutex
+	connect sync.Mutex // serialize remote handshakes so a superseded attach cannot win the race
+	mu      sync.Mutex
 	// Run by the first attach to create the session. tmux: the whole command; agent: `new`'s CWD and COMMAND.
 	launch     string
 	ring       termio.Ring
-	modes      termio.Modes
 	att        *attachment
 	detachedAt time.Time
 }
@@ -104,6 +105,11 @@ type attachment struct {
 	kicked atomic.Bool
 	paused atomic.Bool
 	wake   chan struct{}
+
+	replay    []byte
+	alt       bool
+	truncated bool
+	detached  bool // shell exited before this attachment
 }
 
 func (a *attachment) end() { a.once.Do(func() { close(a.gone) }) }
@@ -116,6 +122,7 @@ type live struct {
 	done   <-chan struct{}
 	exit   int // agent: the shell's exit status, if exited; read after done
 	exited bool
+	ack    func() // tell a new agent it can discard the delivered exit
 }
 
 // NewManager loads the agent and tmux sessions saved by earlier runs.
@@ -135,12 +142,12 @@ func NewManager(pool *sshpool.Pool, st *store.Store) (*Manager, error) {
 // Create starts a login shell on the host. persist (store.Host.Persist) picks the kind: "agent" falls back to
 // tmux, and both fall back to a plain shell when the host can't run them; "off" is always plain.
 func (m *Manager) Create(ctx context.Context, hostID int64, title, persist string, cols, rows int, cwd string) (Info, error) {
-	client, release, err := m.pool.Get(ctx, hostID)
+	client, release, err := m.pool.Terminal(ctx, hostID)
 	if err != nil {
 		return Info{}, err
 	}
 	progress.Step(ctx, "Checking the host")
-	r, perr := m.prepare(ctx, client, hostID, persist == kindAgent)
+	r, perr := m.prepare(ctx, client, hostID, persist)
 	if perr != nil {
 		slog.Warn("shell integration unavailable", "host", hostID, "err", perr)
 	}
@@ -155,7 +162,6 @@ func (m *Manager) Create(ctx context.Context, hostID int64, title, persist strin
 	progress.Step(ctx, "Starting the shell (%s)", map[string]string{kindPlain: "plain", kindTmux: "kept alive by tmux", kindAgent: "kept alive by the Jumpdeck agent"}[s.Kind])
 
 	if s.Kind != kindPlain {
-		m.prune(client, hostID)
 		release()
 		if s.Kind == kindAgent {
 			s.launch = ShellQuote(cwd) + " " + ShellQuote(r.launch)
@@ -168,7 +174,7 @@ func (m *Manager) Create(ctx context.Context, hostID int64, title, persist strin
 			}
 			// No TMUX in the shell: Jumpdeck's tmux is invisible, so `tmux` and tmux-aware tools act as over plain SSH.
 			// JUMPDECK_TMUX tells the shell integration to use tmux passthrough instead.
-			s.launch += " " + ShellQuote("env -u TMUX -u TMUX_PANE JUMPDECK_TMUX=1 "+r.launch)
+			s.launch += " " + ShellQuote("env -u TMUX -u TMUX_PANE JUMPDECK_TMUX=1 COLORTERM=truecolor "+r.launch)
 		}
 		if err := m.st.AddTermSession(store.TermSession{ID: s.ID, HostID: hostID, Title: title, Created: s.Created.Unix(), Kind: s.Kind}); err != nil {
 			return Info{}, err
@@ -203,7 +209,7 @@ func (m *Manager) Create(ctx context.Context, hostID int64, title, persist strin
 	if perr != nil {
 		err = ss.Shell()
 	} else {
-		cmd := "exec " + r.launch
+		cmd := "exec env COLORTERM=truecolor " + r.launch
 		if cwd != "" {
 			cmd = "cd -- " + ShellQuote(cwd) + " 2>/dev/null; " + cmd
 		}
@@ -216,27 +222,25 @@ func (m *Manager) Create(ctx context.Context, hostID int64, title, persist strin
 	m.mu.Lock()
 	m.sessions[s.ID] = s
 	m.mu.Unlock()
-	go m.pump(s, stdout)
+	go s.pump(stdout)
 	return s.info(), nil
 }
 
 // pump copies shell output into the scrollback ring and the attached socket.
 // Blocking on a slow socket stops reading the SSH channel, so the remote side
 // is throttled by SSH flow control instead of buffering here.
-func (m *Manager) pump(s *Session, stdout io.Reader) {
+func (s *Session) pump(stdout io.Reader) {
 	buf := make([]byte, chunkSize)
 	for {
 		n, err := stdout.Read(buf)
 		if n > 0 {
-			chunk := append([]byte(nil), buf[:n]...)
 			s.mu.Lock()
-			s.ring.Write(chunk)
-			s.modes.Feed(chunk)
+			s.ring.Write(buf[:n])
 			a := s.att
 			s.mu.Unlock()
 			if a != nil {
 				select {
-				case a.ch <- chunk:
+				case a.ch <- append([]byte(nil), buf[:n]...):
 				case <-a.gone:
 				}
 			}
@@ -256,10 +260,7 @@ func (m *Manager) pump(s *Session, stdout io.Reader) {
 	}
 	s.ss.Close()
 	s.release()
-	m.mu.Lock()
-	delete(m.sessions, s.ID)
-	m.mu.Unlock()
-	close(s.done)
+	close(s.done) // retained until the exit is delivered or the detached session expires
 }
 
 func (s *Session) info() Info {
@@ -285,13 +286,16 @@ func (m *Manager) get(id string) *Session {
 	return m.sessions[id]
 }
 
-// forget drops an agent or tmux session that is gone or being killed.
+// forget drops a session that is gone or being killed.
 func (m *Manager) forget(s *Session) {
 	m.mu.Lock()
 	if m.sessions[s.ID] == s {
 		delete(m.sessions, s.ID)
 	}
 	m.mu.Unlock()
+	if s.Kind == kindPlain {
+		return
+	}
 	if err := m.st.DeleteTermSession(s.ID); err != nil {
 		slog.Error("delete term session", "id", s.ID, "err", err)
 	}
@@ -303,11 +307,11 @@ func (m *Manager) Close(id string) bool {
 	if s == nil {
 		return false
 	}
+	m.forget(s)
 	if s.Kind == kindPlain {
 		s.ss.Close()
 		return true
 	}
-	m.forget(s)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), killTimeout)
 		defer cancel()
@@ -324,11 +328,11 @@ func (m *Manager) CloseHost(hostID int64) {
 		if s.HostID != hostID {
 			continue
 		}
+		delete(m.sessions, s.ID)
 		if s.Kind == kindPlain {
 			s.ss.Close()
 		} else {
 			remote = append(remote, s)
-			delete(m.sessions, s.ID)
 		}
 	}
 	m.mu.Unlock()
@@ -345,6 +349,7 @@ func (m *Manager) janitor() {
 		for _, s := range m.sessions {
 			s.mu.Lock()
 			if s.Kind == kindPlain && s.att == nil && time.Since(s.detachedAt) > detachedTTL {
+				delete(m.sessions, s.ID)
 				s.ss.Close()
 			}
 			s.mu.Unlock()
@@ -353,21 +358,28 @@ func (m *Manager) janitor() {
 	}
 }
 
-// attach makes a the session's only attachment. Plain sessions also return their replay and whether
-// the alternate screen is active.
-func (s *Session) attach() (a *attachment, replay []byte, alt bool) {
-	a = &attachment{ch: make(chan []byte, 16), gone: make(chan struct{}), wake: make(chan struct{}, 1)}
+// Claim the session and snapshot plain output under the pump's lock: no gaps or duplicates.
+func (s *Session) attach(takeover bool) *attachment {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if old := s.att; old != nil {
+		if !takeover {
+			return nil
+		}
 		old.kicked.Store(true)
 		old.end()
 	}
+	a := &attachment{ch: make(chan []byte, 16), gone: make(chan struct{}), wake: make(chan struct{}, 1)}
 	s.att = a
-	if s.Kind != kindPlain {
-		return a, nil, false
+	if s.Kind == kindPlain {
+		a.replay, a.alt, a.truncated = s.ring.Replay()
+		select {
+		case <-s.done:
+			a.detached = true
+		default:
+		}
 	}
-	return a, append(s.ring.Bytes(), s.modes.Restore()...), s.modes.Alt
+	return a
 }
 
 func (s *Session) detach(a *attachment) {
@@ -396,7 +408,7 @@ type closeErr struct {
 func (e *closeErr) Error() string { return e.reason }
 
 func unreachable(err error) *closeErr {
-	reason := err.Error()
+	reason := strings.ToValidUTF8(err.Error(), "")
 	if len(reason) > 120 { // close reasons are limited to 123 bytes
 		reason = strings.ToValidUTF8(reason[:120], "")
 	}
@@ -404,39 +416,51 @@ func unreachable(err error) *closeErr {
 }
 
 // attachTmux opens a tmux client channel for the attachment and pipes its output into a.ch.
-// It also returns the history snapshot.
-func (m *Manager) attachTmux(ctx context.Context, s *Session, a *attachment, cols, rows int) (*live, []byte, *closeErr) {
-	client, release, err := m.pool.Get(ctx, s.HostID)
-	if err != nil {
-		return nil, nil, unreachable(err)
-	}
-	defer release()
+func (m *Manager) attachTmux(ctx context.Context, client *ssh.Client, s *Session, a *attachment, cols, rows int) (*live, *closeErr) {
 	s.mu.Lock()
 	cmd := s.launch
 	s.mu.Unlock()
-	var snapshot []byte
 	if cmd == "" {
-		cmd = tmuxCmd + " attach-session -d -t " + tmuxName(s.ID)
-		out, err := output(client, tmuxCmd+" capture-pane -p -e -J -S -3000 -E -1 -t "+tmuxName(s.ID))
+		progress.Step(ctx, "Restoring tmux history and working directory")
+		target := tmuxName(s.ID)
+		cmd = tmuxCmd + " attach-session -d -t " + target
+		// Directory names may include newlines. NUL separates metadata from the captured scrollback.
+		capture := tmuxCmd + ` display-message -p -t ` + target + ` "#{history_size}:#{pane_current_path}" && printf "\0" && ` +
+			tmuxCmd + " capture-pane -p -e -J -S -3000 -E -1 -t " + target
+		out, err := output(client, "sh -c "+ShellQuote(capture))
 		var ee *ssh.ExitError
-		if errors.As(err, &ee) {
+		if errors.As(err, &ee) && ee.ExitStatus() == 1 {
 			m.forget(s)
-			return nil, nil, &closeErr{closeNotFound, "session ended"}
+			return nil, &closeErr{closeNotFound, "The tmux session no longer exists"}
 		}
 		if err != nil {
-			return nil, nil, unreachable(err)
+			return nil, unreachable(fmt.Errorf("tmux history: %w", err))
 		}
-		if len(out) > 0 {
-			// xterm wants CRLF; the trailing newlines push all of it into scrollback before tmux redraws the screen.
-			snapshot = bytes.ReplaceAll(out, []byte("\n"), []byte("\r\n"))
-			snapshot = append(snapshot, "\x1b[0m"...)
-			snapshot = append(snapshot, bytes.Repeat([]byte("\r\n"), rows-1)...)
+		meta, history, ok := bytes.Cut(out, []byte{0})
+		if !ok {
+			return nil, unreachable(errors.New("tmux returned an invalid history snapshot"))
+		}
+		count, cwd, _ := strings.Cut(strings.TrimSuffix(string(meta), "\n"), ":")
+		n, _ := strconv.Atoi(count)
+		a.truncated = n > 3000
+		// With no history tmux clamps -E -1 to the first visible row. Let tmux redraw it exactly once.
+		if n > 0 && len(history) > 0 {
+			a.replay = bytes.ReplaceAll(history, []byte("\n"), []byte("\r\n"))
+			a.replay = append(a.replay, "\x1b[0m"...)
+			for i := 1; i < rows; i++ {
+				a.replay = append(a.replay, '\r', '\n')
+			}
+		}
+		if strings.HasPrefix(cwd, "/") {
+			u := url.URL{Scheme: "file", Path: cwd}
+			a.replay = fmt.Appendf(a.replay, "\x1b]7;%s\x07", u.String())
 		}
 	}
 
+	progress.Step(ctx, "Connecting to tmux")
 	ss, err := client.NewSession()
 	if err != nil {
-		return nil, nil, unreachable(err)
+		return nil, unreachable(err)
 	}
 	modes := ssh.TerminalModes{ssh.ECHO: 1, ssh.TTY_OP_ISPEED: 14400, ssh.TTY_OP_OSPEED: 14400}
 	stdin, err := ss.StdinPipe()
@@ -452,7 +476,7 @@ func (m *Manager) attachTmux(ctx context.Context, s *Session, a *attachment, col
 	}
 	if err != nil {
 		ss.Close()
-		return nil, nil, unreachable(err)
+		return nil, unreachable(err)
 	}
 	s.mu.Lock()
 	if s.launch == cmd {
@@ -479,7 +503,7 @@ func (m *Manager) attachTmux(ctx context.Context, s *Session, a *attachment, col
 		}
 	}()
 	resize := func(cols, rows int) { ss.WindowChange(rows, cols) }
-	return &live{ss: ss, in: stdin, resize: resize, done: done}, snapshot, nil
+	return &live{ss: ss, in: stdin, resize: resize, done: done}, nil
 }
 
 // ServeWS bridges a browser WebSocket to the session. Origin must match Host (websocket default).
@@ -495,33 +519,64 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 	c.SetReadLimit(8 << 20)
-	cols, _ := strconv.Atoi(r.URL.Query().Get("cols"))
-	rows, _ := strconv.Atoi(r.URL.Query().Get("rows"))
-	if cols <= 0 || rows <= 0 {
+	query := r.URL.Query()
+	cols, _ := strconv.Atoi(query.Get("cols"))
+	rows, _ := strconv.Atoi(query.Get("rows"))
+	if cols <= 0 || rows <= 0 || cols > 65535 || rows > 65535 {
 		cols, rows = 80, 24
 	}
-	a, replay, alt := s.attach()
+	a := s.attach(query.Get("takeover") == "1")
+	if a == nil {
+		c.Close(closeKicked, "already attached")
+		return
+	}
 	defer s.detach(a)
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
 	var l *live
-	var ce *closeErr
-	switch s.Kind {
-	case kindPlain:
+	if s.Kind == kindPlain {
 		l = &live{in: s.stdin, resize: func(cols, rows int) { s.ss.WindowChange(rows, cols) }, done: s.done}
 		l.resize(cols, rows)
-	case kindTmux:
-		l, replay, ce = m.attachTmux(ctx, s, a, cols, rows)
-	case kindAgent:
-		l, replay, alt, ce = m.attachAgent(ctx, s, a, cols, rows)
-	}
-	if ce != nil {
-		c.Close(ce.code, ce.reason)
-		return
-	}
-	if l.ss != nil {
-		defer l.ss.Close() // the client detaches; the session lives on
+	} else {
+		ctx = progress.With(ctx, func(step string) {
+			msg, _ := json.Marshal(map[string]string{"type": "step", "message": step})
+			if c.Write(ctx, websocket.MessageText, msg) != nil {
+				cancel()
+			}
+		})
+		progress.Step(ctx, "Connecting to the host")
+		client, release, err := m.pool.Terminal(ctx, s.HostID)
+		var ce *closeErr
+		if err != nil {
+			ce = unreachable(err)
+		} else {
+			defer release() // keep the pooled connection alive for the entire attachment
+			s.connect.Lock()
+			if !a.kicked.Load() && ctx.Err() == nil {
+				if s.Kind == kindTmux {
+					l, ce = m.attachTmux(ctx, client, s, a, cols, rows)
+				} else {
+					l, ce = m.attachAgent(ctx, client, s, a, cols, rows)
+				}
+			}
+			s.connect.Unlock()
+		}
+		if l != nil {
+			defer l.ss.Close()
+		}
+		if a.kicked.Load() {
+			c.Close(closeKicked, "attached elsewhere")
+			return
+		}
+		if ce != nil {
+			progress.Step(ctx, "%s", ce.reason)
+			c.Close(ce.code, ce.reason)
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
 	}
 
 	go func() {
@@ -530,6 +585,9 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 			typ, data, err := c.Read(ctx)
 			if err != nil {
 				return
+			}
+			if a.kicked.Load() || a.detached {
+				continue
 			}
 			if typ == websocket.MessageBinary {
 				if _, err := l.in.Write(data); err != nil {
@@ -543,7 +601,7 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 			}
 			switch msg.Type {
 			case "resize":
-				if msg.Cols > 0 && msg.Rows > 0 {
+				if msg.Cols > 0 && msg.Rows > 0 && msg.Cols <= 65535 && msg.Rows <= 65535 {
 					l.resize(msg.Cols, msg.Rows)
 				}
 			case "pause":
@@ -579,20 +637,22 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 		}
 	}()
 
-	for len(replay) > 0 {
-		n := min(len(replay), 64<<10)
-		if c.Write(ctx, websocket.MessageBinary, replay[:n]) != nil {
+	for len(a.replay) > 0 {
+		n := min(len(a.replay), 64<<10)
+		if c.Write(ctx, websocket.MessageBinary, a.replay[:n]) != nil {
 			return
 		}
-		replay = replay[n:]
+		a.replay = a.replay[n:]
 	}
-	if c.Write(ctx, websocket.MessageText, []byte(`{"type":"replayed"}`)) != nil {
+	a.replay = nil
+	replayed, _ := json.Marshal(map[string]any{"type": "replayed", "kind": s.Kind, "truncated": a.truncated})
+	if c.Write(ctx, websocket.MessageText, replayed) != nil {
 		return
 	}
-	if alt {
+	if a.alt && !a.detached {
 		// A full-screen app redraws on a size change; the replay alone may have lost its screen.
 		go func() {
-			l.resize(cols, rows-1)
+			l.resize(cols, max(1, rows-1))
 			time.Sleep(50 * time.Millisecond)
 			l.resize(cols, rows)
 		}()
@@ -620,15 +680,17 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 			}
 			return
 		case <-l.done:
+			if a.kicked.Load() {
+				c.Close(closeKicked, "attached elsewhere")
+				return
+			}
 			for len(a.ch) > 0 {
-				c.Write(ctx, websocket.MessageBinary, <-a.ch)
+				if c.Write(ctx, websocket.MessageBinary, <-a.ch) != nil {
+					return
+				}
 			}
 			code := s.exit
 			if s.Kind != kindPlain {
-				if a.kicked.Load() {
-					c.Close(closeKicked, "attached elsewhere")
-					return
-				}
 				gone, err := l.exited, error(nil)
 				if s.Kind == kindTmux {
 					gone, err = m.tmuxGone(ctx, s)
@@ -643,11 +705,16 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 					c.Close(ce.code, ce.reason)
 					return
 				}
-				m.forget(s)
 				code = l.exit // tmux does not report the shell's exit status: 0
 			}
-			msg, _ := json.Marshal(map[string]any{"type": "exit", "code": code})
-			c.Write(ctx, websocket.MessageText, msg)
+			msg, _ := json.Marshal(map[string]any{"type": "exit", "code": code, "detached": a.detached})
+			if c.Write(ctx, websocket.MessageText, msg) != nil {
+				return
+			}
+			if l.ack != nil {
+				l.ack()
+			}
+			m.forget(s)
 			c.Close(websocket.StatusNormalClosure, "exited")
 			return
 		case <-ctx.Done():

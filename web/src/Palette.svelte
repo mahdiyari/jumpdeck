@@ -5,7 +5,18 @@
 <script lang="ts">
   import { onMount } from 'svelte'
 
-  // Command palette: type to filter (every word must appear), arrows to pick, Enter to run.
+  // Prefer literal matches, then ordered subsequences with short gaps.
+  function score(label: string, word: string) {
+    if (label.includes(word)) return 0
+    let pos = 0, gap = 1
+    for (const ch of word) {
+      const i = label.indexOf(ch, pos)
+      if (i < 0) return Infinity
+      if (pos) gap += i - pos
+      pos = i + ch.length
+    }
+    return gap
+  }
   let { commands, onclose }: { commands: Command[]; onclose: () => void } = $props()
 
   let d: HTMLDialogElement
@@ -14,7 +25,11 @@
   let sel = $state(0)
   const shown = $derived.by(() => {
     const words = q.toLowerCase().split(/\s+/).filter(Boolean)
-    return commands.filter((c) => words.every((w) => c.label.toLowerCase().includes(w)))
+    if (!q.trim()) return commands
+    return commands.map((c) => {
+      const label = c.label.toLowerCase()
+      return { c, rank: words.reduce((n, w) => n + score(label, w), 0) }
+    }).filter((x) => isFinite(x.rank)).sort((a, b) => a.rank - b.rank).map((x) => x.c)
   })
 
   onMount(() => d.showModal())
@@ -42,7 +57,7 @@
     bind:value={q}
     oninput={() => (sel = 0)}
     {onkeydown}
-    placeholder="Type a command, host or workspace"
+    placeholder="Find a command, pane, directory or host"
     aria-label="Command"
     role="combobox"
     aria-expanded="true"

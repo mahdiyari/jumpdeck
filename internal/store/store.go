@@ -412,19 +412,24 @@ func (s *Store) AddTermSession(t TermSession) error {
 
 // --- UI state: the browser's workspaces and saved layouts, JSON the server doesn't interpret ---
 
-// UIState returns "{}" before the first save.
-func (s *Store) UIState() (string, error) {
+func (s *Store) UIState() (string, int64, error) {
 	var data string
-	err := s.db.QueryRow("SELECT data FROM ui_state WHERE id = 1").Scan(&data)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "{}", nil
-	}
-	return data, err
+	var version int64
+	err := s.db.QueryRow("SELECT data, version FROM ui_state WHERE id = 1").Scan(&data, &version)
+	return data, version, err
 }
 
-func (s *Store) SetUIState(data string) error {
-	_, err := s.db.Exec("INSERT INTO ui_state (id, data) VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET data = excluded.data", data)
-	return err
+// SetUIState returns the new version, or zero on conflict. A pagehide save may also follow
+// the one write this window had in flight, but never a write by another window.
+func (s *Store) SetUIState(data string, version int64, writeID, after string) (int64, error) {
+	var next int64
+	err := s.db.QueryRow(`UPDATE ui_state SET data = ?, write_id = ?, version = version + 1
+		WHERE id = 1 AND (version = ? OR (version = ? + 1 AND write_id <> '' AND write_id = ?))
+		RETURNING version`, data, writeID, version, version, after).Scan(&next)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return next, err
 }
 
 func (s *Store) DeleteTermSession(id string) error {

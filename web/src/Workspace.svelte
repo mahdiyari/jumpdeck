@@ -1,11 +1,15 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte'
-  import { ui, api, fail, toast, hostName, termStatus, dirOf, type Host, type HostMetrics, type Session, type TermStatus } from './state.svelte'
+  import { ui, api, fail, toast, hostName, termStatus, dirOf, prefs, askOk, type Host, type HostMetrics, type Session, type TermStatus } from './state.svelte'
+  import { workspaceConflict, resolveConflict } from './workspace-save'
+  import { hint, shortcut } from './term/shortcuts'
+  import { terms } from './term/registry'
+  import Modal from './Modal.svelte'
   import { install, promptInstall } from './install.svelte'
   import { leaves, rects, resize, equalize, equalizeAll, neighbor, nudge, swap, presets, presetNames, type Divider, type Dir, type Rect } from './layout'
   import {
     ws, view, load, paneOf, spaceOf, paneLabel, paneName, spaceName, open, splitPane, closePane, closeSpace, breakOut, moveTo,
-    applyPreset, cyclePreset, canDrop, drop, dropOnTab, dropOnStrip, saveTemplate, openTemplate,
+    applyPreset, cyclePreset, canDrop, drop, dropOnTab, dropOnStrip, saveTemplate, openTemplate, detachPane, reopen, focusPane,
     type Pane, type Space, type DragItem, type Zone,
   } from './workspace.svelte'
   import Terminal from './Terminal.svelte'
@@ -23,6 +27,10 @@
   import Palette, { type Command } from './Palette.svelte'
 
   let narrow = $state(false)
+  let sidebar = $state(false)
+  let choosing = $state(false)
+  let selected = $state<string[]>([])
+  let targets = $state<string[]>([])
   let panesEl = $state<HTMLDivElement>()
   let resizing = $state<string | null>(null) // divider being dragged
   let renaming = $state<string | null>(null) // workspace or pane key
@@ -63,10 +71,21 @@
     refresh().then((ok) => void (ok && load().catch(fail)))
     const iv = setInterval(refresh, 10000)
     const mq = matchMedia('(max-width: 700px)')
-    const onMq = () => (narrow = mq.matches)
-    onMq()
-    mq.addEventListener('change', onMq)
-    return () => (clearInterval(iv), mq.removeEventListener('change', onMq))
+    const viewport = window.visualViewport
+    function fitViewport() {
+      narrow = mq.matches
+      // Safari overlays the software keyboard instead of resizing the layout viewport.
+      document.documentElement.style.height = narrow && viewport?.scale === 1 ? `${viewport.height}px` : ''
+    }
+    fitViewport()
+    mq.addEventListener('change', fitViewport)
+    viewport?.addEventListener('resize', fitViewport)
+    return () => {
+      clearInterval(iv)
+      mq.removeEventListener('change', fitViewport)
+      viewport?.removeEventListener('resize', fitViewport)
+      document.documentElement.style.height = ''
+    }
   })
 
   $effect(() => {
@@ -82,6 +101,36 @@
   // Zoomed or on a narrow screen, only the focused pane is drawn.
   const geo = $derived(rects(space ? (space.zoom || narrow ? { tab: space.focus } : space.layout) : null))
   const multi = $derived(geo.leaves.length > 1)
+  const candidates = $derived(geo.leaves.map((l) => paneOf(l.tab)!).filter((p) => p.type === 'term'))
+  const available = $derived(candidates.filter((p) => termStatus[p.key]?.ready).map((p) => p.key))
+  const broadcasting = $derived(targets.length > 1 && targets.every((k) => available.includes(k)))
+
+  $effect(() => {
+    if (targets.length && !broadcasting) {
+      targets = []
+      toast('Broadcast stopped: a target is hidden or disconnected')
+    }
+  })
+
+  function toggleBroadcast() {
+    if (targets.length) targets = []
+    else if (available.length > 1) {
+      selected = [...available]
+      choosing = true
+    } else toast('Show at least two connected terminals to broadcast')
+  }
+
+  function arm() {
+    if (selected.length < 2 || !selected.every((k) => available.includes(k))) return
+    targets = [...selected]
+    choosing = false
+    if (!focus || !targets.includes(focus)) focusPane(targets[0])
+    tick().then(() => terms.get(space!.focus)?.term.focus())
+  }
+
+  $effect(() => {
+    if (ws.active) sidebar = false
+  })
 
   $effect(() => {
     if (shown.length < 2) arranging = false
@@ -136,11 +185,6 @@
     if (hostId !== undefined) open('term', hostId)
   }
 
-  function closeWs(s: Space) {
-    const n = leaves(s.layout).length
-    if (n > 1 && !confirm(`Close "${spaceName(s)}" and its ${n} panes? Their shells end.`)) return
-    closeSpace(s)
-  }
 
   function saveAs(s: Space) {
     const name = prompt('Save this workspace as a layout. Name:', s.name ?? spaceName(s))?.trim()
@@ -205,25 +249,26 @@
     else arranging = false
   }
 
-  // Pane and workspace commands use Alt+Shift chords (as Windows Terminal does), caught in the capture phase so the
-  // terminal never sees them.
+  // Capture before xterm; workspace switching stays in bubble so readline can claim Alt+digits.
   function paneKeys(e: KeyboardEvent) {
     if (arranging) return arrangeKey(e)
-    if (!e.altKey || !e.shiftKey || e.ctrlKey || e.metaKey || palette) return
+    if (palette || e.isComposing) return
+    const action = shortcut(e)
     const s = space
-    const dir = arrows[e.code]
-    const n = /^Digit[1-9]$/.test(e.code) ? +e.code[5] - 1 : -1
-    if (e.code === 'KeyP') palette = true
-    else if (e.code === 'KeyN') newSpace()
+    const n = +e.code[5] - 1
+    if (action === 'palette') palette = true
+    else if (action === 'newSpace') newSpace()
+    else if (action === 'reopen') reopen()
     else if (!s) return
-    else if (dir) moveFocus(dir)
-    else if (e.code === 'Equal') splitPane(s.focus, 'row')
-    else if (e.code === 'Minus') splitPane(s.focus, 'col')
-    else if (e.code === 'KeyZ') s.zoom = !s.zoom && shown.length > 1
-    else if (e.code === 'KeyX') breakOut(s.focus)
-    else if (e.code === 'KeyR') arranging = shown.length > 1
-    else if (e.code === 'KeyS') s.sync = !s.sync
-    else if (n >= 0 && ws.spaces[n]) moveTo(s.focus, ws.spaces[n].key)
+    else if (action?.startsWith('focus')) moveFocus(action.slice(5).toLowerCase() as Dir)
+    else if (action === 'splitRight') splitPane(s.focus, 'row')
+    else if (action === 'splitDown') splitPane(s.focus, 'col')
+    else if (action === 'zoom') s.zoom = !s.zoom && shown.length > 1
+    else if (action === 'breakOut') breakOut(s.focus)
+    else if (action === 'arrange') arranging = shown.length > 1
+    else if (action === 'sync') toggleBroadcast()
+    else if (action === 'detach' && paneOf(s.focus)?.sessionId) detachPane(s.focus)
+    else if (action === 'moveTo' && ws.spaces[n]) moveTo(s.focus, ws.spaces[n].key)
     else return
     e.preventDefault()
     e.stopPropagation()
@@ -235,16 +280,15 @@
     return () => (removeEventListener('keydown', paneKeys, true), removeEventListener('pointerdown', end, true))
   })
 
-  // Alt+1…9 / Alt+Shift+[ ] switch workspaces. Bubble phase, skipping defaultPrevented: xterm cancels every key it sends
-  // to the shell (readline uses Alt+digit), so inside a terminal these never steal keys and only work where nothing else used them.
   function onkeydown(e: KeyboardEvent) {
-    if (e.defaultPrevented || !e.altKey || e.ctrlKey || e.metaKey || !ws.spaces.length) return
+    if (e.defaultPrevented || !ws.spaces.length) return
+    const action = shortcut(e)
     const cur = ws.spaces.findIndex((s) => s.key === ws.active)
     const n = ws.spaces.length
     let i: number
-    if (!e.shiftKey && /^Digit[1-9]$/.test(e.code)) i = +e.code[5] - 1
-    else if (e.shiftKey && e.code === 'BracketLeft') i = (cur - 1 + n) % n
-    else if (e.shiftKey && e.code === 'BracketRight') i = (cur + 1) % n
+    if (action === 'switchTo') i = +e.code[5] - 1
+    else if (action === 'prevSpace') i = (cur - 1 + n) % n
+    else if (action === 'nextSpace') i = (cur + 1) % n
     else return
     if (!ws.spaces[i]) return
     e.preventDefault()
@@ -261,7 +305,7 @@
     return [
       ...presets.map((p) => ({ label: `Layout: ${presetNames[p]}`, checked: s.preset === p, run: () => applyPreset(p, s) })),
       { label: 'Even out panes', run: () => (s.layout = equalizeAll(s.layout)) },
-      { label: 'Arrange (resize, swap)…', hint: 'Alt+Shift+R', run: () => ((ws.active = s.key), (arranging = true)) },
+      { label: 'Arrange (resize, swap)…', hint: hint('arrange'), run: () => ((ws.active = s.key), (arranging = true)) },
       '-',
     ]
   }
@@ -272,8 +316,14 @@
     const items: MenuItem[] = []
     const dir = p.type === 'term' ? termStatus[p.key]?.cwd : p.type === 'files' ? p.cwd : p.type === 'edit' ? dirOf(p.path!) : undefined
     if (p.type !== 'term') items.push({ label: dir ? `Terminal in ${dir}` : 'Terminal', icon: 'terminal', run: () => splitPane(p.key, undefined, 'term', dir ? { cwd: dir } : {}) })
-    if (p.type === 'term')
-      items.push({ label: dir ? `Files in ${dir}` : 'Files here (directory unknown)', icon: 'folder', disabled: !dir, run: () => splitPane(p.key, undefined, 'files', { cwd: dir, link: p.key }) })
+    if (p.type === 'term') {
+      items.push(
+        { label: 'Duplicate terminal', icon: 'terminal', run: () => splitPane(p.key) },
+        { label: dir ? `Files in ${dir}` : 'Files here (directory unknown)', icon: 'folder', disabled: !dir, run: () => splitPane(p.key, undefined, 'files', { cwd: dir, link: p.key }) },
+        { label: 'Detach', disabled: !p.sessionId, hint: hint('detach'), run: () => detachPane(p.key) },
+        { label: 'Restart session…', disabled: !termStatus[p.key]?.ready, run: () => terms.get(p.key)?.restart() },
+      )
+    }
     else if (p.type !== 'files') items.push({ label: dir ? `Files in ${dir}` : 'Files', icon: 'folder', run: () => splitPane(p.key, undefined, 'files', dir ? { cwd: dir } : {}) })
     if (p.type !== 'stats') items.push({ label: `Stats for ${hostName(p.hostId)}`, icon: 'activity', run: () => splitPane(p.key, undefined, 'stats') })
     return [...items, '-']
@@ -290,13 +340,13 @@
       items: [
         ...(only ? openItems(only) : []),
         { label: 'Rename', hint: 'F2', run: () => (renaming = s.key) },
-        { label: 'Sync input to all its terminals', hint: 'Alt+Shift+S', checked: !!s.sync, run: () => (s.sync = !s.sync) },
+        { label: broadcasting ? 'Stop broadcast' : 'Broadcast input…', hint: hint('sync'), disabled: s !== space || (!broadcasting && available.length < 2), run: toggleBroadcast },
         ...(only ? ws.spaces.filter((t) => t !== s).map((t): MenuItem => ({ label: `Move to ${spaceName(t)}`, run: () => moveTo(only.key, t.key) })) : []),
         '-',
         ...layoutItems(s),
         { label: 'Save as layout…', run: () => saveAs(s) },
         '-',
-        { label: n > 1 ? `Close workspace (${n} panes)` : 'Close', run: () => closeWs(s) },
+        { label: n > 1 ? `Close workspace (${n} panes)` : 'Close', run: () => closeSpace(s) },
       ],
     }
   }
@@ -307,7 +357,7 @@
     const others = ws.spaces.filter((t) => t !== s)
     const items: MenuItem[] = [...openItems(p), { label: 'Rename', run: () => (renaming = p.key) }]
     items.push(
-      { label: 'Move to a new workspace', hint: 'Alt+Shift+X', run: () => breakOut(p.key) },
+      { label: 'Move to a new workspace', hint: hint('breakOut'), run: () => breakOut(p.key) },
       ...others.map((t) => ({ label: `Move to ${spaceName(t)}`, run: () => moveTo(p.key, t.key) })),
       '-',
       ...layoutItems(s),
@@ -339,25 +389,37 @@
     const s = space
     const p = s && paneOf(s.focus)
     if (s && p) {
-      add('Split right', () => splitPane(s.focus, 'row'), 'Alt+Shift+=')
-      add('Split down', () => splitPane(s.focus, 'col'), 'Alt+Shift+-')
+      add('Split right', () => splitPane(s.focus, 'row'), hint('splitRight'))
+      add('Split down', () => splitPane(s.focus, 'col'), hint('splitDown'))
+      if (p.type === 'term') {
+        add('Duplicate terminal in current directory', () => splitPane(p.key))
+        add('Find in terminals', () => terms.get(p.key)?.find(), hint('find'))
+        if (p.sessionId) add('Detach terminal', () => detachPane(p.key), hint('detach'))
+        if (termStatus[p.key]?.ready) add('Restart session…', () => terms.get(p.key)?.restart())
+      }
       if (shown.length > 1) {
-        add(s.zoom ? 'Unzoom pane' : 'Zoom pane', () => (s.zoom = !s.zoom), 'Alt+Shift+Z')
-        add('Arrange panes (resize, swap)', () => (arranging = true), 'Alt+Shift+R')
+        add(s.zoom ? 'Unzoom pane' : 'Zoom pane', () => (s.zoom = !s.zoom), hint('zoom'))
+        add('Arrange panes (resize, swap)', () => (arranging = true), hint('arrange'))
         for (const pr of presets) add(`Layout: ${presetNames[pr]}`, () => applyPreset(pr, s))
         add('Even out panes', () => (s.layout = equalizeAll(s.layout)))
-        add('Move pane to a new workspace', () => breakOut(s.focus), 'Alt+Shift+X')
+        add('Move pane to a new workspace', () => breakOut(s.focus), hint('breakOut'))
       }
-      ws.spaces.forEach((t, i) => t !== s && add(`Move pane to: ${spaceName(t)}`, () => moveTo(s.focus, t.key), i < 9 ? `Alt+Shift+${i + 1}` : undefined))
-      add(s.sync ? 'Stop syncing input' : 'Sync input to all terminals in this workspace', () => (s.sync = !s.sync), 'Alt+Shift+S')
+      ws.spaces.forEach((t, i) => t !== s && add(`Move pane to: ${spaceName(t)}`, () => moveTo(s.focus, t.key), i < 9 ? hint('moveTo', i + 1) : undefined))
+      if (available.length > 1) add(broadcasting ? 'Stop broadcast' : 'Broadcast input…', toggleBroadcast, hint('sync'))
       add('Rename pane', () => promptRename(p, 'Pane'))
       add('Rename workspace', () => promptRename(s, 'Workspace'))
       add('Save workspace as a layout…', () => saveAs(s))
       add('Close pane', () => closePane(s.focus))
-      add('Close workspace', () => closeWs(s))
+      add('Close workspace', () => closeSpace(s))
     }
-    add('New workspace', newSpace, 'Alt+Shift+N')
-    ws.spaces.forEach((t, i) => add(`Go to: ${spaceName(t)}`, () => (ws.active = t.key), i < 9 ? `Alt+${i + 1}` : undefined))
+    add('New workspace', newSpace, hint('newSpace'))
+    add('Reopen last detached terminal', reopen, hint('reopen'))
+    ws.spaces.forEach((t, i) => add(`Go to: ${spaceName(t)}`, () => (ws.active = t.key), i < 9 ? hint('switchTo', i + 1) : undefined))
+    for (const pane of ws.panes) {
+      const st = termStatus[pane.key]
+      const label = [...new Set([paneName(pane), paneLabel(pane), st?.title, st?.cwd ?? pane.cwd, pane.path].filter(Boolean))].join(' · ')
+      add(`Focus ${pane.type}: ${label}`, () => focusPane(pane.key))
+    }
     for (const t of ws.templates) add(`Open layout: ${t.name}`, () => openTemplate(t))
     for (const h of ui.hosts) {
       add(`Terminal: ${h.name}`, () => open('term', h.id))
@@ -482,7 +544,10 @@
     if (!confirm(`Delete host "${h.name}"? Its sessions and tunnels are closed.`)) return
     try {
       await api('DELETE', `/api/hosts/${h.id}`)
-      for (const p of ws.panes.filter((p) => p.hostId === h.id)) closePane(p.key)
+      for (const p of ws.panes.filter((p) => p.hostId === h.id)) {
+        if (p.type === 'term') detachPane(p.key)
+        else closePane(p.key)
+      }
       await refresh()
     } catch (e) {
       fail(e)
@@ -490,7 +555,7 @@
   }
 
   async function killSession(s: Session) {
-    if (!confirm(`Kill session "${s.title}" on ${hostName(s.hostId)}?`)) return
+    if (!await askOk(`End session on ${hostName(s.hostId)}?`, 'This stops the shell and its jobs.', 'End session', true)) return
     await api('DELETE', `/api/sessions/${s.id}`).catch(fail)
     refresh()
   }
@@ -503,9 +568,21 @@
 
 <svelte:window {onkeydown} />
 
+{#snippet connection(p: Pane)}
+  {@const st = termStatus[p.key]}
+  {#if p.type === 'term' && st}
+    {@const fallback = st.kind === 'plain' && ui.hosts.find((h) => h.id === p.hostId)?.persist !== 'off'}
+    <span class="kind" class:warn={fallback || !st.ready}
+      title={[st.connection, st.kind === 'plain' ? 'Ends on SSH drop or Jumpdeck restart' : st.kind ? 'Survives SSH drops and Jumpdeck restarts' : '', st.latency ? `Echo ${st.latency} ms` : ''].filter(Boolean).join(' · ')}>
+      {st.ready ? st.kind : st.connection}
+    </span>
+  {/if}
+{/snippet}
+
 {#snippet paneText(p: Pane)}
   <span class="ticon"><Icon name={icon(p)} size={14} /></span><span class="tname">{paneName(p)}</span>
   {#if shellTitle(p)}<span class="ttitle">{shellTitle(p)}</span>{/if}
+  {@render connection(p)}
 {/snippet}
 
 {#snippet badges(s?: TermStatus)}
@@ -532,7 +609,8 @@
 {/snippet}
 
 <div class="layout">
-  <aside class="sidebar">
+  {#if narrow && sidebar}<button class="scrim" aria-label="Hide hosts" onclick={() => (sidebar = false)}></button>{/if}
+  <aside class="sidebar" class:expanded={sidebar}>
     <div class="brand">
       Jumpdeck
       <button class="icon" title="All hosts overview" aria-label="All hosts overview" onclick={() => open('overview', 0)}><Icon name="gauge" /></button>
@@ -544,7 +622,7 @@
           <div class="host" role="presentation" onpointerdown={(e) => dragStart(e, { kind: 'host', id: h.id }, h.name)}>
             <button class="host-main" onclick={() => open('term', h.id)} title="{h.username}@{h.hostname}:{h.port} (drag onto a pane to split it)">
               <span class="dot {dot(h)}" title="{h.state}, reach {h.reach}"></span>
-              <span class="name">{h.name}</span>
+              <span class="name" style:color={prefs.hostColors[h.id]}>{h.name}</span>
               <Spark values={ui.metrics[h.id]?.samples.map((s) => s.cpu) ?? []} />
             </button>
             <span class="actions">
@@ -619,7 +697,9 @@
   </aside>
 
   <main class="main">
+    {#if $workspaceConflict}<button class="warning" onclick={resolveConflict}>Workspace changed elsewhere · Resolve</button>{/if}
     <div class="tabbar">
+      {#if narrow}<button aria-expanded={sidebar} onclick={() => (sidebar = !sidebar)}>Hosts</button>{/if}
       <div class="tabs" class:drop-end={target?.kind === 'end'} role="tablist" {@attach wheelScroll}>
         {#each ws.spaces as s (s.key)}
           {@const ks = leaves(s.layout)}
@@ -630,7 +710,8 @@
           <div
             class="tab"
             class:active={s.key === ws.active}
-            class:bc={s.sync}
+            class:bc={broadcasting && s === space}
+            style:--host={fp && prefs.hostColors[fp.hostId]}
             class:drop-into={tt && drag?.kind !== 'space'}
             class:drop-before={tt && drag?.kind === 'space' && !tt.after}
             class:drop-after={tt && drag?.kind === 'space' && tt.after}
@@ -658,41 +739,48 @@
                     tabMenu(s, r.left, r.bottom + 2)
                   }
                 }}
-                onauxclick={(e) => e.button === 1 && closeWs(s)}
+                onauxclick={(e) => e.button === 1 && closeSpace(s)}
               >
                 <span class="ticon"><Icon name={ks.length > 1 ? 'layout-grid' : icon(fp)} size={14} /></span>
                 {#if s.name}<span class="tname">{s.name}</span>{:else if fp}<span class="tname">{paneName(fp)}</span>{#if shellTitle(fp)}<span class="ttitle">{shellTitle(fp)}</span>{/if}{/if}
                 {#if ks.length > 1}<span class="count">{ks.length}</span>{/if}
+                {#if fp && (ks.length === 1 || s.zoom || narrow)}{@render connection(fp)}{/if}
                 {@render badges(st)}
               </button>
             {/if}
-            <button class="icon tclose" title="Close workspace" aria-label="Close {spaceName(s)}" onclick={() => closeWs(s)}><Icon name="x" size={14} /></button>
+            <button class="icon tclose" title="Close workspace" aria-label="Close {spaceName(s)}" onclick={() => closeSpace(s)}><Icon name="x" size={14} /></button>
           </div>
         {/each}
       </div>
       <div class="tools">
-        <button class="icon tool" title="Commands (Alt+Shift+P)" aria-label="Commands" aria-haspopup="dialog" onclick={() => (palette = true)}><Icon name="command" /></button>
+        <button class="icon tool" title="Commands {hint('palette')}" aria-label="Commands" aria-haspopup="dialog" onclick={() => (palette = true)}><Icon name="command" /></button>
         <button class="icon tool" disabled={!ws.spaces.length} title="All workspaces" aria-label="All workspaces" aria-haspopup="menu" onclick={listMenu}><Icon name="list" /></button>
         <button
           class="icon tool bc-all"
-          aria-pressed={!!space?.sync}
-          disabled={shown.length < 2}
-          title="Sync input: type into every terminal of this workspace at once (Alt+Shift+S)"
-          aria-label="Sync input in this workspace"
-          onclick={() => space && (space.sync = !space.sync)}><Icon name="radio" /></button
+          aria-pressed={broadcasting}
+          disabled={available.length < 2}
+          title="Broadcast input {hint('sync')}"
+          aria-label={broadcasting ? 'Stop broadcast' : 'Broadcast input'}
+          onclick={toggleBroadcast}><Icon name="radio" /></button
         >
         <button class="icon tool" disabled={shown.length < 2} title="Next layout: grid, main and stack, side by side, stacked" aria-label="Next layout" onclick={() => space && cyclePreset(space)}><Icon name="layout-dashboard" /></button>
-        <button class="icon tool" disabled={!focus || !paneOf(focus)?.hostId} title="Split right: new terminal on the same host (Alt+Shift+=)" aria-label="Split right" onclick={() => focus && splitPane(focus, 'row')}><Icon name="columns-2" /></button>
-        <button class="icon tool" disabled={!focus || !paneOf(focus)?.hostId} title="Split down: new terminal on the same host (Alt+Shift+-)" aria-label="Split down" onclick={() => focus && splitPane(focus, 'col')}><Icon name="rows-2" /></button>
+        <button class="icon tool" disabled={!focus || !paneOf(focus)?.hostId} title="Split right {hint('splitRight')}" aria-label="Split right" onclick={() => focus && splitPane(focus, 'row')}><Icon name="columns-2" /></button>
+        <button class="icon tool" disabled={!focus || !paneOf(focus)?.hostId} title="Split down {hint('splitDown')}" aria-label="Split down" onclick={() => focus && splitPane(focus, 'col')}><Icon name="rows-2" /></button>
         {#if shown.length > 1 && !narrow}
-          <button class="icon tool" aria-pressed={!!space?.zoom} title="Show only the focused pane (Alt+Shift+Z)" aria-label="Zoom pane" onclick={() => space && (space.zoom = !space.zoom)}><Icon name="maximize-2" /></button>
+          <button class="icon tool" aria-pressed={!!space?.zoom} title="Show only the focused pane {hint('zoom')}" aria-label="Zoom pane" onclick={() => space && (space.zoom = !space.zoom)}><Icon name="maximize-2" /></button>
         {/if}
       </div>
     </div>
+    {#if broadcasting}
+      <div class="broadcast" role="status">
+        <strong>Broadcasting to {targets.length}</strong>
+        <span>{targets.map((k) => paneLabel(paneOf(k)!)).join(' · ')}</span>
+        <button onclick={toggleBroadcast}>Stop broadcast</button>
+      </div>
+    {/if}
     <div class="panes" bind:this={panesEl}>
       {#each ws.panes as p, i (p.key)}
         {@const r = geo.leaves.find((l) => l.tab === p.key)}
-        {@const ps = spaceOf(p.key)}
         <!-- Every pane stays mounted and is only positioned, so moving panes around never reconnects a terminal. -->
         <div
           class="pane"
@@ -707,6 +795,7 @@
           {#if r && multi}
             <div
               class="pane-head"
+              style:--host={prefs.hostColors[p.hostId]}
               role="presentation"
               title="{fullName(p)} (drag to move, double-click to rename, right-click for more)"
               onpointerdown={(e) => dragStart(e, { kind: 'pane', key: p.key }, paneName(p))}
@@ -719,16 +808,16 @@
                 <span class="pane-name">{@render paneText(p)}{@render badges(termStatus[p.key])}</span>
               {/if}
               {#if p.hostId}
-                <button class="icon" title="Split right (Alt+Shift+=)" aria-label="Split {paneName(p)} right" onclick={() => splitPane(p.key, 'row')}><Icon name="columns-2" size={14} /></button>
-                <button class="icon" title="Split down (Alt+Shift+-)" aria-label="Split {paneName(p)} down" onclick={() => splitPane(p.key, 'col')}><Icon name="rows-2" size={14} /></button>
+                <button class="icon" title="Split right {hint('splitRight')}" aria-label="Split {paneName(p)} right" onclick={() => splitPane(p.key, 'row')}><Icon name="columns-2" size={14} /></button>
+                <button class="icon" title="Split down {hint('splitDown')}" aria-label="Split {paneName(p)} down" onclick={() => splitPane(p.key, 'col')}><Icon name="rows-2" size={14} /></button>
               {/if}
-              <button class="icon" title="Zoom (Alt+Shift+Z)" aria-label="Zoom {paneName(p)}" onclick={() => space && ((space.focus = p.key), (space.zoom = true))}><Icon name="maximize-2" size={14} /></button>
-              <button class="icon" title="Move to a new workspace (Alt+Shift+X)" aria-label="Move {paneName(p)} to a new workspace" onclick={() => breakOut(p.key)}><Icon name="square-arrow-out-up-right" size={14} /></button>
-              <button class="icon danger" title="Close pane (ends its shell)" aria-label="Close pane {paneName(p)}" onclick={() => closePane(p.key)}><Icon name="x" size={14} /></button>
+              <button class="icon" title="Zoom {hint('zoom')}" aria-label="Zoom {paneName(p)}" onclick={() => space && ((space.focus = p.key), (space.zoom = true))}><Icon name="maximize-2" size={14} /></button>
+              <button class="icon" title="Move to a new workspace {hint('breakOut')}" aria-label="Move {paneName(p)} to a new workspace" onclick={() => breakOut(p.key)}><Icon name="square-arrow-out-up-right" size={14} /></button>
+              <button class="icon danger" title="Close pane" aria-label="Close pane {paneName(p)}" onclick={() => closePane(p.key)}><Icon name="x" size={14} /></button>
             </div>
           {/if}
           {#if p.type === 'term'}
-            <Terminal bind:pane={ws.panes[i]} visible={!!r} focused={p.key === focus} sync={!!ps?.sync} peers={ps?.sync ? leaves(ps.layout) : []} />
+            <Terminal bind:pane={ws.panes[i]} visible={!!r} focused={p.key === focus} peers={broadcasting && targets.includes(p.key) ? targets : null} />
           {:else if p.type === 'files'}
             <Files bind:pane={ws.panes[i]} visible={!!r} onterminal={(cwd) => splitPane(p.key, undefined, 'term', { cwd })} />
           {:else if p.type === 'stats'}
@@ -775,11 +864,26 @@
         </div>
       {/if}
       {#if !ws.spaces.length}
-        <div class="empty muted">Pick a host on the left to open a terminal, or press Alt+Shift+P for commands.</div>
+        <div class="empty muted">Pick a host to open a terminal{hint('palette') ? `, or press ${hint('palette')} for commands` : ''}.</div>
       {/if}
     </div>
   </main>
 </div>
+
+{#if choosing}
+  <Modal title="Broadcast input" onclose={() => (choosing = false)}>
+    <div class="form">
+      <p>Every keystroke and paste goes to the selected terminals, including passwords. Hiding a target stops broadcasting.</p>
+      {#each candidates as p (p.key)}
+        <label class="check"><input type="checkbox" value={p.key} bind:group={selected} disabled={!available.includes(p.key)} />{paneLabel(p)} · {termStatus[p.key]?.cwd ?? termStatus[p.key]?.connection}</label>
+      {/each}
+      <div class="row end">
+        <button onclick={() => (choosing = false)}>Cancel</button>
+        <button class="primary" disabled={selected.length < 2 || !selected.every((k) => available.includes(k))} onclick={arm}>Broadcast to {selected.length}</button>
+      </div>
+    </div>
+  </Modal>
+{/if}
 
 {#if modal?.kind === 'host'}
   <HostForm host={modal.host} onclose={() => (modal = null)} onsaved={refresh} />

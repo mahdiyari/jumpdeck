@@ -1,4 +1,4 @@
-// Package sshpool keeps one multiplexed SSH connection per host.
+// Package sshpool multiplexes SSH connections per host, adding capacity for busy terminal workspaces.
 package sshpool
 
 import (
@@ -66,8 +66,13 @@ type Pool struct {
 	v  *vault.Vault
 
 	mu    sync.Mutex
-	conns map[int64]*conn
+	conns map[connKey]*conn
 	fails map[int64]retry
+}
+
+type connKey struct {
+	hostID int64
+	slot   int // zero is also used for SFTP, metrics, tunnels and jump hosts
 }
 
 type retry struct {
@@ -81,6 +86,7 @@ type conn struct {
 	err    error
 	client *ssh.Client
 	refs   int
+	terms  int
 	last   time.Time
 
 	sftpMu   sync.Mutex
@@ -90,14 +96,23 @@ type conn struct {
 }
 
 func New(st *store.Store, v *vault.Vault) *Pool {
-	p := &Pool{st: st, v: v, conns: map[int64]*conn{}, fails: map[int64]retry{}}
+	p := &Pool{st: st, v: v, conns: map[connKey]*conn{}, fails: map[int64]retry{}}
 	go p.janitor()
 	return p
 }
 
 // Get returns a shared client for the host. Call release when done with it.
 func (p *Pool) Get(ctx context.Context, hostID int64) (*ssh.Client, func(), error) {
-	c, release, err := p.get(ctx, hostID)
+	c, release, err := p.get(ctx, hostID, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	return c.client, release, nil
+}
+
+// Terminal reserves one SSH session channel until release, including during setup and teardown.
+func (p *Pool) Terminal(ctx context.Context, hostID int64) (*ssh.Client, func(), error) {
+	c, release, err := p.get(ctx, hostID, true)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -106,7 +121,7 @@ func (p *Pool) Get(ctx context.Context, hostID int64) (*ssh.Client, func(), erro
 
 // SFTP returns the host's shared SFTP client.
 func (p *Pool) SFTP(ctx context.Context, hostID int64) (*sftp.Client, func(), error) {
-	c, release, err := p.get(ctx, hostID)
+	c, release, err := p.get(ctx, hostID, false)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -128,7 +143,7 @@ var ErrSudoPassword = errors.New("sudo password required")
 // SudoSFTP returns the host's SFTP client that works as root, through sudo. With password "" it uses the client or
 // password from before on this connection; a new password replaces them.
 func (p *Pool) SudoSFTP(ctx context.Context, hostID int64, password string) (*sftp.Client, func(), error) {
-	c, release, err := p.get(ctx, hostID)
+	c, release, err := p.get(ctx, hostID, false)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -163,7 +178,7 @@ func (p *Pool) SudoSFTP(ctx context.Context, hostID int64, password string) (*sf
 // Sudo is how to run a command as root on the host: the sudo prefix, and what goes to its stdin (the password).
 func (p *Pool) Sudo(hostID int64) (prefix, stdin string) {
 	p.mu.Lock()
-	c := p.conns[hostID]
+	c := p.conns[connKey{hostID: hostID}]
 	p.mu.Unlock()
 	if c == nil {
 		return "sudo -n -- ", ""
@@ -280,9 +295,15 @@ func startSudo(client *ssh.Client, password string) (*sftp.Client, error) {
 	return sc, nil
 }
 
-func (p *Pool) get(ctx context.Context, hostID int64) (*conn, func(), error) {
+func (p *Pool) get(ctx context.Context, hostID int64, terminal bool) (*conn, func(), error) {
 	p.mu.Lock()
-	c := p.conns[hostID]
+	key := connKey{hostID: hostID}
+	c := p.conns[key]
+	// OpenSSH defaults to ten sessions. Leave room for both SFTP clients, metrics and an exec.
+	for terminal && c != nil && c.terms >= 6 {
+		key.slot++
+		c = p.conns[key]
+	}
 	if f, ok := p.fails[hostID]; ok && c == nil && ctx.Value(backgroundKey{}) != nil && time.Now().Before(f.at) {
 		p.mu.Unlock()
 		return nil, nil, f.err
@@ -290,7 +311,10 @@ func (p *Pool) get(ctx context.Context, hostID int64) (*conn, func(), error) {
 	dialer := c == nil
 	if dialer {
 		c = &conn{ready: make(chan struct{})}
-		p.conns[hostID] = c
+		p.conns[key] = c
+	}
+	if terminal {
+		c.terms++
 	}
 	c.refs++
 	p.mu.Unlock()
@@ -300,6 +324,9 @@ func (p *Pool) get(ctx context.Context, hostID int64) (*conn, func(), error) {
 		once.Do(func() {
 			p.mu.Lock()
 			c.refs--
+			if terminal {
+				c.terms--
+			}
 			c.last = time.Now()
 			p.mu.Unlock()
 		})
@@ -313,7 +340,7 @@ func (p *Pool) get(ctx context.Context, hostID int64) (*conn, func(), error) {
 		p.mu.Lock()
 		c.client, c.err, c.last = client, err, time.Now()
 		if err != nil {
-			delete(p.conns, hostID)
+			delete(p.conns, key)
 			f := p.fails[hostID]
 			f.wait = min(max(2*f.wait, retryFirst), retryMax)
 			f.at, f.err = c.last.Add(f.wait), err
@@ -324,7 +351,7 @@ func (p *Pool) get(ctx context.Context, hostID int64) (*conn, func(), error) {
 		p.mu.Unlock()
 		close(c.ready)
 		if err == nil {
-			go p.watch(hostID, c)
+			go p.watch(key, c)
 		}
 	}
 
@@ -341,7 +368,7 @@ func (p *Pool) get(ctx context.Context, hostID int64) (*conn, func(), error) {
 	return c, release, nil
 }
 
-func (p *Pool) watch(hostID int64, c *conn) {
+func (p *Pool) watch(key connKey, c *conn) {
 	done := make(chan struct{})
 	go func() {
 		t := time.NewTicker(keepaliveEvery)
@@ -370,8 +397,8 @@ func (p *Pool) watch(hostID int64, c *conn) {
 	c.client.Wait()
 	close(done)
 	p.mu.Lock()
-	if p.conns[hostID] == c {
-		delete(p.conns, hostID)
+	if p.conns[key] == c {
+		delete(p.conns, key)
 	}
 	p.mu.Unlock()
 	c.sftpMu.Lock()
@@ -401,15 +428,19 @@ func (p *Pool) janitor() {
 func (p *Pool) State(hostID int64) string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	c := p.conns[hostID]
-	switch {
-	case c == nil:
-		return "disconnected"
-	case c.client == nil:
-		return "connecting"
-	default:
+	if c := p.conns[connKey{hostID: hostID}]; c != nil && c.client != nil {
 		return "connected"
 	}
+	state := "disconnected"
+	for key, c := range p.conns {
+		if key.hostID == hostID {
+			if c.client != nil {
+				return "connected"
+			}
+			state = "connecting"
+		}
+	}
+	return state
 }
 
 // Retry ends every host's retry delay: a host or credential changed, and that can fix hosts that use it as their
@@ -420,13 +451,18 @@ func (p *Pool) Retry() {
 	p.mu.Unlock()
 }
 
-// Close drops the host's connection (e.g. host deleted).
+// Close drops all connections to a host (e.g. host deleted).
 func (p *Pool) Close(hostID int64) {
 	p.mu.Lock()
-	c := p.conns[hostID]
+	var conns []*conn
+	for key, c := range p.conns {
+		if key.hostID == hostID {
+			conns = append(conns, c)
+		}
+	}
 	delete(p.fails, hostID)
 	p.mu.Unlock()
-	if c != nil {
+	for _, c := range conns {
 		<-c.ready
 		if c.client != nil {
 			c.client.Close()
@@ -462,7 +498,7 @@ func (p *Pool) dial(ctx context.Context, hostID int64) (*ssh.Client, error) {
 	if h.JumpHostID != nil {
 		jh, _ := p.st.Host(*h.JumpHostID)
 		progress.Step(ctx, "Connecting to %s@%s through %s", h.Username, addr, jh.Name)
-		jc, rel, err := p.get(ctx, *h.JumpHostID)
+		jc, rel, err := p.get(ctx, *h.JumpHostID, false)
 		if err != nil {
 			return nil, fmt.Errorf("jump host: %w", err)
 		}

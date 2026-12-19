@@ -8,6 +8,7 @@
   import Modal from './Modal.svelte'
   import { ui, api, fail, toast, prefs, defaultPrefs, themes, termTheme, type Credential, type TermPrefs } from './state.svelte'
   import { chime, copyText, fontStack } from './util'
+  import { actions, hint, rebind, shortcutGroups, type Action } from './term/shortcuts'
   import Icon, { type IconName } from './Icon.svelte'
 
   type Known = { host: string; port: number; keyType: string; fingerprint: string; firstSeen: number }
@@ -19,6 +20,7 @@
   const sections: { id: string; label: string; icon: IconName }[] = [
     { id: 'appearance', label: 'Appearance', icon: 'palette' },
     { id: 'terminal', label: 'Terminal', icon: 'terminal' },
+    { id: 'shortcuts', label: 'Shortcuts', icon: 'command' },
     { id: 'security', label: 'Security', icon: 'shield' },
     { id: 'credentials', label: 'Credentials', icon: 'key-round' },
     { id: 'known', label: 'Known hosts', icon: 'fingerprint' },
@@ -36,6 +38,17 @@
   let totpPw = $state('')
   let cf = $state<CredForm | null>(null)
   let notifyPerm = $state(typeof Notification === 'undefined' ? 'denied' : Notification.permission)
+  let recording = $state<Action | null>(null)
+  let keyError = $state('')
+
+  function capture(e: KeyboardEvent, action: Action) {
+    if (recording !== action || e.key === 'Tab') return
+    e.preventDefault()
+    e.stopPropagation()
+    if (e.repeat || e.isComposing || ['Control', 'Shift', 'Alt', 'Meta', 'AltGraph'].includes(e.key)) return
+    keyError = e.key === 'Escape' ? '' : rebind(action, e)
+    if (!keyError) recording = null
+  }
 
   const themeNames: Record<ThemeKey, string> = { auto: 'Auto (follows the UI)', jumpdeck: 'Jumpdeck', dracula: 'Dracula', solarizedDark: 'Solarized Dark', light: 'Light' }
   const themeKeys = ['auto', ...Object.keys(themes)] as ThemeKey[]
@@ -206,7 +219,17 @@
 
         <h4>Terminal</h4>
 
-        <div class="preview" style:background={p.background} style:color={p.foreground} style:font-family={fontStack(prefs.fontFamily)} style:font-size="{prefs.fontSize}px" aria-hidden="true">
+        <div
+          class="preview"
+          style:background={p.background}
+          style:color={p.foreground}
+          style:font-family={fontStack(prefs.fontFamily)}
+          style:font-size="{prefs.fontSize}px"
+          style:font-weight={prefs.fontWeight}
+          style:letter-spacing="{prefs.letterSpacing}px"
+          style:line-height={prefs.lineHeight * 1.2}
+          aria-hidden="true"
+        >
           <div><span style:color={p.green}>dev@box</span>:<span style:color={p.blue}>~/jumpdeck</span>$ git status --short</div>
           <div><span style:color={p.red}> M</span> web/src/Settings.svelte</div>
           <div><span style:color={p.green}>A </span> web/src/term/predict.ts</div>
@@ -255,10 +278,42 @@
           </div>
 
           <div class="item">
-            <div class="text"><strong>Font size</strong><span class="muted">Ctrl+= and Ctrl+- in a terminal, Ctrl+0 resets.</span></div>
+            <div class="text"><strong>Font size</strong><span class="muted">Default size. See Shortcuts to zoom a single pane.</span></div>
             <div class="ctl">
               <input type="range" min="8" max="32" aria-label="Font size" bind:value={prefs.fontSize} />
               <span class="val">{prefs.fontSize}px</span>
+            </div>
+          </div>
+
+          <div class="item">
+            <div class="text"><strong>Font weight</strong></div>
+            <div class="ctl">
+              <input type="range" min="100" max="900" step="100" aria-label="Font weight" bind:value={prefs.fontWeight} />
+              <span class="val">{prefs.fontWeight}</span>
+            </div>
+          </div>
+
+          <div class="item">
+            <div class="text"><strong>Line height</strong></div>
+            <div class="ctl">
+              <input type="range" min="1" max="2" step="0.05" aria-label="Line height" bind:value={prefs.lineHeight} />
+              <span class="val">{prefs.lineHeight}×</span>
+            </div>
+          </div>
+
+          <div class="item">
+            <div class="text"><strong>Letter spacing</strong></div>
+            <div class="ctl">
+              <input type="range" min="-1" max="5" aria-label="Letter spacing" bind:value={prefs.letterSpacing} />
+              <span class="val">{prefs.letterSpacing}px</span>
+            </div>
+          </div>
+
+          <div class="item">
+            <div class="text"><strong>Minimum contrast</strong><span class="muted">Adjusts text colors in the terminal. Try 4.5:1 for easier reading.</span></div>
+            <div class="ctl">
+              <input type="range" min="1" max="21" step="0.5" aria-label="Minimum contrast ratio" bind:value={prefs.minimumContrastRatio} />
+              <span class="val">{prefs.minimumContrastRatio === 1 ? 'Off' : `${prefs.minimumContrastRatio}:1`}</span>
             </div>
           </div>
 
@@ -279,7 +334,9 @@
             <div class="ctl">{@render toggle(prefs.ligatures, 'Font ligatures', (on) => (prefs.ligatures = on))}</div>
           </div>
         </div>
-        <div class="foot"><button onclick={() => reset(['uiTheme', 'theme', 'fontFamily', 'fontSize', 'cursorStyle', 'cursorBlink', 'ligatures'])}>Reset appearance</button></div>
+        <div class="foot">
+          <button onclick={() => reset(['uiTheme', 'theme', 'fontFamily', 'fontSize', 'fontWeight', 'lineHeight', 'letterSpacing', 'minimumContrastRatio', 'cursorStyle', 'cursorBlink', 'ligatures'])}>Reset appearance</button>
+        </div>
       {:else if section === 'terminal'}
         <div class="head"><h3>Terminal</h3><p class="muted">Behavior of terminals in this browser.</p></div>
 
@@ -287,11 +344,16 @@
           <div class="item">
             <div class="text">
               <strong>Predictive echo</strong>
-              <span class="muted">Shows your typing immediately instead of waiting for the server. Auto turns it on when latency is above 30 ms.</span>
+              <span class="muted">Shows your typing immediately instead of waiting for the server. Auto adapts to the remote shell’s response time.</span>
             </div>
             <div class="ctl">
               {@render segmented('echo', prefs.predictiveEcho, [['auto', 'Auto'], ['on', 'On'], ['off', 'Off']], (v) => (prefs.predictiveEcho = v as TermPrefs['predictiveEcho']))}
             </div>
+          </div>
+
+          <div class="item">
+            <div class="text"><strong>Screen reader mode</strong><span class="muted">Exposes terminal rows and announces new output to assistive technology.</span></div>
+            <div class="ctl">{@render toggle(prefs.screenReaderMode, 'Screen reader mode', (on) => (prefs.screenReaderMode = on))}</div>
           </div>
 
           <div class="item">
@@ -368,8 +430,59 @@
           </div>
         </div>
         <div class="foot">
-          <button onclick={() => reset(['predictiveEcho', 'scrollback', 'notifyLongCommands', 'notifySound', 'hostAlerts', 'copyOnSelect', 'rightClickPaste', 'confirmMultilinePaste'])}>Reset terminal settings</button>
+          <button onclick={() => reset(['predictiveEcho', 'screenReaderMode', 'scrollback', 'notifyLongCommands', 'notifySound', 'hostAlerts', 'copyOnSelect', 'rightClickPaste', 'confirmMultilinePaste'])}>Reset terminal settings</button>
         </div>
+      {:else if section === 'shortcuts'}
+        <div class="head">
+          <h3>Shortcuts</h3>
+          <p class="muted">Select a shortcut, then press a key with Ctrl, Alt or Meta. Backspace disables it. Esc cancels. Keys use physical positions on a US keyboard.</p>
+        </div>
+        <div class="box">
+          <div class="item">
+            <div class="text">
+              <strong>Scheme</strong>
+              <span class="muted">Browser uses Alt+Shift for copy, search and font size to avoid browser shortcuts. Each scheme keeps its own changes in this browser.</span>
+            </div>
+            <div class="ctl">
+              {@render segmented('scheme', prefs.shortcutScheme, [['classic', 'Classic'], ['browser', 'Browser']], (v) => (prefs.shortcutScheme = v as TermPrefs['shortcutScheme']))}
+            </div>
+          </div>
+        </div>
+        {#each shortcutGroups as group (group.title)}
+          <h4>{group.title}</h4>
+          <div class="box">
+            {#each group.keys as action (action)}
+              {@const label = actions[action][0]}
+              {@const key = hint(action) || 'Disabled'}
+              <div class="item binding">
+                <div class="text">
+                  <strong>{label}</strong>
+                  {#if action === 'arrange'}
+                    <span class="muted">Arrows resize, Shift+arrows swap, Alt+arrows focus, Space cycles layouts, = evens out. Esc exits.</span>
+                  {:else if action === 'switchTo' || action === 'prevSpace' || action === 'nextSpace'}
+                    <span class="muted">Only when the focused control or shell doesn't use the key.</span>
+                  {:else if action === 'paste'}
+                    <span class="muted">Custom keys may require clipboard permission. Native paste still works.</span>
+                  {/if}
+                  {#if recording === action && keyError}<span class="warn-text" role="alert">{keyError}</span>{/if}
+                </div>
+                <button
+                  class:primary={recording === action}
+                  aria-label="{label}: {recording === action ? 'Press shortcut' : key}"
+                  aria-pressed={recording === action}
+                  onclick={(e) => {
+                    e.currentTarget.focus()
+                    keyError = ''
+                    recording = recording === action ? null : action
+                  }}
+                  onkeydown={(e) => capture(e, action)}
+                  onblur={() => (recording = null)}
+                >{recording === action ? 'Press shortcut…' : key}</button>
+              </div>
+            {/each}
+          </div>
+        {/each}
+        <div class="foot"><button onclick={() => (prefs.shortcuts[prefs.shortcutScheme] = {})}>Reset this scheme</button></div>
       {:else if section === 'security'}
         <div class="head"><h3>Security</h3><p class="muted">Your Jumpdeck password also unlocks the stored keys and passwords.</p></div>
 
@@ -544,7 +657,9 @@
   button.danger { color: var(--bad); }
   button.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--bad) 12%, transparent); border-color: var(--bad); }
 
-  .preview { border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; margin-bottom: 16px; line-height: 1.35; overflow: hidden; }
+  .binding { padding-block: 8px; }
+  .binding button { font-family: var(--mono); min-width: 160px; }
+  .preview { border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; margin-bottom: 16px; overflow: hidden; }
   .preview div { white-space: pre; }
   .cursor { display: inline-block; width: 0.6em; }
   .cursor.block { background: var(--c); }
