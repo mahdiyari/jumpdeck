@@ -138,10 +138,16 @@ export const defaultPrefs: TermPrefs = {
   scrollback: 10000,
 }
 
+export const systemFont = 'ui-monospace, monospace'
+
 // Appearance and terminal preferences, per browser (localStorage 'jd.prefs'). Mutate fields directly; saved automatically.
 const saved: Partial<TermPrefs> = (() => { try { return JSON.parse(localStorage.getItem('jd.prefs') || '{}') } catch { return {} } })()
 // Saved before the light UI (no uiTheme yet): Jumpdeck was the default and matches Auto in the dark UI.
 if (!saved.uiTheme && saved.theme === 'jumpdeck') saved.theme = 'auto'
+// Keep the former System monospace preset from becoming a custom font.
+if (saved.fontFamily === 'ui-monospace, "Cascadia Mono", "JetBrains Mono", "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace') {
+  saved.fontFamily = systemFont
+}
 export const prefs = $state<TermPrefs>({ ...defaultPrefs, ...saved })
 const darkMq = matchMedia('(prefers-color-scheme: dark)')
 const sys = $state({ dark: darkMq.matches })

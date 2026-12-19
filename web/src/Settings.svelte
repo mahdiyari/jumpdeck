@@ -7,9 +7,9 @@
   import { onMount } from 'svelte'
   import Modal from './Modal.svelte'
   import Backup from './Backup.svelte'
-  import { ui, api, askOk, fail, toast, prefs, defaultPrefs, themes, termTheme, type Credential, type TermPrefs } from './state.svelte'
+  import { ui, api, askOk, fail, toast, prefs, defaultPrefs, systemFont, themes, termTheme, type Credential, type TermPrefs } from './state.svelte'
   import { chime, copyText, fontStack } from './util'
-  import { fonts, selectedFont, systemFont, terminalFont } from './fonts.svelte'
+  import { fonts, selectedFont, terminalFont } from './fonts.svelte'
   import { actions, hint, rebind, shortcutGroups, type Action } from './term/shortcuts'
   import Icon, { type IconName } from './Icon.svelte'
 

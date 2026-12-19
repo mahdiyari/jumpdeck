@@ -1,4 +1,4 @@
-import { prefs } from './state.svelte'
+import { prefs, systemFont } from './state.svelte'
 import jetbrains from './fonts/jetbrainsmono.woff2'
 import fira from './fonts/firacode.woff2'
 import cascadia from './fonts/cascadiacode.woff2'
@@ -31,7 +31,6 @@ export const fonts = [
   preset('Geist Mono', geist, '100 900'),
 ]
 export const selectedFont = (family: string) => fonts.find(f => f.value === family || f.patched === family)
-export const systemFont = 'ui-monospace, "Cascadia Mono", "JetBrains Mono", "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace'
 export const terminalFont = $state({ family: systemFont, status: '' })
 
 // A CSS font check also succeeds for nonexistent families. Probe local faces explicitly.
