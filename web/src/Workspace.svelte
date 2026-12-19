@@ -20,6 +20,7 @@
   import Overview from './Overview.svelte'
   import { checkAlerts } from './alerts'
   import HostForm from './HostForm.svelte'
+  import ImportHosts from './ImportHosts.svelte'
   import Tunnels from './Tunnels.svelte'
   import Settings from './Settings.svelte'
   import Menu, { type MenuItem } from './Menu.svelte'
@@ -36,7 +37,7 @@
   let renaming = $state<string | null>(null) // workspace or pane key
   let menu = $state<{ x: number; y: number; label: string; items: MenuItem[] } | null>(null)
   let modal = $state<
-    null | { kind: 'host'; host: Host | null } | { kind: 'tunnels' } | { kind: 'settings' }
+    null | { kind: 'host'; host: Host | null } | { kind: 'tunnels' | 'settings' | 'import' }
   >(null)
   let palette = $state(false)
   let arranging = $state(false)
@@ -477,6 +478,7 @@
     for (const d of detached) add(`Reattach: ${hostName(d.hostId)} · ${d.title}`, () => open('term', d.hostId, { sessionId: d.id }))
     add('All hosts overview', () => open('overview', 0))
     add('Add host', () => (modal = { kind: 'host', host: null }))
+    add('Import SSH config', () => (modal = { kind: 'import' }))
     add('Tunnels', () => (modal = { kind: 'tunnels' }))
     add('Settings', () => (modal = { kind: 'settings' }))
     return c
@@ -765,6 +767,7 @@
         <button class="install" title="Installed app windows pass Ctrl+W/T/N to the terminal" onclick={promptInstall}>Install app</button>
       {/if}
       <button onclick={() => (modal = { kind: 'host', host: null })}>+ Add host</button>
+      <button onclick={() => (modal = { kind: 'import' })} title="Import hosts from ~/.ssh/config">Import SSH</button>
       <button onclick={() => (modal = { kind: 'tunnels' })}>Tunnels</button>
       <button onclick={() => (modal = { kind: 'settings' })}>Settings</button>
       <button onclick={logout}>Log out</button>
@@ -964,6 +967,8 @@
 
 {#if modal?.kind === 'host'}
   <HostForm host={modal.host} onclose={() => (modal = null)} onsaved={refresh} />
+{:else if modal?.kind === 'import'}
+  <ImportHosts onclose={() => (modal = null)} onsaved={refresh} />
 {:else if modal?.kind === 'tunnels'}
   <Tunnels onclose={() => (modal = null)} />
 {:else if modal?.kind === 'settings'}
