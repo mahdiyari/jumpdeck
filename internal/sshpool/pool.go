@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -365,6 +366,17 @@ func (p *Pool) get(ctx context.Context, hostID int64, terminal bool) (*conn, fun
 		client, err := p.dial(dctx, hostID)
 		cancel()
 		p.mu.Lock()
+		// Settings may have changed while dialing. Never publish that client or evict its replacement.
+		if p.conns[key] != c {
+			p.mu.Unlock()
+			if client != nil {
+				client.Close()
+			}
+			c.err = errors.New("SSH settings changed while connecting")
+			close(c.ready)
+			release()
+			return nil, nil, c.err
+		}
 		c.client, c.err, c.last = client, err, time.Now()
 		if err != nil {
 			delete(p.conns, key)
@@ -478,22 +490,27 @@ func (p *Pool) Retry() {
 	p.mu.Unlock()
 }
 
-// Close drops all connections to a host (e.g. host deleted).
-func (p *Pool) Close(hostID int64) {
+// Close evicts every slot before disconnecting so a reconnect must use the new settings.
+func (p *Pool) Close(hostIDs ...int64) {
+	if len(hostIDs) == 0 {
+		return
+	}
 	p.mu.Lock()
-	var conns []*conn
+	var clients []*ssh.Client
 	for key, c := range p.conns {
-		if key.hostID == hostID {
-			conns = append(conns, c)
+		if slices.Contains(hostIDs, key.hostID) {
+			delete(p.conns, key)
+			if c.client != nil {
+				clients = append(clients, c.client)
+			}
 		}
 	}
-	delete(p.fails, hostID)
+	for _, id := range hostIDs {
+		delete(p.fails, id)
+	}
 	p.mu.Unlock()
-	for _, c := range conns {
-		<-c.ready
-		if c.client != nil {
-			c.client.Close()
-		}
+	for _, client := range clients {
+		client.Close()
 	}
 }
 

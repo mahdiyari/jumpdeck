@@ -11,7 +11,7 @@ Terminals also survive Jumpdeck restarts and dropped connections: Jumpdeck copie
 docker compose -f deploy/compose.yaml up -d --build
 ```
 
-Open http://127.0.0.1:8080 and set the password. It is published on localhost only; for remote access use Tailscale/WireGuard or an HTTPS reverse proxy (set `JUMPDECK_TRUSTED_PROXY`; uploads come in pieces of up to 8 MB, so allow request bodies of 10 MB, e.g. nginx `client_max_body_size 10m;`). Data lives in the `jumpdeck-data` volume (`/data/jumpdeck.db`); back up that file.
+Open http://127.0.0.1:8080 and set the password. It is published on localhost only; for remote access use Tailscale/WireGuard or an HTTPS reverse proxy (set `JUMPDECK_TRUSTED_PROXY`; uploads come in pieces of up to 8 MB, so allow request bodies of 10 MB, e.g. nginx `client_max_body_size 10m;`). Data lives in the `jumpdeck-data` volume (see [Backup and restore](#backup-and-restore)).
 
 Without Docker: `cd web && npm ci && npm run build && cd .. && go generate ./internal/term && go build ./cmd/jumpdeck && ./jumpdeck` (systemd unit in `deploy/`). `go generate` builds the host agent with Rust; it needs `rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl arm-unknown-linux-musleabihf`.
 
@@ -23,3 +23,41 @@ Without Docker: `cd web && npm ci && npm run build && cd .. && go generate ./int
 | `JUMPDECK_TRUSTED_PROXY` | unset | Reverse-proxy CIDR, for real client IPs and `Secure` cookies |
 
 ssh-agent auth uses `SSH_AUTH_SOCK` (mount the socket into the container to use it there).
+
+## Backup and restore
+
+Don't copy `jumpdeck.db` alone while Jumpdeck runs. Recent changes can still be in `jumpdeck.db-wal`. Keep backups private and keep the login password and authenticator from the time of the backup. Store any unattended unlock key separately. Backups don't include remote files or running shells.
+
+**Docker Compose**, from the repository root. This stops Jumpdeck briefly, ending plain shells. The archive includes the database and any remaining write-ahead log, not `/data/key`.
+
+```sh
+dc() { docker compose -f deploy/compose.yaml "$@"; }
+backup=$(mktemp ./jumpdeck-backup.XXXXXXXX)
+cid=$(dc ps -q jumpdeck)
+dc stop jumpdeck &&
+  docker run --rm --volumes-from "$cid":ro alpine:3.22 sh -ec '
+    cd /data
+    set -- jumpdeck.db
+    if test -f jumpdeck.db-wal; then set -- "$@" jumpdeck.db-wal; fi
+    tar -cf - "$@"
+  ' > "$backup" && tar -tf "$backup" && echo "Backup: $backup"
+dc start jumpdeck
+```
+
+Restore into a **fresh** volume. Stop the original instance first so the port is free. Use the same image version or newer. This example uses a separate Compose project and leaves the original volume untouched. Set `backup` to the archive path.
+
+```sh
+restore() { docker compose -p jumpdeck-restore -f deploy/compose.yaml "$@"; }
+restore create jumpdeck &&
+  docker run --rm -i --volumes-from "$(restore ps -aq jumpdeck)" alpine:3.22 sh -ec '
+    cd /data
+    test -z "$(ls -A)" || { echo "Data directory is not empty" >&2; exit 1; }
+    tar -xf -
+    test -s jumpdeck.db
+  ' < "$backup" &&
+  restore start jumpdeck
+```
+
+Log in and verify hosts, credentials and layouts before retiring the old volume. Keep using `-p jumpdeck-restore` for the restored instance.
+
+**Without Docker**, use SQLite's online backup while Jumpdeck runs: `sqlite3 /path/to/jumpdeck.db ".backup 'jumpdeck-backup.db'"`. Check that `sqlite3 jumpdeck-backup.db 'PRAGMA integrity_check'` returns `ok`. To restore, stop Jumpdeck and copy the backup as `jumpdeck.db` into an empty `JUMPDECK_DATA` directory writable by the service user, with that user as file owner. Start Jumpdeck and verify the restored data.

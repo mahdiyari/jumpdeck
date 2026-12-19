@@ -98,6 +98,7 @@ func (s *Server) Handler() http.Handler {
 		authed("POST "+p+"/chmod", s.fsChmod)
 		authed("POST "+p+"/paste", s.fsPaste)
 		authed("GET "+p+"/file", s.fsReadFile)
+		authed("POST "+p+"/file", s.fsCreateFile)
 		authed("PUT "+p+"/file", s.fsWriteFile)
 	}
 	authed("POST /api/hosts/{id}/sudo", s.sudoLogin)

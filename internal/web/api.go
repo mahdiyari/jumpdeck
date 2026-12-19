@@ -51,6 +51,14 @@ func (s *Server) saveCredential(w http.ResponseWriter, r *http.Request) error {
 	if c.Name = strings.TrimSpace(b.Name); c.Name == "" {
 		return errf(400, "name required")
 	}
+	var affected []int64
+	if c.ID != 0 && (b.Secret != "" || (b.Kind != "" && b.Kind != c.Kind)) {
+		var err error
+		affected, err = s.st.ConnectionUsers(0, c.ID)
+		if err != nil {
+			return err
+		}
+	}
 	if b.Kind != "" {
 		c.Kind = b.Kind
 	}
@@ -75,6 +83,7 @@ func (s *Server) saveCredential(w http.ResponseWriter, r *http.Request) error {
 	if err := s.st.SaveCredential(&c); err != nil {
 		return err
 	}
+	s.pool.Close(affected...)
 	s.pool.Retry()
 	writeJSON(w, 200, c)
 	return nil
@@ -156,12 +165,13 @@ func (s *Server) saveHost(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	h.ID = 0
+	var old store.Host
 	if r.Method == http.MethodPut {
 		id, err := pathID(r)
 		if err != nil {
 			return err
 		}
-		if _, err := s.st.Host(id); err != nil {
+		if old, err = s.st.Host(id); err != nil {
 			return err
 		}
 		h.ID = id
@@ -215,9 +225,20 @@ func (s *Server) saveHost(w http.ResponseWriter, r *http.Request) error {
 	}
 	h.Tags = tags
 	h.Group = strings.TrimSpace(h.Group)
+	var affected []int64
+	sameID := func(a, b *int64) bool { return a == b || (a != nil && b != nil && *a == *b) }
+	if h.ID != 0 && (old.Hostname != h.Hostname || old.Port != h.Port || old.Username != h.Username ||
+		old.Auth != h.Auth || !sameID(old.CredentialID, h.CredentialID) || !sameID(old.JumpHostID, h.JumpHostID)) {
+		var err error
+		affected, err = s.st.ConnectionUsers(h.ID, 0)
+		if err != nil {
+			return err
+		}
+	}
 	if err := s.st.SaveHost(&h); err != nil {
 		return err
 	}
+	s.pool.Close(affected...)
 	s.pool.Retry()
 	writeJSON(w, 200, s.view(h))
 	return nil

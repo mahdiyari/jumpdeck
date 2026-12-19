@@ -638,6 +638,20 @@ func requirePath(sc *sftp.Client, p string) (string, error) {
 	return absPath(sc, p)
 }
 
+func (s *Server) fsCreateFile(w http.ResponseWriter, r *http.Request) error {
+	return s.fsOp(func(sc *sftp.Client, b pathBody) error {
+		p, err := requirePath(sc, b.Path)
+		if err != nil {
+			return err
+		}
+		f, err := sc.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+		if err != nil {
+			return cmp.Or(notTaken(sc, p), err)
+		}
+		return f.Close()
+	})(w, r)
+}
+
 func (s *Server) fsMkdir(w http.ResponseWriter, r *http.Request) error {
 	return s.fsOp(func(sc *sftp.Client, b pathBody) error {
 		p, err := requirePath(sc, b.Path)
@@ -806,7 +820,7 @@ func (s *Server) fsPaste(w http.ResponseWriter, r *http.Request) error {
 			if same && b.Move && target == p {
 				continue
 			}
-			if same && strings.HasPrefix(dir+"/", p+"/") {
+			if b.From == to && strings.HasPrefix(dir+"/", p+"/") {
 				return nil, errf(400, "can't put %s inside itself", name)
 			}
 			if _, err := dst.Lstat(target); err == nil {
@@ -831,20 +845,15 @@ func (s *Server) fsPaste(w http.ResponseWriter, r *http.Request) error {
 				cerr := s.run(ctx, to, root, "cp -a -- "+term.ShellQuote(p)+" "+term.ShellQuote(target))
 				if _, serr := dst.Lstat(target); serr != nil {
 					// no shell on the host: the slow way
-					if err := copyTree(ctx, src, dst, p, target); err != nil {
+					if err := copyTree(ctx, src, dst, p, target, false); err != nil {
 						return nil, cmp.Or(cerr, err)
 					}
 				} else if cerr != nil {
 					return nil, cerr
 				}
 			default:
-				if err := copyTree(ctx, src, dst, p, target); err != nil {
+				if err := copyTree(ctx, src, dst, p, target, b.Move); err != nil {
 					return nil, err
-				}
-				if b.Move {
-					if err := s.remove(ctx, b.From, b.FromRoot, src, []string{p}); err != nil {
-						return nil, fmt.Errorf("copied, but removing the original failed: %w", err)
-					}
 				}
 			}
 		}
@@ -884,9 +893,14 @@ func freeName(sc *sftp.Client, p string) string {
 	}
 }
 
-// copyTree copies a file or folder between two SFTP clients, keeping modes and symlinks; devices, sockets and pipes
-// are left out.
-func copyTree(ctx context.Context, src, dst *sftp.Client, from, to string) error {
+// copyTree copies between SFTP clients. A move removes only copied entries, after the whole copy succeeds.
+func copyTree(ctx context.Context, src, dst *sftp.Client, from, to string, move bool) error {
+	type original struct {
+		path string
+		info fs.FileInfo
+		link string
+	}
+	var copied []original
 	type dirMode struct {
 		path string
 		mode fs.FileMode
@@ -902,6 +916,7 @@ func copyTree(ctx context.Context, src, dst *sftp.Client, from, to string) error
 		rel := strings.TrimPrefix(w.Path(), from)
 		t := to + rel
 		mode := fi.Mode() & (fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky)
+		var link string
 		switch {
 		case fi.IsDir():
 			if err := dst.Mkdir(t); err != nil {
@@ -909,9 +924,10 @@ func copyTree(ctx context.Context, src, dst *sftp.Client, from, to string) error
 			}
 			dirs = append(dirs, dirMode{t, mode})
 		case fi.Mode()&fs.ModeSymlink != 0:
-			l, err := src.ReadLink(w.Path())
+			var err error
+			link, err = src.ReadLink(w.Path())
 			if err == nil {
-				err = dst.Symlink(l, t)
+				err = dst.Symlink(link, t)
 			}
 			if err != nil {
 				return err
@@ -934,10 +950,47 @@ func copyTree(ctx context.Context, src, dst *sftp.Client, from, to string) error
 			if err != nil {
 				return err
 			}
+		default:
+			if move {
+				return errf(409, "can't move %s: unsupported file type; originals kept", w.Path())
+			}
+		}
+		if move {
+			copied = append(copied, original{w.Path(), fi, link})
 		}
 	}
 	for i := len(dirs) - 1; i >= 0; i-- {
-		dst.Chmod(dirs[i].path, dirs[i].mode)
+		if err := dst.Chmod(dirs[i].path, dirs[i].mode); err != nil {
+			return err
+		}
+	}
+	// Children first. Never remove recursively: another process may have added files during the copy.
+	for i := len(copied) - 1; i >= 0; i-- {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		o := copied[i]
+		fi, err := src.Lstat(o.path)
+		if err == nil && (fi.Mode() != o.info.Mode() || (!fi.IsDir() && (fi.Size() != o.info.Size() || !fi.ModTime().Equal(o.info.ModTime())))) {
+			return errf(409, "copied, but %s changed; original kept", o.path)
+		}
+		if err == nil && o.link != "" {
+			var link string
+			link, err = src.ReadLink(o.path)
+			if err == nil && link != o.link {
+				return errf(409, "copied, but %s changed; original kept", o.path)
+			}
+		}
+		if err == nil {
+			if fi.IsDir() {
+				err = src.RemoveDirectory(o.path)
+			} else {
+				err = src.Remove(o.path)
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("copied, but removing the original %s failed: %w", o.path, err)
+		}
 	}
 	return nil
 }

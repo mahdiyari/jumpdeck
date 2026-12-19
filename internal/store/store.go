@@ -251,8 +251,9 @@ func (s *Store) SaveHost(h *Host) error {
 	args := []any{h.Name, h.Hostname, h.Port, h.Username, h.Auth, h.CredentialID, h.JumpHostID,
 		h.Group, string(tags), h.Sort, h.MetricsEnabled, h.Persist}
 	if h.ID == 0 {
-		res, err := s.db.Exec(`INSERT INTO hosts (name, hostname, port, username, auth, credential_id,
-			jump_host_id, group_name, tags, sort, metrics_enabled, persist) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, args...)
+		res, err := s.db.Exec(`INSERT INTO hosts (id, name, hostname, port, username, auth, credential_id,
+			jump_host_id, group_name, tags, sort, metrics_enabled, persist)
+			VALUES ((SELECT last_id + 1 FROM host_sequence), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, args...)
 		if err != nil {
 			return err
 		}
@@ -262,6 +263,27 @@ func (s *Store) SaveHost(h *Host) error {
 	return affected(s.db.Exec(`UPDATE hosts SET name = ?, hostname = ?, port = ?, username = ?, auth = ?,
 		credential_id = ?, jump_host_id = ?, group_name = ?, tags = ?, sort = ?, metrics_enabled = ?, persist = ?
 		WHERE id = ?`, append(args, h.ID)...))
+}
+
+// ConnectionUsers includes every host that reaches SSH through the changed host or credential.
+func (s *Store) ConnectionUsers(hostID, credentialID int64) ([]int64, error) {
+	rows, err := s.db.Query(`WITH RECURSIVE affected(id) AS (
+		SELECT id FROM hosts WHERE id = ? OR credential_id = ?
+		UNION SELECT h.id FROM hosts h JOIN affected a ON h.jump_host_id = a.id
+	) SELECT id FROM affected`, hostID, credentialID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
 // JumpUsers names the hosts that connect through host id.

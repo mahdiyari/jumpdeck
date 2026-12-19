@@ -137,7 +137,7 @@ export function editFile(from: string, path: string) {
 export const dirty = new Set<string>()
 addEventListener('beforeunload', (e) => dirty.size && e.preventDefault())
 
-async function discard(keys: string[]) {
+export async function discard(keys: string[]) {
   const d = keys.filter((k) => dirty.has(k)).map((k) => paneOf(k)!.path!)
   return !d.length || askOk('Discard unsaved changes?', d.length > 1 ? 'These files have unsaved changes:' : `${d[0]} has unsaved changes.`, 'Discard', true, d.length > 1 ? d : undefined)
 }
@@ -300,6 +300,27 @@ export function saveTemplate(s: Space, name: string) {
   ws.templates = [...ws.templates.filter((x) => x.name !== name), t]
 }
 
+// A deleted host leaves a gap in mixed layouts; remove layouts with no panes left.
+export function pruneTemplates() {
+  let changed = false
+  for (const t of ws.templates) {
+    for (const [k, p] of Object.entries(t.panes)) {
+      if (p.type === 'overview' || ui.hosts.some((h) => h.id === p.hostId)) continue
+      delete t.panes[k]
+      changed = true
+    }
+  }
+  if (changed) {
+    ws.templates = ws.templates.filter((t) => {
+      const layout = prune(t.layout, new Set(Object.keys(t.panes)))
+      if (!layout) return false
+      t.layout = layout
+      return true
+    })
+  }
+  return changed
+}
+
 // Opens a saved layout as a new workspace with new sessions; panes on deleted hosts are left out.
 export function openTemplate(t: Template) {
   let layout: Node | null = t.layout
@@ -352,9 +373,11 @@ export async function load() {
   ws.spaces = spaces
   ws.templates = st.templates ?? []
   ws.active = spaces.some((s) => s.key === st.active) ? st.active! : (spaces[0]?.key ?? '')
-  persistence.ready()
+  persistence.ready(pruneTemplates())
 }
 
 $effect.root(() => {
-  $effect(() => persistence.changed(JSON.stringify(ws)))
+  $effect(() => {
+    if (ui.view === 'main') persistence.changed(JSON.stringify(ws))
+  })
 })

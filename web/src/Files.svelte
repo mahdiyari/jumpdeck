@@ -152,13 +152,13 @@
   async function newFile() {
     const n = await askText('New file', '', 'Create and edit')
     if (!n) return
-    if (entries.some((e) => e.name === n)) return fail(new Error(`"${n}" already exists`))
-    const dir = path
-    await act('Creating file', [dir], async () => {
-      await uploadInto(base, dir, [{ path: n, file: new File([], n) }], () => {}, undefined, [])
-      editFile(pane.key, abs(n))
+    if (n.includes('/') || n === '.' || n === '..') return fail(new Error('Enter a file name, not a path'))
+    const file = abs(n)
+    await act('Creating file', [path], async () => {
+      await api('POST', `${base}/file`, { path: file })
+      editFile(pane.key, file)
+      pick(n)
     })
-    pick(n)
   }
 
   async function rename(e: Entry) {
@@ -222,7 +222,10 @@
     } finally {
       tasks = tasks.filter((x) => x.id !== t.id)
       touched(to, [dir])
-      if (move) touched(from, [...new Set(paths.map(dirOf))])
+      if (move) {
+        await tick() // let destination panes observe the change before publishing the source folders
+        touched(from, [...new Set(paths.map(dirOf))])
+      }
     }
   }
 

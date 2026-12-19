@@ -6,7 +6,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import Modal from './Modal.svelte'
-  import { ui, api, fail, toast, prefs, defaultPrefs, themes, termTheme, type Credential, type TermPrefs } from './state.svelte'
+  import { ui, api, askOk, fail, toast, prefs, defaultPrefs, themes, termTheme, type Credential, type TermPrefs } from './state.svelte'
   import { chime, copyText, fontStack } from './util'
   import { actions, hint, rebind, shortcutGroups, type Action } from './term/shortcuts'
   import Icon, { type IconName } from './Icon.svelte'
@@ -158,6 +158,8 @@
   async function saveCred(e: SubmitEvent) {
     e.preventDefault()
     const { id, name, kind, secret, passphrase } = cf!
+    if (id && secret && ui.hosts.some((h) => h.credentialId === id) &&
+        !await askOk('Replace credential?', 'This disconnects hosts using this credential and any connections through them. Plain shells end.', 'Save and disconnect', true)) return
     const pass = kind === 'key' && passphrase ? { passphrase } : {}
     try {
       if (id) await api('PUT', `/api/credentials/${id}`, { name, secret, ...pass })

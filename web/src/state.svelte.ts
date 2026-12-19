@@ -161,7 +161,7 @@ $effect.root(() => {
 })
 
 export const ui = $state({
-  view: 'boot' as 'boot' | 'setup' | 'login' | 'main',
+  view: 'boot' as 'boot' | 'setup' | 'login' | 'main' | 'reauth',
   totp: false,
   hosts: [] as Host[],
   metrics: {} as Record<string, HostMetrics>,
@@ -219,7 +219,7 @@ export function toast(msg: string) {
 }
 
 export function fail(e: unknown) {
-  if (e instanceof ApiError && e.status === 401 && ui.view === 'login') return
+  if (e instanceof ApiError && e.status === 401 && (ui.view === 'login' || ui.view === 'reauth')) return
   toast(e instanceof Error ? e.message : String(e))
 }
 
@@ -278,7 +278,7 @@ function sudoPassword(hostId: string): Promise<boolean> {
 }
 
 export async function handleError<T>(path: string, status: number, data: Record<string, any>, retry: () => Promise<T>): Promise<T> {
-  if (status === 401 && !credPaths.includes(path)) ui.view = 'login'
+  if (status === 401 && !credPaths.includes(path) && ui.view === 'main') ui.view = 'reauth'
   const host = path.match(/^\/api\/hosts\/(\d+)\/rootfs/)?.[1]
   if (status === 403 && data.error === 'sudo-password' && host) {
     if (await sudoPassword(host)) return retry()

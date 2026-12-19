@@ -21,7 +21,7 @@
   boot()
 </script>
 
-{#if ui.view === 'main'}
+{#if ui.view === 'main' || ui.view === 'reauth'}
   <Workspace />
 {:else if ui.view !== 'boot'}
   {#key ui.view}<Login />{/key}
@@ -34,9 +34,21 @@
   </div>
 {/if}
 
-{#if ui.hostkeys[0]}
+{#if ui.view === 'reauth'}
+  <!-- Keep editor buffers mounted, but make the workspace and any open dialogs inaccessible. -->
+  <dialog class="reauth" aria-label="Log in again" oncancel={(e) => e.preventDefault()}
+    {@attach (d) => { d.showModal(); return () => d.close() }}>
+    <Login />
+  </dialog>
+{:else if ui.hostkeys[0]}
   {#key ui.hostkeys[0]}<HostKeyDialog item={ui.hostkeys[0]} />{/key}
 {:else if ui.asks[0]}
   {#key ui.asks[0]}<AskDialog q={ui.asks[0]} />{/key}
 {/if}
 <Toasts />
+
+<style>
+  .reauth { width: min(320px, 92vw); border: 0; }
+  .reauth :global(.card) { width: 100%; }
+  .reauth::backdrop { background: var(--bg); }
+</style>

@@ -1,10 +1,11 @@
 import { get, writable } from 'svelte/store'
-import { ApiError, ask, fail, handleError, toast } from './state.svelte'
+import { ApiError, ask, fail, handleError, toast, ui } from './state.svelte'
 import { uid } from './util'
 import type { ws } from './workspace.svelte'
 
 const path = '/api/state'
 export const workspaceConflict = writable<((version: string) => void) | null>(null)
+export const workspaceSaveError = writable('')
 
 async function request(query = '', options?: RequestInit): Promise<{ version: string; res: Response }> {
   const res = await fetch(path + query, options)
@@ -50,26 +51,31 @@ export function workspaceSave(workspaces: typeof ws) {
   let saved = '' // last acknowledged snapshot
   let latest = ''
   let writing = ''
+  let unconfirmed = '' // a lost response may have reached the server
   let timer: number | undefined
   let migrating = false
 
   function changed(body: string) {
     clearTimeout(timer)
     latest = body
-    if (version && !writing && body !== saved) timer = window.setTimeout(save, 500)
+    if (!version || writing) return
+    if (body !== saved || unconfirmed) timer = window.setTimeout(save, 500)
+    else workspaceSaveError.set('')
   }
 
   async function save(keepalive = false) {
     const body = latest
-    if (!version || (!writing && body === saved)) return
+    if (!version || ui.view !== 'main' || (!writing && !unconfirmed && body === saved)) return
     // Only pagehide can overtake a pending save. Either arrival order must leave the latest snapshot on disk.
     const write = uid()
-    const query = new URLSearchParams({ version, write, after: writing })
+    const query = new URLSearchParams({ version, write, after: writing || unconfirmed })
     writing = write
     try {
       const result = await request('?' + query, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body, keepalive })
       if (writing !== write) return
       version = result.version
+      unconfirmed = ''
+      workspaceSaveError.set('')
       saved = body
       if (migrating) {
         localStorage.removeItem('jd.tabs')
@@ -78,7 +84,8 @@ export function workspaceSave(workspaces: typeof ws) {
     } catch (e) {
       if (writing !== write) return
       if (e instanceof ApiError && e.status === 409) {
-        version = ''
+        version = unconfirmed = ''
+        workspaceSaveError.set('')
         workspaceConflict.set((current) => {
           workspaceConflict.set(null)
           version = current
@@ -86,7 +93,11 @@ export function workspaceSave(workspaces: typeof ws) {
           void save()
         })
         toast('Workspaces changed elsewhere. Saving is paused in this window.')
-      } else fail(e)
+      } else {
+        unconfirmed = write
+        workspaceSaveError.set(e instanceof Error ? e.message : String(e))
+        timer = window.setTimeout(save, 5000)
+      }
     } finally {
       if (writing === write) {
         writing = ''
@@ -104,16 +115,17 @@ export function workspaceSave(workspaces: typeof ws) {
   return {
     async load() {
       clearTimeout(timer)
-      version = writing = ''
+      version = writing = unconfirmed = ''
       workspaceConflict.set(null)
+      workspaceSaveError.set('')
       const result = await readState()
       version = result.version
       migrating = !result.state.spaces
       return result.state
     },
-    ready() {
+    ready(pruned: boolean) {
       const body = JSON.stringify(workspaces)
-      saved = migrating && workspaces.spaces.length ? '' : body
+      saved = pruned || (migrating && workspaces.spaces.length) ? '' : body
       changed(body)
     },
     changed,

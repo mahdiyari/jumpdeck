@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import Modal from './Modal.svelte'
-  import { ui, api, fail, prefs, type Credential, type Host } from './state.svelte'
+  import { ui, api, askOk, fail, prefs, type Credential, type Host } from './state.svelte'
 
   let { host, onclose, onsaved }: { host: Host | null; onclose: () => void; onsaved: () => void } = $props()
 
@@ -34,6 +34,10 @@
       credentialId: f.auth === 'credential' ? f.credentialId : null,
       tags: f.tags.split(',').map((s) => s.trim()).filter(Boolean),
       sort: host?.sort ?? 0,
+    }
+    if (host && (host.hostname !== body.hostname.trim() || host.port !== body.port || host.username !== body.username.trim() ||
+        host.auth !== body.auth || host.credentialId !== body.credentialId || host.jumpHostId !== body.jumpHostId)) {
+      if (!await askOk(`Change connection for ${host.name}?`, 'This disconnects SSH on this host and hosts that use it as a jump host. Plain shells end. Sessions on the old server or account may no longer be reachable.', 'Save and disconnect', true)) return
     }
     busy = true
     try {

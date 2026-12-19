@@ -31,6 +31,7 @@
   <form class="card" onsubmit={submit}>
     <h1>Jumpdeck</h1>
     {#if setup}<p class="muted">First run: choose the password that protects this workspace.</p>{/if}
+    {#if ui.view === 'reauth'}<p class="muted">Session expired. Log in to continue. Unsaved edits are still open; save them after logging in.</p>{/if}
     <label>
       Password
       <!-- svelte-ignore a11y_autofocus -->

@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte'
+  import { onMount, tick, untrack } from 'svelte'
   import { ui, api, fail, toast, hostName, termStatus, dirOf, prefs, askOk, ApiError, type Host, type HostMetrics, type Session, type TermStatus } from './state.svelte'
-  import { workspaceConflict, resolveConflict } from './workspace-save'
+  import { workspaceConflict, workspaceSaveError, resolveConflict } from './workspace-save'
   import { hint, shortcut } from './term/shortcuts'
   import { terms } from './term/registry'
   import Modal from './Modal.svelte'
@@ -9,7 +9,7 @@
   import { leaves, rects, resize, equalize, equalizeAll, neighbor, nudge, swap, presets, presetNames, type Divider, type Dir, type Rect } from './layout'
   import {
     ws, view, load, paneOf, spaceOf, paneLabel, paneName, spaceName, open, splitPane, closePane, closeSpace, breakOut, moveTo,
-    applyPreset, cyclePreset, canDrop, drop, dropOnTab, dropOnStrip, saveTemplate, openTemplate, detachPane, reopen, focusPane,
+    applyPreset, cyclePreset, canDrop, drop, dropOnTab, dropOnStrip, saveTemplate, openTemplate, pruneTemplates, discard, detachPane, reopen, focusPane,
     type Pane, type Space, type DragItem, type Zone,
   } from './workspace.svelte'
   import Terminal from './Terminal.svelte'
@@ -49,7 +49,14 @@
   let hoverKey: string | null = null
   let hoverTimer: ReturnType<typeof setTimeout> | undefined
 
+  let initialized = $state(false)
+  let loadError = $state('')
+  let loading = false
+
   async function refresh() {
+    if (loading || ui.view !== 'main') return
+    loading = !initialized
+    loadError = ''
     try {
       const [h, m, s] = await Promise.all([
         api<Host[]>('GET', '/api/hosts'),
@@ -59,17 +66,27 @@
       ui.hosts = h
       ui.metrics = m
       ui.sessions = s
+      if (!initialized) {
+        await load()
+        initialized = true
+      }
       checkAlerts(h, m)
-      return true
     } catch (e) {
-      fail(e)
-      return false
+      if (initialized) fail(e)
+      else loadError = e instanceof Error ? e.message : String(e)
+    } finally {
+      loading = false
     }
   }
 
-  onMount(() => {
-    refresh().then((ok) => void (ok && load().catch(fail)))
+  $effect(() => {
+    if (ui.view !== 'main') return
+    untrack(refresh)
     const iv = setInterval(refresh, 10000)
+    return () => clearInterval(iv)
+  })
+
+  onMount(() => {
     const mq = matchMedia('(max-width: 700px)')
     const viewport = window.visualViewport
     function fitViewport() {
@@ -81,7 +98,6 @@
     mq.addEventListener('change', fitViewport)
     viewport?.addEventListener('resize', fitViewport)
     return () => {
-      clearInterval(iv)
       mq.removeEventListener('change', fitViewport)
       viewport?.removeEventListener('resize', fitViewport)
       document.documentElement.style.height = ''
@@ -251,6 +267,7 @@
 
   // Capture before xterm; workspace switching stays in bubble so readline can claim Alt+digits.
   function paneKeys(e: KeyboardEvent) {
+    if (!initialized || ui.view !== 'main') return
     if (arranging) return arrangeKey(e)
     if (palette || e.isComposing) return
     const action = shortcut(e)
@@ -281,7 +298,7 @@
   })
 
   function onkeydown(e: KeyboardEvent) {
-    if (e.defaultPrevented || !ws.spaces.length) return
+    if (!initialized || ui.view !== 'main' || e.defaultPrevented || !ws.spaces.length) return
     const action = shortcut(e)
     const cur = ws.spaces.findIndex((s) => s.key === ws.active)
     const n = ws.spaces.length
@@ -541,7 +558,9 @@
   }
 
   async function delHost(h: Host) {
-    if (!confirm(`Delete host "${h.name}"? Its sessions and tunnels are closed.`)) return
+    if (!await askOk(`Delete host "${h.name}"?`, 'Its sessions and tunnels are closed and its panes removed from saved layouts.', 'Delete', true)) return
+    const keys = ws.panes.filter((p) => p.hostId === h.id).map((p) => p.key)
+    if (!await discard(keys)) return
     try {
       try {
         await api('DELETE', `/api/hosts/${h.id}`)
@@ -551,10 +570,9 @@
         if (!(await askOk(`Delete ${h.name} anyway?`, `${e.message}. They keep running on the host, out of Jumpdeck's sight.`, 'Delete', true))) return
         await api('DELETE', `/api/hosts/${h.id}?force=1`)
       }
-      for (const p of ws.panes.filter((p) => p.hostId === h.id)) {
-        if (p.type === 'term') detachPane(p.key)
-        else closePane(p.key)
-      }
+      for (const k of keys) detachPane(k)
+      ui.hosts = ui.hosts.filter((x) => x.id !== h.id)
+      pruneTemplates()
       await refresh()
     } catch (e) {
       fail(e)
@@ -568,6 +586,7 @@
   }
 
   async function logout() {
+    if (!await discard(ws.panes.map((p) => p.key))) return
     await api('POST', '/api/auth/logout').catch(() => {})
     ui.view = 'login'
   }
@@ -616,6 +635,18 @@
   />
 {/snippet}
 
+{#if !initialized}
+  <div class="center">
+    {#if loadError}
+      <div class="card">
+        <p class="error" role="alert">Couldn’t load workspaces: {loadError}. Retrying automatically.</p>
+        <button onclick={refresh}>Retry now</button>
+      </div>
+    {:else}
+      <p class="muted" role="status">Loading workspaces…</p>
+    {/if}
+  </div>
+{:else}
 <div class="layout">
   {#if narrow && sidebar}<button class="scrim" aria-label="Hide hosts" onclick={() => (sidebar = false)}></button>{/if}
   <aside class="sidebar" class:expanded={sidebar}>
@@ -706,6 +737,7 @@
 
   <main class="main">
     {#if $workspaceConflict}<button class="warning" onclick={resolveConflict}>Workspace changed elsewhere · Resolve</button>{/if}
+    {#if $workspaceSaveError}<p class="warning" role="alert">Workspace changes not saved: {$workspaceSaveError}. Retrying automatically.</p>{/if}
     <div class="tabbar">
       {#if narrow}<button aria-expanded={sidebar} onclick={() => (sidebar = !sidebar)}>Hosts</button>{/if}
       <div class="tabs" class:drop-end={target?.kind === 'end'} role="tablist" {@attach wheelScroll}>
@@ -877,6 +909,7 @@
     </div>
   </main>
 </div>
+{/if}
 
 {#if choosing}
   <Modal title="Broadcast input" onclose={() => (choosing = false)}>
