@@ -332,7 +332,8 @@ func (p *Poller) run(ctx context.Context, id int64, cmd string) ([]byte, error) 
 	defer context.AfterFunc(ctx, func() { ss.Close() })()
 	var out, stderr bytes.Buffer
 	ss.Stdout, ss.Stderr = &out, &stderr
-	err = ss.Run(cmd)
+	// The commands are POSIX sh; the login shell may not be (fish has no $$). exec keeps the shell's PID.
+	err = ss.Run("exec sh -c '" + strings.ReplaceAll(cmd, "'", `'\''`) + "'")
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}

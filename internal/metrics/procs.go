@@ -24,8 +24,11 @@ type Process struct {
 
 // procCommand reads every process's counters twice, a second apart, for CPU use as top shows it (ps reports the
 // average since start). Owners come from /proc's directory listing, command lines from head's per-file headers.
-// Only coreutils or BusyBox are needed. $$ is this shell, left out with its children (cat, sleep, ...).
-const procCommand = `getconf PAGESIZE; getconf CLK_TCK; cat /proc/uptime; echo $$; echo @@; cat /proc/[0-9]*/stat 2>/dev/null; echo @@; ` +
+// Only coreutils or BusyBox are needed: OpenWrt has no getconf, so the page size comes from this shell's memory in
+// pages (statm) and in kB (status), read while it waits, and USER_HZ falls back to 100 (all but long-gone alpha
+// and ia64). $$ is this shell, left out with its children (cat, sleep, ...).
+const procCommand = `getconf CLK_TCK 2>/dev/null || echo 100; cat /proc/uptime; echo $$; cat /proc/$$/statm /proc/$$/status; echo @@; ` +
+	`cat /proc/[0-9]*/stat 2>/dev/null; echo @@; ` +
 	`sleep 1; cat /proc/uptime; echo @@; cat /proc/[0-9]*/stat 2>/dev/null; echo @@; ls -ln /proc; echo @@; cat /etc/passwd; echo @@; ` +
 	`head -c 300 /proc/[0-9]*/cmdline 2>/dev/null`
 
@@ -62,14 +65,23 @@ func parseProcs(out string) ([]Process, error) {
 	if len(sec) < 7 {
 		return nil, ErrUnsupported
 	}
-	head := strings.Fields(sec[0])
-	if len(head) < 5 { // PAGESIZE, CLK_TCK, uptime and idle time, $$
+	head := strings.Split(sec[0], "\n") // CLK_TCK, uptime and idle time, $$, then this shell's statm and status
+	if len(head) < 5 {
 		return nil, ErrUnsupported
 	}
-	self, _ := strconv.Atoi(head[4])
-	page, _ := strconv.ParseUint(head[0], 10, 64)
-	hz, _ := strconv.ParseFloat(head[1], 64)
-	up1, _ := strconv.ParseFloat(head[2], 64)
+	hz, _ := strconv.ParseFloat(head[0], 64)
+	up1, _ := strconv.ParseFloat(strings.Fields(head[1] + " 0")[0], 64)
+	self, _ := strconv.Atoi(head[2])
+	var pages, kb uint64
+	if f := strings.Fields(head[3]); len(f) > 1 {
+		pages, _ = strconv.ParseUint(f[1], 10, 64) // resident
+	}
+	for _, line := range head[4:] {
+		if v, ok := strings.CutPrefix(line, "VmRSS:"); ok {
+			kb, _ = strconv.ParseUint(strings.Fields(v + " 0")[0], 10, 64)
+		}
+	}
+	page := pageSize(kb, pages)
 	var up2 float64
 	if f := strings.Fields(sec[2]); len(f) > 0 {
 		up2, _ = strconv.ParseFloat(f[0], 64)
@@ -113,6 +125,20 @@ func parseProcs(out string) ([]Process, error) {
 	}
 	slices.SortFunc(procs, func(x, y Process) int { return cmp.Or(cmp.Compare(y.CPU, x.CPU), cmp.Compare(y.Mem, x.Mem)) })
 	return procs, nil
+}
+
+// pageSize is the page size from the same memory counted in kB and in pages, rounded to a power of two in case
+// the two reads saw slightly different sizes.
+func pageSize(kb, pages uint64) uint64 {
+	if kb == 0 || pages == 0 {
+		return 0
+	}
+	n := kb * 1024 / pages
+	p := uint64(1)
+	for p*3/2 < n {
+		p <<= 1
+	}
+	return p
 }
 
 // parseProcStats reads /proc/PID/stat lines: "pid (comm) state ppid ...". comm may hold spaces and parentheses, so
