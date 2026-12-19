@@ -267,7 +267,7 @@
 
   // Capture before xterm; workspace switching stays in bubble so readline can claim Alt+digits.
   function paneKeys(e: KeyboardEvent) {
-    if (!initialized || ui.view !== 'main') return
+    if (!initialized || ui.view !== 'main' || (e.target instanceof Element && e.target.closest('dialog'))) return
     if (arranging) return arrangeKey(e)
     if (palette || e.isComposing) return
     const action = shortcut(e)
@@ -298,7 +298,7 @@
   })
 
   function onkeydown(e: KeyboardEvent) {
-    if (!initialized || ui.view !== 'main' || e.defaultPrevented || !ws.spaces.length) return
+    if (!initialized || ui.view !== 'main' || e.defaultPrevented || !ws.spaces.length || (e.target instanceof Element && e.target.closest('dialog'))) return
     const action = shortcut(e)
     const cur = ws.spaces.findIndex((s) => s.key === ws.active)
     const n = ws.spaces.length
