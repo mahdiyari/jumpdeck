@@ -43,7 +43,7 @@ fn main() {
         ("ls", 0) => ls(),
         ("kill", _) => {
             for id in rest {
-                if let Ok(c) = UnixStream::connect(sock_path(id)) {
+                if let Ok(c) = connect(id) {
                     let mut hello = vec![b'k'];
                     hello.extend(frame::size(0, 0));
                     let _ = frame::write(&c, frame::HELLO, &hello);
@@ -69,19 +69,26 @@ pub fn sock_dir() -> PathBuf {
     PathBuf::from(home).join(".jumpdeck/s")
 }
 
-fn sock_path(id: &str) -> PathBuf {
-    sock_dir().join(format!("{id}.sock"))
+/// The socket's name in sock_dir(), which sockets are reached from: a full path under a long $HOME would not fit
+/// sun_path (108 bytes).
+pub fn sock_name(id: &str) -> String {
+    format!("{id}.sock")
+}
+
+/// Connects to a session's socket. Changes the working directory: call it before starting threads.
+fn connect(id: &str) -> io::Result<UnixStream> {
+    std::env::set_current_dir(sock_dir())?;
+    UnixStream::connect(sock_name(id))
 }
 
 /// Pipes stdin and stdout to the session's socket. With `spec` (new's arguments) it starts the session if needed.
 fn attach(id: &str, spec: Option<&[String]>) {
-    let path = sock_path(id);
-    let mut conn = UnixStream::connect(&path);
+    let mut conn = connect(id);
     if let (Err(_), Some(spec)) = (&conn, spec) {
         if let Err(e) = spawn(spec) {
             fatal(e);
         }
-        conn = UnixStream::connect(&path);
+        conn = connect(id);
     }
     let conn = match conn {
         Ok(c) => c,
@@ -143,18 +150,20 @@ fn spawn(spec: &[String]) -> io::Result<()> {
     if msg.is_empty() { Ok(()) } else { Err(io::Error::other(msg)) }
 }
 
-/// Prints the sessions whose master answers, and removes sockets left by masters that died.
+/// Prints the sessions whose master answers. A socket that refuses is left alone: in a home shared between hosts
+/// (NFS) that is also how another host's live session looks.
+/// shortcut: sockets of masters that died (crash, reboot) stay as empty files; sweep them if they pile up.
 fn ls() {
-    let Ok(entries) = fs::read_dir(sock_dir()) else { return };
+    let dir = sock_dir();
+    let Ok(entries) = fs::read_dir(&dir) else { return };
+    if std::env::set_current_dir(&dir).is_err() {
+        return;
+    }
     for e in entries.flatten() {
-        let path = e.path();
-        let Some(id) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".sock")) else { continue };
-        match UnixStream::connect(&path) {
-            Ok(_) => println!("{id}"),
-            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
-                let _ = fs::remove_file(&path);
-            }
-            Err(_) => {}
+        let name = e.file_name();
+        let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".sock")) else { continue };
+        if UnixStream::connect(&name).is_ok() {
+            println!("{id}");
         }
     }
 }

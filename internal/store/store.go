@@ -264,6 +264,24 @@ func (s *Store) SaveHost(h *Host) error {
 		WHERE id = ?`, append(args, h.ID)...))
 }
 
+// JumpUsers names the hosts that connect through host id.
+func (s *Store) JumpUsers(id int64) ([]string, error) {
+	rows, err := s.db.Query("SELECT name FROM hosts WHERE jump_host_id = ? ORDER BY name", id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var names []string
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			return nil, err
+		}
+		names = append(names, n)
+	}
+	return names, rows.Err()
+}
+
 func (s *Store) DeleteHost(id int64) error {
 	return affected(s.db.Exec("DELETE FROM hosts WHERE id = ?", id))
 }

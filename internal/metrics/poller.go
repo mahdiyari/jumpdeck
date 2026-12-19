@@ -3,6 +3,7 @@ package metrics
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"log/slog"
@@ -253,8 +254,11 @@ func (p *Poller) poll(ctx context.Context, id int64) {
 	ctx, cancel := context.WithTimeout(sshpool.Background(ctx), pollTimeout)
 	defer cancel()
 	out, err := p.run(ctx, id, Command)
-	if _, ok := errors.AsType[*RemoteError](err); ok {
+	if re, remote := errors.AsType[*RemoteError](err); remote || err == nil {
 		err = nil // a non-zero exit is expected when /proc is missing
+		if !bytes.Contains(out, []byte("@@\n")) {
+			err = notRun(re, out)
+		}
 	}
 	now := time.Now()
 	var r raw
@@ -316,6 +320,16 @@ func (p *Poller) poll(ctx context.Context, id int64) {
 type RemoteError struct{ Msg string }
 
 func (e *RemoteError) Error() string { return e.Msg }
+
+// notRun is the error for a command that did not run at all (an SFTP-only account, a restricted shell): what the host
+// said instead. re is its failure, if it failed.
+func notRun(re *RemoteError, out []byte) error {
+	msg := strings.TrimSpace(string(out[:min(len(out), 300)])) // sshd says "This service allows sftp connections only." on stdout
+	if re != nil && re.Msg != "" {
+		msg = re.Msg
+	}
+	return &RemoteError{cmp.Or(msg, "the host did not run the command")}
+}
 
 // run executes cmd on the host's pooled connection and returns its stdout.
 func (p *Poller) run(ctx context.Context, id int64, cmd string) ([]byte, error) {

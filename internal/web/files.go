@@ -3,6 +3,7 @@ package web
 import (
 	"archive/zip"
 	"bufio"
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/rand"
@@ -274,6 +275,10 @@ func (s *Server) fsDownload(w http.ResponseWriter, r *http.Request) error {
 		name = "root"
 	}
 	if len(paths) == 1 && !st.IsDir() {
+		// Reading a FIFO or device blocks the host's shared SFTP session.
+		if !st.Mode().IsRegular() {
+			return errf(http.StatusBadRequest, "%s is not a regular file", name)
+		}
 		f, err := sc.Open(p)
 		if err != nil {
 			return err
@@ -281,6 +286,11 @@ func (s *Server) fsDownload(w http.ResponseWriter, r *http.Request) error {
 		defer f.Close()
 		w.Header().Set("Content-Type", "application/octet-stream")
 		attachment(w, name)
+		if st.Size() == 0 {
+			// /proc and /sys files say 0 bytes and have content: send what reading gives, without Range support.
+			io.Copy(w, f)
+			return nil
+		}
 		// ServeContent answers Range requests, so a broken download resumes.
 		http.ServeContent(w, r, name, st.ModTime(), &bigReads{f: f})
 		return nil
@@ -427,7 +437,7 @@ func (s *Server) fsUpload(w http.ResponseWriter, r *http.Request) error {
 }
 
 // writeFile replaces name with r's content through a temp file renamed over it, so a failed or cut-short write never
-// leaves half a file (see startWrite).
+// leaves half a file. Where that can't work (see startWrite) it overwrites name, after reading r whole.
 func writeFile(sc *sftp.Client, name string, r io.Reader) error {
 	name, err := resolveTarget(sc, name)
 	if err != nil {
@@ -437,8 +447,27 @@ func writeFile(sc *sftp.Client, name string, r io.Reader) error {
 	if err != nil {
 		return err
 	}
+	if f == nil {
+		b, err := io.ReadAll(io.LimitReader(r, chunkMax+1))
+		if err != nil {
+			return err
+		}
+		if len(b) > chunkMax {
+			return errInPlace(name)
+		}
+		if f, err = sc.OpenFile(name, os.O_WRONLY|os.O_TRUNC); err != nil {
+			return err
+		}
+		r = bytes.NewReader(b)
+	}
 	_, err = f.ReadFromWithConcurrency(r, 0)
 	return finishWrite(sc, f, tmp, name, err)
+}
+
+// errInPlace refuses to overwrite a big file in place: a cut-short or cancelled upload would destroy it.
+func errInPlace(name string) error {
+	return errf(http.StatusConflict, "%s can only be overwritten in place (no write access to its folder, or another user owns it), "+
+		"which Jumpdeck does only for files up to %d MiB", path.Base(name), chunkMax>>20)
 }
 
 // resolveTarget is the file a write to name goes to: a symlink is followed, not replaced.
@@ -451,9 +480,9 @@ func resolveTarget(sc *sftp.Client, name string) (string, error) {
 
 func partName(name, id string) string { return path.Join(path.Dir(name), "."+path.Base(name)+".jdpart-"+id) }
 
-// startWrite opens what a write to name goes into: a temp file next to it (named by id) that already has an existing
-// file's owner and mode, or, where that can't work (no write access to the folder, an owner the temp file can't take),
-// name itself, truncated; tmp is "" then.
+// startWrite opens a temp file next to name (named by id) that already has an existing file's owner and mode. Where
+// that can't work (no write access to the folder, an owner the temp file can't take), f is nil: only overwriting name
+// in place is left, which the caller does once it has all of the content.
 // shortcut: a rename splits a hard-linked file from its other names; check nlink once pkg/sftp exposes it.
 func startWrite(sc *sftp.Client, name, id string) (f *sftp.File, tmp string, err error) {
 	old, err := sc.Stat(name)
@@ -463,16 +492,12 @@ func startWrite(sc *sftp.Client, name, id string) (f *sftp.File, tmp string, err
 	if old != nil && !old.Mode().IsRegular() {
 		return nil, "", errf(400, "%s is not a regular file", path.Base(name))
 	}
-	inPlace := func() (*sftp.File, string, error) {
-		f, err := sc.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
-		return f, "", err
-	}
 	tmp = partName(name, id)
 	if f, err = sc.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC); err != nil {
 		if old == nil {
 			return nil, "", err
 		}
-		return inPlace()
+		return nil, "", nil
 	}
 	if old == nil {
 		return f, tmp, nil
@@ -484,7 +509,7 @@ func startWrite(sc *sftp.Client, name, id string) (f *sftp.File, tmp string, err
 	if was != nil && now != nil && (was.UID != now.UID || was.GID != now.GID) && f.Chown(int(was.UID), int(was.GID)) != nil {
 		f.Close()
 		sc.Remove(tmp)
-		return inPlace()
+		return nil, "", nil
 	}
 	// after the chown, which clears setuid
 	if err := f.Chmod(old.Mode() & (fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky)); err != nil {
@@ -516,9 +541,8 @@ func finishWrite(sc *sftp.Client, f *sftp.File, tmp, name string, err error) err
 const chunkMax = 8 << 20
 
 // fsUploadChunk writes one piece of a big upload at ?offset=. ?id= (made by the browser) names the upload's temp file;
-// the first piece starts it like writeFile and answers whether it writes in place, which later pieces send back as
-// ?inplace=1. ?final=1 puts the file in place; DELETE drops an unfinished upload. A piece may be sent again after a
-// failure: it lands at its offset.
+// the first piece starts it like writeFile, but never in place (errInPlace). ?final=1 puts the file in place; DELETE
+// drops an unfinished upload. A piece may be sent again after a failure: it lands at its offset.
 // shortcut: a tab closed mid-upload leaves its hidden .jdpart file; sweep old ones if that turns up in practice.
 func (s *Server) fsUploadChunk(w http.ResponseWriter, r *http.Request) error {
 	sc, release, err := s.sftpFor(r)
@@ -538,11 +562,8 @@ func (s *Server) fsUploadChunk(w http.ResponseWriter, r *http.Request) error {
 	if len(id) < 16 || len(id) > 64 || strings.Trim(id, "0123456789abcdef") != "" {
 		return errf(400, "bad upload id")
 	}
-	inplace := q.Get("inplace") == "1"
 	if r.Method == http.MethodDelete {
-		if !inplace {
-			sc.Remove(partName(name, id))
-		}
+		sc.Remove(partName(name, id))
 		return ok(w)
 	}
 	offset, err := strconv.ParseInt(q.Get("offset"), 10, 64)
@@ -559,10 +580,9 @@ func (s *Server) fsUploadChunk(w http.ResponseWriter, r *http.Request) error {
 				return nil
 			}
 		}
-		f, tmp, err = startWrite(sc, name, id)
-		inplace = tmp == ""
-	case inplace:
-		f, err = sc.OpenFile(name, os.O_WRONLY)
+		if f, tmp, err = startWrite(sc, name, id); err == nil && f == nil {
+			err = errInPlace(name)
+		}
 	default:
 		tmp = partName(name, id)
 		f, err = sc.OpenFile(tmp, os.O_WRONLY)
@@ -581,7 +601,7 @@ func (s *Server) fsUploadChunk(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return fmt.Errorf("upload %s: %w", path.Base(name), err)
 	}
-	writeJSON(w, 200, map[string]any{"inplace": inplace})
+	writeJSON(w, 200, map[string]any{})
 	return nil
 }
 
@@ -624,8 +644,19 @@ func (s *Server) fsMkdir(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return err
 		}
+		if err := notTaken(sc, p); err != nil {
+			return err
+		}
 		return sc.Mkdir(p)
 	})(w, r)
+}
+
+// notTaken refuses a name in use: SFTP would only say "Failure".
+func notTaken(sc *sftp.Client, p string) error {
+	if _, err := sc.Lstat(p); err == nil {
+		return errf(http.StatusConflict, "%s already exists", path.Base(p))
+	}
+	return nil
 }
 
 func (s *Server) fsRename(w http.ResponseWriter, r *http.Request) error {
@@ -636,6 +667,9 @@ func (s *Server) fsRename(w http.ResponseWriter, r *http.Request) error {
 		}
 		to, err := requirePath(sc, b.To)
 		if err != nil {
+			return err
+		}
+		if err := notTaken(sc, to); err != nil {
 			return err
 		}
 		return sc.Rename(from, to)

@@ -19,19 +19,17 @@ fi
 unset JUMPDECK_TMUX
 __jd_host=$(uname -n)
 
-# Percent-encodes what a file URL cannot carry as is; the browser encodes the rest.
+# Percent-encodes what a file URL cannot carry as is: % # ?, backslash (the browser reads it as /), controls and
+# spaces (dropped or trimmed). The browser encodes the rest.
 __jd_url() {
 	__jd_r=$1 __jd_u=
 	while :; do
 		case $__jd_r in
-		*[%#?]*)
-			__jd_h=${__jd_r%%[%#?]*}
+		*[%#?\\[:cntrl:]\ ]*)
+			__jd_h=${__jd_r%%[%#?\\[:cntrl:]\ ]*}
 			__jd_r=${__jd_r#"$__jd_h"}
-			case $__jd_r in
-			%*) __jd_u=$__jd_u$__jd_h%25 ;;
-			\#*) __jd_u=$__jd_u$__jd_h%23 ;;
-			*) __jd_u=$__jd_u$__jd_h%3F ;;
-			esac
+			__jd_c=${__jd_r%"${__jd_r#?}"}
+			__jd_u=$__jd_u$__jd_h$(printf '%%%02X' "'$__jd_c")
 			__jd_r=${__jd_r#?}
 			;;
 		*)

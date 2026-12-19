@@ -39,7 +39,7 @@ export type HostMetrics = {
   info?: { os: string; kernel: string; uptime: number; cores: number; load: [number, number, number]; swapTotal: number; swapUsed: number }
 }
 // kind: agent and tmux sessions live on the host (survive Jumpdeck restarts and SSH drops); plain ones in Jumpdeck.
-export type Session = { id: string; hostId: number; title: string; created: number; attached: boolean; kind: 'plain' | 'tmux' | 'agent' }
+export type Session = { id: string; hostId: number; title: string; created: number; attached: boolean; kind: 'plain' | 'tmux' | 'agent'; note?: string }
 export type Credential = { id: number; name: string; kind: 'key' | 'password'; publicKey: string }
 export type HostKey = {
   kind: 'unknown' | 'changed'
@@ -435,17 +435,15 @@ async function upload(base: string, dir: string, items: UploadItem[], skip: bool
 // Uploads a big file in pieces; true when skipped (it existed).
 async function pieces(base: string, path: string, file: File, skip: boolean, onprogress: (frac: number) => void, signal?: AbortSignal): Promise<boolean> {
   const url = `${base}/chunk?path=${encodeURIComponent(path)}&id=${crypto.randomUUID().replaceAll('-', '')}`
-  let inplace = false
   try {
     for (let off = 0; off < file.size; off += CHUNK) {
       const end = Math.min(off + CHUNK, file.size)
-      const q = `&offset=${off}${inplace ? '&inplace=1' : ''}${end === file.size ? '&final=1' : ''}${skip && !off ? '&skip=1' : ''}`
-      const r: { skipped?: boolean; inplace: boolean } = await retrying(() => send('POST', url + q, file.slice(off, end), (f) => onprogress((off + f * (end - off)) / file.size), signal), signal)
+      const q = `&offset=${off}${end === file.size ? '&final=1' : ''}${skip && !off ? '&skip=1' : ''}`
+      const r: { skipped?: boolean } = await retrying(() => send('POST', url + q, file.slice(off, end), (f) => onprogress((off + f * (end - off)) / file.size), signal), signal)
       if (r.skipped) return true
-      inplace = r.inplace
     }
   } catch (e) {
-    fetch(`${url}${inplace ? '&inplace=1' : ''}`, { method: 'DELETE' }).catch(() => {})
+    fetch(url, { method: 'DELETE' }).catch(() => {})
     throw e
   }
   return false

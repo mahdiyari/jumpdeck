@@ -27,7 +27,8 @@ type Process struct {
 // Only coreutils or BusyBox are needed: OpenWrt has no getconf, so the page size comes from this shell's memory in
 // pages (statm) and in kB (status), read while it waits, and USER_HZ falls back to 100 (all but long-gone alpha
 // and ia64). $$ is this shell, left out with its children (cat, sleep, ...).
-const procCommand = `getconf CLK_TCK 2>/dev/null || echo 100; cat /proc/uptime; echo $$; cat /proc/$$/statm /proc/$$/status; echo @@; ` +
+// The first @@ comes before the output, after anything the login shell's startup files print.
+const procCommand = `echo @@; getconf CLK_TCK 2>/dev/null || echo 100; cat /proc/uptime; echo $$; cat /proc/$$/statm /proc/$$/status; echo @@; ` +
 	`cat /proc/[0-9]*/stat 2>/dev/null; echo @@; ` +
 	`sleep 1; cat /proc/uptime; echo @@; cat /proc/[0-9]*/stat 2>/dev/null; echo @@; ls -ln /proc; echo @@; cat /etc/passwd; echo @@; ` +
 	`head -c 300 /proc/[0-9]*/cmdline 2>/dev/null`
@@ -36,10 +37,15 @@ const procCommand = `getconf CLK_TCK 2>/dev/null || echo 100; cat /proc/uptime; 
 // waits out the host's retry delay like the poll.
 func (p *Poller) Processes(ctx context.Context, id int64) ([]Process, error) {
 	out, err := p.run(sshpool.Background(ctx), id, procCommand)
-	if _, remote := errors.AsType[*RemoteError](err); err != nil && !remote { // a process exiting mid-read fails cat: expected
+	re, remote := errors.AsType[*RemoteError](err)
+	if err != nil && !remote { // a process exiting mid-read fails cat: expected
 		return nil, err
 	}
-	return parseProcs(string(out))
+	_, body, ran := strings.Cut(string(out), "@@\n")
+	if !ran {
+		return nil, notRun(re, out)
+	}
+	return parseProcs(body)
 }
 
 // Signal asks a process on the host to end (TERM), or with force kills it (KILL), as the SSH user.

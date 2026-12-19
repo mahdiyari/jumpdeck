@@ -71,14 +71,6 @@ func (s *Server) fsReadFile(w http.ResponseWriter, r *http.Request) error {
 // fsWriteFile saves the editor's text. With ?mtime= it refuses (409 "changed") when the file is no longer that
 // version, so a save never silently overwrites someone else's edit; without it the save is forced.
 func (s *Server) fsWriteFile(w http.ResponseWriter, r *http.Request) error {
-	// Read whole first: a body cut short must not reach writeFile's in-place fallback.
-	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxEdit))
-	if err != nil {
-		if errors.As(err, new(*http.MaxBytesError)) {
-			return errf(http.StatusRequestEntityTooLarge, "too large to save here (up to 5 MiB)")
-		}
-		return errf(http.StatusBadRequest, "save: %v", err)
-	}
 	sc, release, err := s.sftpFor(r)
 	if err != nil {
 		return err
@@ -97,7 +89,10 @@ func (s *Server) fsWriteFile(w http.ResponseWriter, r *http.Request) error {
 			return errf(http.StatusConflict, "changed")
 		}
 	}
-	if err := writeFile(sc, p, bytes.NewReader(b)); err != nil {
+	if err := writeFile(sc, p, http.MaxBytesReader(w, r.Body, maxEdit)); err != nil {
+		if errors.As(err, new(*http.MaxBytesError)) {
+			return errf(http.StatusRequestEntityTooLarge, "too large to save here (up to 5 MiB)")
+		}
 		return err
 	}
 	fi, err := sc.Stat(p)

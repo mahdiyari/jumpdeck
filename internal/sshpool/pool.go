@@ -3,7 +3,6 @@ package sshpool
 
 import (
 	"bufio"
-	"cmp"
 	"context"
 	"crypto/subtle"
 	"encoding/base64"
@@ -133,13 +132,21 @@ func (p *Pool) SFTP(ctx context.Context, hostID int64) (*sftp.Client, func(), er
 	if c.sftp == nil {
 		c.sftp, err = sftp.NewClient(c.client, sftp.UseConcurrentWrites(true))
 		if err != nil {
-			// The connection still opens sessions, so it was SFTP that would not start (Dropbear without sftp-server
-			// refuses the subsystem or closes it at once).
-			if ss, serr := c.client.NewSession(); serr == nil {
-				ss.Close()
-				slog.Info("no sftp server", "host", hostID, "err", err)
-				err = errNoSFTP
-			} else {
+			slog.Info("sftp did not start", "host", hostID, "err", err)
+			switch {
+			case strings.Contains(err.Error(), "packet too long"):
+				// sshd starts sftp-server through the login shell, whose output then comes first
+				err = errors.New("SFTP failed: the shell's startup files (.bashrc, config.fish, …) print text, which breaks it. Print only in interactive shells")
+			case errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || strings.Contains(err.Error(), "subsystem request failed"):
+				// The connection still opens sessions, so it was SFTP that would not start (Dropbear without
+				// sftp-server refuses the subsystem or closes it at once).
+				if ss, serr := c.client.NewSession(); serr == nil {
+					ss.Close()
+					err = errNoSFTP
+					break
+				}
+				fallthrough
+			default:
 				err = fmt.Errorf("sftp: %w", err)
 			}
 			release()
@@ -203,10 +210,12 @@ func (p *Pool) Sudo(hostID int64) (prefix, stdin string) {
 	return "sudo -S -p '' -- ", c.sudoPass + "\n"
 }
 
-// sftpServer finds and runs the host's sftp-server, saying "ok" first so the caller knows sudo let it through.
+// sftpServer finds and runs the host's sftp-server, saying sftpReady first so the caller knows sudo let it through.
 const sftpServer = `for p in /usr/lib/openssh/sftp-server /usr/libexec/openssh/sftp-server /usr/lib/ssh/sftp-server ` +
 	`/usr/libexec/sftp-server /usr/lib/sftp-server /usr/sbin/sftp-server; do ` +
-	`[ -x "$p" ] && echo ok && exec "$p"; done; echo "no sftp-server found on the host" >&2; exit 127`
+	`[ -x "$p" ] && echo ` + sftpReady + ` && exec "$p"; done; echo "no sftp-server found on the host" >&2; exit 127`
+
+const sftpReady = "jumpdeck-sftp"
 
 func startSudo(client *ssh.Client, password string) (*sftp.Client, error) {
 	ss, err := client.NewSession()
@@ -239,15 +248,21 @@ func startSudo(client *ssh.Client, password string) (*sftp.Client, error) {
 	if password != "" {
 		io.WriteString(stdin, password+"\n")
 	}
-	// The verdict: "ok" on stdout, or sudo complaining on stderr (a wrong password makes sudo wait for another try).
+	// The verdict: sftpReady on stdout, or sudo complaining on stderr (a wrong password makes sudo wait for another try).
 	verdict := make(chan error, 2)
 	out := bufio.NewReader(stdout)
 	go func() {
-		line, err := out.ReadString('\n')
-		if line == "ok\n" {
-			verdict <- nil
-		} else {
-			verdict <- cmp.Or(err, errors.New("unexpected output"))
+		// Lines before it come from the login shell's startup files.
+		for {
+			line, err := out.ReadString('\n')
+			if strings.HasSuffix(line, sftpReady+"\n") {
+				verdict <- nil
+				return
+			}
+			if err != nil {
+				verdict <- err
+				return
+			}
 		}
 	}()
 	var mu sync.Mutex

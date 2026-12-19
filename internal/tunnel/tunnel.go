@@ -178,15 +178,24 @@ func forward(c net.Conn, dial func() (net.Conn, error)) {
 	pipe(c, rc)
 }
 
+// pipe copies both ways until both are done. One side's EOF is passed on as a half-close: a client that shuts down
+// writing still gets its reply. An error ends both.
 func pipe(a, b net.Conn) {
 	done := make(chan struct{}, 2)
-	cp := func(dst, src net.Conn) { io.Copy(dst, src); done <- struct{}{} }
+	cp := func(dst, src net.Conn) {
+		_, err := io.Copy(dst, src)
+		if cw, ok := dst.(interface{ CloseWrite() error }); err != nil || !ok || cw.CloseWrite() != nil {
+			a.Close()
+			b.Close()
+		}
+		done <- struct{}{}
+	}
 	go cp(a, b)
 	go cp(b, a)
 	<-done
+	<-done
 	a.Close()
 	b.Close()
-	<-done
 }
 
 // socks5 serves one SOCKS5 CONNECT request (no auth) by dialing through SSH.

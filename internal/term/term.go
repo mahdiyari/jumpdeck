@@ -48,7 +48,7 @@ const (
 	detachedTTL = 30 * time.Minute
 	chunkSize   = 32 << 10
 	pingEvery   = 20 * time.Second
-	killTimeout = 5 * time.Second
+	killTimeout = 30 * time.Second // ending sessions, dialing the host included
 )
 
 // Close codes of the session WebSocket.
@@ -72,6 +72,7 @@ type Session struct {
 	Title   string
 	Created time.Time
 	Kind    string
+	Note    string // why it is not kept alive the way the host asks
 
 	// Plain sessions only.
 	ss      *ssh.Session
@@ -96,6 +97,7 @@ type Info struct {
 	Created  int64  `json:"created"`
 	Attached bool   `json:"attached"`
 	Kind     string `json:"kind"`
+	Note     string `json:"note,omitempty"`
 }
 
 type attachment struct {
@@ -157,11 +159,18 @@ func (m *Manager) Create(ctx context.Context, hostID int64, title, persist strin
 	}
 	s := &Session{ID: newID(), HostID: hostID, Title: title, Created: time.Now(), detachedAt: time.Now(), Kind: kindPlain}
 	switch {
-	case perr != nil || persist == "off":
+	case perr != nil:
+		s.Note = "shell setup failed: " + perr.Error()
+	case persist == "off":
 	case r.agent:
 		s.Kind = kindAgent
 	case r.tmux:
-		s.Kind = kindTmux
+		s.Kind, s.Note = kindTmux, r.note
+	default:
+		s.Note = r.note
+	}
+	if s.Note != "" {
+		progress.Step(ctx, "%s", s.Note)
 	}
 	progress.Step(ctx, "Starting the shell (%s)", map[string]string{kindPlain: "plain", kindTmux: "kept alive by tmux", kindAgent: "kept alive by the Jumpdeck agent"}[s.Kind])
 
@@ -171,14 +180,15 @@ func (m *Manager) Create(ctx context.Context, hostID int64, title, persist strin
 			s.launch = ShellQuote(cwd) + " " + ShellQuote(r.launch)
 		} else {
 			// Re-source first: the config may have changed while the server kept running.
-			s.launch = tmuxCmd + ` source-file "$HOME/.jumpdeck/tmux.conf" 2>/dev/null; ` +
+			launch := tmuxCmd + ` source-file "$HOME/.jumpdeck/tmux.conf" 2>/dev/null; ` +
 				tmuxCmd + " new-session -A -s " + tmuxName(s.ID)
 			if cwd != "" {
-				s.launch += " -c " + ShellQuote(cwd)
+				launch += " -c " + ShellQuote(cwd)
 			}
 			// No TMUX in the shell: Jumpdeck's tmux is invisible, so `tmux` and tmux-aware tools act as over plain SSH.
 			// JUMPDECK_TMUX tells the shell integration to use tmux passthrough instead.
-			s.launch += " " + ShellQuote("env -u TMUX -u TMUX_PANE JUMPDECK_TMUX=1 COLORTERM=truecolor "+r.launch)
+			launch += " " + ShellQuote("env -u TMUX -u TMUX_PANE JUMPDECK_TMUX=1 COLORTERM=truecolor "+r.launch)
+			s.launch = "sh -c " + ShellQuote(launch)
 		}
 		if err := m.st.AddTermSession(store.TermSession{ID: s.ID, HostID: hostID, Title: title, Created: s.Created.Unix(), Kind: s.Kind}); err != nil {
 			return Info{}, err
@@ -217,7 +227,7 @@ func (m *Manager) Create(ctx context.Context, hostID int64, title, persist strin
 		if cwd != "" {
 			cmd = "cd -- " + ShellQuote(cwd) + " 2>/dev/null; " + cmd
 		}
-		err = ss.Start(cmd)
+		err = ss.Start("sh -c " + ShellQuote(cmd)) // csh would read 2>/dev/null differently
 	}
 	if err != nil {
 		return fail(err)
@@ -270,7 +280,7 @@ func (s *Session) pump(stdout io.Reader) {
 func (s *Session) info() Info {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return Info{ID: s.ID, HostID: s.HostID, Title: s.Title, Created: s.Created.Unix(), Attached: s.att != nil, Kind: s.Kind}
+	return Info{ID: s.ID, HostID: s.HostID, Title: s.Title, Created: s.Created.Unix(), Attached: s.att != nil, Kind: s.Kind, Note: s.Note}
 }
 
 func (m *Manager) List() []Info {
@@ -305,46 +315,55 @@ func (m *Manager) forget(s *Session) {
 	}
 }
 
-// Close kills a session; false if it does not exist.
-func (m *Manager) Close(id string) bool {
+// Close kills a session; found is false if it does not exist. An agent or tmux session is kept when the host can't
+// be reached (err): forgotten, it would keep running there unseen.
+func (m *Manager) Close(ctx context.Context, id string) (found bool, err error) {
 	s := m.get(id)
 	if s == nil {
-		return false
+		return false, nil
 	}
-	m.forget(s)
 	if s.Kind == kindPlain {
 		s.ss.Close()
-		return true
-	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), killTimeout)
+	} else {
+		ctx, cancel := context.WithTimeout(ctx, killTimeout)
 		defer cancel()
-		m.kill(ctx, s.HostID, s)
-	}()
-	return true
+		if err := m.kill(ctx, s.HostID, s); err != nil {
+			return true, err
+		}
+	}
+	m.forget(s)
+	return true, nil
 }
 
-// CloseHost kills the host's sessions. Call it before deleting the host: killing needs the connection.
-func (m *Manager) CloseHost(hostID int64) {
+// CloseHost kills the host's sessions. Call it before deleting the host: killing needs the connection. When the host
+// can't be reached, nothing is closed. force: forget them without trying (the user accepted that they keep running).
+func (m *Manager) CloseHost(ctx context.Context, hostID int64, force bool) error {
 	var remote []*Session
 	m.mu.Lock()
 	for _, s := range m.sessions {
-		if s.HostID != hostID {
-			continue
-		}
-		delete(m.sessions, s.ID)
-		if s.Kind == kindPlain {
-			s.ss.Close()
-		} else {
+		if s.HostID == hostID && s.Kind != kindPlain {
 			remote = append(remote, s)
 		}
 	}
 	m.mu.Unlock()
-	if len(remote) > 0 {
-		ctx, cancel := context.WithTimeout(context.Background(), killTimeout)
+	if len(remote) > 0 && !force {
+		ctx, cancel := context.WithTimeout(ctx, killTimeout)
 		defer cancel()
-		m.kill(ctx, hostID, remote...) // rows go with the host (ON DELETE CASCADE)
+		if err := m.kill(ctx, hostID, remote...); err != nil {
+			return err
+		}
 	}
+	m.mu.Lock()
+	for _, s := range m.sessions {
+		if s.HostID == hostID {
+			delete(m.sessions, s.ID) // rows go with the host (ON DELETE CASCADE)
+			if s.Kind == kindPlain {
+				s.ss.Close()
+			}
+		}
+	}
+	m.mu.Unlock()
+	return nil
 }
 
 func (m *Manager) janitor() {
@@ -434,19 +453,21 @@ func (m *Manager) attachTmux(ctx context.Context, client *ssh.Client, s *Session
 	if cmd == "" {
 		progress.Step(ctx, "Restoring tmux history and working directory")
 		target := tmuxName(s.ID)
-		cmd = tmuxCmd + " attach-session -d -t " + target
+		cmd = "sh -c " + ShellQuote(tmuxCmd+" attach-session -d -t "+target)
 		// Directory names may include newlines. NUL separates metadata from the captured scrollback.
-		capture := tmuxCmd + ` display-message -p -t ` + target + ` "#{history_size}:#{pane_current_path}" && printf "\0" && ` +
-			tmuxCmd + " capture-pane -p -e -J -S -3000 -E -1 -t " + target
+		capture := tmuxHas(target) + `; printf "%s\n" ` + tmuxMark + `; ` + tmuxCmd + ` display-message -p -t ` + target +
+			` "#{history_size}:#{pane_current_path}" && printf "\0" && ` + tmuxCmd + " capture-pane -p -e -J -S -3000 -E -1 -t " + target
 		out, err := output(client, "sh -c "+ShellQuote(capture))
-		var ee *ssh.ExitError
-		if errors.As(err, &ee) && ee.ExitStatus() == 1 {
+		if ee, ok := errors.AsType[*ssh.ExitError](err); ok && ee.ExitStatus() == 1 {
 			m.forget(s)
 			return nil, &closeErr{closeNotFound, "The tmux session no longer exists"}
+		} else if ok && ee.ExitStatus() == 2 {
+			return nil, unreachable(errTmuxStuck)
 		}
 		if err != nil {
 			return nil, unreachable(fmt.Errorf("tmux history: %w", err))
 		}
+		_, out, _ = bytes.Cut(out, []byte(tmuxMark+"\n"))
 		meta, history, ok := bytes.Cut(out, []byte{0})
 		if !ok {
 			return nil, unreachable(errors.New("tmux returned an invalid history snapshot"))
@@ -735,7 +756,7 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 				if !gone {
 					if err == nil {
 						err = errors.New("terminal detached")
-					} else {
+					} else if !errors.Is(err, errTmuxStuck) {
 						err = fmt.Errorf("connection to host lost: %w", err)
 					}
 					ce := unreachable(err)

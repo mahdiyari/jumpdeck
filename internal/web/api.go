@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -227,6 +228,18 @@ func (s *Server) deleteHost(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	// Deleting a jump host would quietly make the hosts behind it connect directly.
+	users, err := s.st.JumpUsers(id)
+	if err != nil {
+		return err
+	}
+	if len(users) > 0 {
+		return errf(http.StatusConflict, "it is the jump host of %s: change theirs first", strings.Join(users, ", "))
+	}
+	// 502 when the host can't be reached to end its sessions; ?force=1 deletes it anyway.
+	if err := s.terms.CloseHost(r.Context(), id, r.URL.Query().Get("force") == "1"); err != nil {
+		return errf(http.StatusBadGateway, "can't reach the host to end its sessions (%v)", err)
+	}
 	ts, err := s.st.Tunnels()
 	if err != nil {
 		return err
@@ -236,7 +249,6 @@ func (s *Server) deleteHost(w http.ResponseWriter, r *http.Request) error {
 			s.tunnels.Stop(t.ID)
 		}
 	}
-	s.terms.CloseHost(id)
 	if err := s.st.DeleteHost(id); err != nil {
 		return err
 	}
@@ -330,8 +342,12 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request) error {
-	if !s.terms.Close(r.PathValue("id")) {
+	found, err := s.terms.Close(r.Context(), r.PathValue("id"))
+	if !found {
 		return store.ErrNotFound
+	}
+	if err != nil {
+		return upstream(fmt.Errorf("can't reach the host to end the session, so it keeps running (%w)", err))
 	}
 	return ok(w)
 }

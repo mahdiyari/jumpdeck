@@ -67,8 +67,13 @@ pub fn run(spec: &[String]) -> ! {
     if let Err(e) = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)) {
         fail(&e)
     }
-    let path = dir.join(format!("{id}.sock"));
-    let listener = match listen(&path) {
+    // Bound by its name from here, see sock_name(). The shell gets its own working directory.
+    if let Err(e) = std::env::set_current_dir(&dir) {
+        fail(&e)
+    }
+    let name = crate::sock_name(id);
+    let path = Path::new(&name);
+    let listener = match listen(path) {
         Ok(Some(l)) => l,
         Ok(None) => std::process::exit(0), // a concurrent `new` won: the attach joins that one
         Err(e) => fail(&e),
@@ -138,7 +143,7 @@ pub fn run(spec: &[String]) -> ! {
     }
     // Keep only the in-memory ring and exit status behind the private socket. A failed transfer can retry.
     let _ = finish_rx.recv_timeout(EXIT_TTL);
-    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(path);
     std::process::exit(0)
 }
 

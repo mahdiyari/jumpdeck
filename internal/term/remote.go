@@ -25,8 +25,33 @@ import (
 //go:embed all:shell
 var shellFiles embed.FS
 
+// tmuxBin finds tmux, also where the PATH of a non-login shell does not reach (Homebrew on macOS, ~/.local/bin).
+// It and everything built on it is POSIX sh: run it with sh -c, never through the login shell (csh, fish).
+const tmuxBin = `"$(command -v tmux || for p in "$HOME/.local/bin" "$HOME/bin" /opt/homebrew/bin /usr/local/bin ` +
+	`/home/linuxbrew/.linuxbrew/bin "$HOME/.nix-profile/bin"; do [ -x "$p/tmux" ] && echo "$p/tmux" && break; done)"`
+
 // tmuxCmd runs Jumpdeck's own tmux server, so the user's tmux is untouched. -u: UTF-8 whatever the locale.
-const tmuxCmd = `tmux -u -L jumpdeck -f "$HOME/.jumpdeck/tmux.conf"`
+const tmuxCmd = tmuxBin + ` -u -L jumpdeck -f "$HOME/.jumpdeck/tmux.conf"`
+
+// tmuxList prints the names of Jumpdeck's tmux sessions, and fails when it can't tell. "No server running" counts
+// only when no Jumpdeck tmux server process runs: one whose socket was deleted gets it back with SIGUSR1, and one a
+// newer tmux client can't talk to must not make its sessions count as gone.
+const tmuxList = `{ ` + tmuxCmd + ` list-sessions -F "#{session_name}" 2>/dev/null || ` +
+	`! pkill -USR1 -u "$(id -u)" -f "^[^ ]*tmux -u -L jumpdeck " || { sleep 1; ` + tmuxCmd + ` list-sessions -F "#{session_name}" 2>/dev/null; }; }`
+
+// tmuxHas is a script that exits 0 while the tmux session runs, 1 once it is gone, and 2 when that can't be told.
+func tmuxHas(name string) string {
+	return `l=$(` + tmuxList + `) || exit 2; printf "%s\n" "$l" | grep -qx ` + name + ` || exit 1`
+}
+
+var errTmuxStuck = errors.New("Jumpdeck's tmux server on the host does not answer")
+
+// Commands print a mark before their output: the login shell's startup files may print first (.bashrc, config.fish).
+const (
+	probeMark = "jumpdeck-probe"
+	tmuxMark  = "jumpdeck-tmux"
+	agentMark = "jumpdeck-agent"
+)
 
 // Hash the embedded files once. Check their presence in the same probe so deleting a file repairs the install.
 type shellFile struct {
@@ -59,24 +84,25 @@ var integration, shellSum, checkFiles = func() ([]shellFile, string, string) {
 	return files, fmt.Sprintf("%x", hash.Sum(nil)), check.String()
 }()
 
-// The first seven lines are tmux version, shell, home, terminfo, machine, agent checksum, integration stamp.
-// Session lists and successful probes follow in the same SSH command.
+// After probeMark, the first seven lines are tmux version, shell, home, terminfo, machine, agent checksum, integration
+// stamp. Session lists and successful probes follow in the same SSH command.
 // No backslash pairs or single quotes inside: it is single-quoted for whatever the login shell is (fish too).
-var probeScript = `v=$(tmux -V 2>/dev/null); s=${SHELL:-$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f7)}; t=0; ` +
+var probeScript = `v=$(` + tmuxBin + ` -V 2>/dev/null); s=${SHELL:-$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f7)}; t=0; ` +
 	`for f in "$HOME"/.terminfo/*/tmux-256color /etc/terminfo/*/tmux-256color /lib/terminfo/*/tmux-256color ` +
 	`/usr/share/terminfo/*/tmux-256color /usr/lib/terminfo/*/tmux-256color; do [ -e "$f" ] && t=1; done; ` +
 	`infocmp tmux-256color >/dev/null 2>&1 && t=1; ` +
-	`d="$HOME/.jumpdeck"; printf "%s\n" "$v" "$s" "$HOME" "$t" "$(uname -sm)" ` +
+	`d="$HOME/.jumpdeck"; printf "%s\n" ` + probeMark + ` "$v" "$s" "$HOME" "$t" "$(uname -sm)" ` +
 	`"$([ -f "$d/jumpdeck-agent" ] && cat "$d/jumpdeck-agent.sum" 2>/dev/null)" ` +
 	`"$(` + checkFiles + `cat "$d/shell.sum" 2>/dev/null)"`
 
-const sessionProbe = `; if [ -n "$v" ]; then ` + tmuxCmd + ` list-sessions -F "#{session_name}" 2>/dev/null; echo tmux-ok; fi; ` +
+const sessionProbe = `; if [ -n "$v" ]; then ` + tmuxList + ` && echo tmux-ok; fi; ` +
 	`[ -x "$d/jumpdeck-agent" ] && "$d/jumpdeck-agent" ls 2>/dev/null && echo agent-ok; :`
 
 type remote struct {
 	tmux   bool   // tmux >= 2.6
 	agent  bool   // jumpdeck-agent installed and runs
 	launch string // shell command line starting the integrated login shell
+	note   string // why sessions can't be kept alive the way the host asks
 }
 
 var tmuxVersion = regexp.MustCompile(`(\d+)\.(\d+)`)
@@ -92,8 +118,9 @@ func (m *Manager) prepare(ctx context.Context, client *ssh.Client, hostID int64,
 	if err != nil {
 		return remote{}, fmt.Errorf("probe: %w", err)
 	}
-	f := strings.Split(string(out), "\n")
-	if len(f) < 8 || !strings.HasPrefix(f[2], "/") {
+	_, body, found := strings.Cut(string(out), probeMark+"\n")
+	f := strings.Split(body, "\n")
+	if !found || len(f) < 8 || !strings.HasPrefix(f[2], "/") {
 		return remote{}, errors.New("probe: unexpected output")
 	}
 	ver, sh, home := f[0], f[1], f[2]
@@ -158,9 +185,17 @@ func (m *Manager) prepare(ctx context.Context, client *ssh.Client, hostID int64,
 	if persist == kindAgent {
 		if err := m.installAgent(ctx, client, hostID, dir, f[4], f[5], alive["agent-ok"]); err != nil {
 			slog.Warn("jumpdeck-agent unavailable", "host", hostID, "err", err)
+			r.note = "Jumpdeck agent: " + err.Error()
 		} else {
 			r.agent = true
 		}
+	}
+	if !r.agent && !r.tmux {
+		why := "tmux not found"
+		if ver != "" {
+			why = ver + " is too old (2.6 or later needed)"
+		}
+		r.note = strings.TrimPrefix(r.note+"; "+why, "; ")
 	}
 	return r, nil
 }
@@ -214,12 +249,14 @@ func (m *Manager) run(ctx context.Context, hostID int64, cmd string) ([]byte, er
 
 func tmuxName(id string) string { return "jd-" + id }
 
-// tmuxGone reports whether the session's tmux session has ended; err means the host could not be asked.
+// tmuxGone reports whether the session's tmux session has ended; err means that could not be told.
 func (m *Manager) tmuxGone(ctx context.Context, s *Session) (bool, error) {
-	_, err := m.run(ctx, s.HostID, tmuxCmd+" has-session -t "+tmuxName(s.ID))
-	var ee *ssh.ExitError
-	if errors.As(err, &ee) && ee.ExitStatus() == 1 {
-		return true, nil
+	_, err := m.run(ctx, s.HostID, "sh -c "+ShellQuote(tmuxHas(tmuxName(s.ID))))
+	if ee, ok := errors.AsType[*ssh.ExitError](err); ok {
+		if ee.ExitStatus() == 1 {
+			return true, nil
+		}
+		return false, errTmuxStuck
 	}
 	return false, err
 }
@@ -249,8 +286,8 @@ func (m *Manager) prune(hostID int64, started time.Time, alive map[string]bool) 
 	}
 }
 
-// kill ends agent and tmux sessions on a host, best effort.
-func (m *Manager) kill(ctx context.Context, hostID int64, ss ...*Session) {
+// kill ends agent and tmux sessions on a host. An error means the host could not be asked.
+func (m *Manager) kill(ctx context.Context, hostID int64, ss ...*Session) error {
 	var b strings.Builder
 	var ids []string
 	for _, s := range ss {
@@ -263,5 +300,9 @@ func (m *Manager) kill(ctx context.Context, hostID int64, ss ...*Session) {
 	if len(ids) > 0 {
 		b.WriteString(agentCmd + " kill " + strings.Join(ids, " ") + " 2>/dev/null; ")
 	}
-	m.run(ctx, hostID, b.String())
+	_, err := m.run(ctx, hostID, "sh -c "+ShellQuote(b.String()))
+	if _, ran := errors.AsType[*ssh.ExitError](err); ran {
+		return nil // a session that was gone already
+	}
+	return err
 }

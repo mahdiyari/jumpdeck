@@ -154,7 +154,7 @@ func (m *Manager) attachAgent(ctx context.Context, client *ssh.Client, s *Sessio
 		stdout, err = ss.StdoutPipe()
 	}
 	if err == nil {
-		err = ss.Start(cmd)
+		err = ss.Start("sh -c " + ShellQuote(`printf "%s\n" `+agentMark+`; exec `+cmd))
 	}
 	in := &agentInput{w: stdin}
 	if err == nil {
@@ -174,26 +174,15 @@ func (m *Manager) attachAgent(ctx context.Context, client *ssh.Client, s *Sessio
 	stop := context.AfterFunc(ctx, func() { ss.Close() })
 	progress.Step(ctx, "Restoring terminal output")
 	var ack func()
-	for {
-		typ, p, err := termio.ReadFrame(br)
-		if err != nil {
-			stop()
-			if !errors.Is(err, io.EOF) {
-				ss.Close() // malformed stream: the bridge may still be waiting for input
-			}
-			werr := ss.Wait()
-			ss.Close()
-			var ee *ssh.ExitError
-			if errors.As(werr, &ee) && ee.ExitStatus() == 3 {
-				m.forget(s)
-				return nil, &closeErr{closeNotFound, "The agent session no longer exists"}
-			}
-			if msg := strings.TrimSpace(stderr.String()); msg != "" {
-				err = errors.New(msg)
-			} else if werr != nil && errors.Is(err, io.EOF) {
-				err = werr
-			}
-			return nil, unreachable(fmt.Errorf("agent stopped before replay: %w", err))
+	// Frames start after the mark: the login shell's startup files may print before it.
+	for line := ""; err == nil && !strings.HasSuffix(line, agentMark+"\n"); {
+		line, err = br.ReadString('\n')
+	}
+	for err == nil {
+		var typ byte
+		var p []byte
+		if typ, p, err = termio.ReadFrame(br); err != nil {
+			break
 		}
 		if typ == termio.Output {
 			if len(a.replay)+len(p) > termio.Scrollback+termio.AltScrollback+1024 {
@@ -215,6 +204,23 @@ func (m *Manager) attachAgent(ctx context.Context, client *ssh.Client, s *Sessio
 		}
 	}
 	stop()
+	if err != nil {
+		if !errors.Is(err, io.EOF) {
+			ss.Close() // malformed stream: the bridge may still be waiting for input
+		}
+		werr := ss.Wait()
+		ss.Close()
+		if ee, ok := errors.AsType[*ssh.ExitError](werr); ok && ee.ExitStatus() == 3 {
+			m.forget(s)
+			return nil, &closeErr{closeNotFound, "The agent session no longer exists"}
+		}
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			err = errors.New(msg)
+		} else if werr != nil && errors.Is(err, io.EOF) {
+			err = werr
+		}
+		return nil, unreachable(fmt.Errorf("agent stopped before replay: %w", err))
+	}
 	s.mu.Lock()
 	if s.launch == launch {
 		s.launch = ""

@@ -176,7 +176,11 @@ func errResponse(r *http.Request, err error) (int, any) {
 			*sshpool.HostKeyError
 		}{"hostkey", hk}
 	case errors.As(err, &he):
-		return he.code, map[string]string{"error": he.msg}
+		msg := he.msg
+		if full := err.Error(); strings.HasSuffix(full, msg) {
+			msg = full // with what wrapped it: "copied, but removing the original failed: …"
+		}
+		return he.code, map[string]string{"error": msg}
 	case errors.Is(err, store.ErrNotFound), errors.Is(err, fs.ErrNotExist):
 		return http.StatusNotFound, map[string]string{"error": "not found"}
 	case errors.Is(err, fs.ErrPermission):

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte'
-  import { ui, api, fail, toast, hostName, termStatus, dirOf, prefs, askOk, type Host, type HostMetrics, type Session, type TermStatus } from './state.svelte'
+  import { ui, api, fail, toast, hostName, termStatus, dirOf, prefs, askOk, ApiError, type Host, type HostMetrics, type Session, type TermStatus } from './state.svelte'
   import { workspaceConflict, resolveConflict } from './workspace-save'
   import { hint, shortcut } from './term/shortcuts'
   import { terms } from './term/registry'
@@ -543,7 +543,14 @@
   async function delHost(h: Host) {
     if (!confirm(`Delete host "${h.name}"? Its sessions and tunnels are closed.`)) return
     try {
-      await api('DELETE', `/api/hosts/${h.id}`)
+      try {
+        await api('DELETE', `/api/hosts/${h.id}`)
+      } catch (e) {
+        // 502: the host can't be reached to end its sessions
+        if (!(e instanceof ApiError && e.status === 502)) throw e
+        if (!(await askOk(`Delete ${h.name} anyway?`, `${e.message}. They keep running on the host, out of Jumpdeck's sight.`, 'Delete', true))) return
+        await api('DELETE', `/api/hosts/${h.id}?force=1`)
+      }
       for (const p of ws.panes.filter((p) => p.hostId === h.id)) {
         if (p.type === 'term') detachPane(p.key)
         else closePane(p.key)
@@ -572,8 +579,9 @@
   {@const st = termStatus[p.key]}
   {#if p.type === 'term' && st}
     {@const fallback = st.kind === 'plain' && ui.hosts.find((h) => h.id === p.hostId)?.persist !== 'off'}
+    {@const note = ui.sessions.find((s) => s.id === p.sessionId)?.note}
     <span class="kind" class:warn={fallback || !st.ready}
-      title={[st.connection, st.kind === 'plain' ? 'Ends on SSH drop or Jumpdeck restart' : st.kind ? 'Survives SSH drops and Jumpdeck restarts' : '', st.latency ? `Echo ${st.latency} ms` : ''].filter(Boolean).join(' · ')}>
+      title={[st.connection, st.kind === 'plain' ? 'Ends on SSH drop or Jumpdeck restart' : st.kind ? 'Survives SSH drops and Jumpdeck restarts' : '', note, st.latency ? `Echo ${st.latency} ms` : ''].filter(Boolean).join(' · ')}>
       {st.ready ? st.kind : st.connection}
     </span>
   {/if}
