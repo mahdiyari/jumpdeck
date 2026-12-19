@@ -24,6 +24,20 @@ Without Docker: `cd web && npm ci && npm run build && cd .. && go generate ./int
 
 ssh-agent auth uses `SSH_AUTH_SOCK` (mount the socket into the container to use it there).
 
+## Tunnels with Docker Compose
+
+**Local (L)** and **SOCKS (D)** listen where Jumpdeck runs, not in your browser. With the default bridge network, a listener bound to `127.0.0.1` is reachable only inside the container. “Listening” means the socket is open, not that Docker published it or the destination is reachable.
+
+To use a SOCKS proxy on the Docker host, for example:
+
+1. Under `services.jumpdeck.ports` in `deploy/compose.yaml`, uncomment `- "127.0.0.1:1080:1080"`. Keep the web port. Recreate with `docker compose -f deploy/compose.yaml up -d` (ends plain shells).
+2. In Tunnels, create a D tunnel on the desired SSH host, bind `0.0.0.0` port `1080`, save and click **Start**.
+3. Point your SOCKS5 client on the Docker host at `127.0.0.1:1080`. For L, publish the chosen bind port the same way and enter the destination as seen by the SSH host.
+
+The first port is on the Docker host, the second is inside Jumpdeck. Keep the host binding on loopback. The listener has no authentication; other containers on the same network can reach it. Don't enable all interfaces on a host-networked or native installation unless you intend to expose the tunnel.
+
+**Remote (R)** listens on the SSH host and needs no Docker port mapping. The destination is reached from Jumpdeck: `127.0.0.1` means the container itself. Use a Compose service name for another container on the same network.
+
 ## Backup and restore
 
 Don't copy `jumpdeck.db` alone while Jumpdeck runs. Recent changes can still be in `jumpdeck.db-wal`. Keep backups private and keep the login password and authenticator from the time of the backup. Store any unattended unlock key separately. Backups don't include remote files or running shells.

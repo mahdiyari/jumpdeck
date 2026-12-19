@@ -8,6 +8,8 @@ services:
     ports:
       # Localhost only. Reach it remotely through Tailscale/WireGuard or an HTTPS reverse proxy.
       - "127.0.0.1:8080:8080"
+      # Optional L or D tunnel bound to 0.0.0.0:1080 inside Jumpdeck (see README).
+      # - "127.0.0.1:1080:1080"
     volumes:
       - jumpdeck-data:/data
     # environment:

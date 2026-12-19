@@ -161,7 +161,9 @@
       cm = c
       bom = raw.startsWith('\ufeff')
       const text = bom ? raw.slice(1) : raw
-      mtime = res.headers.get('X-Mtime') ?? ''
+      const version = res.headers.get('X-Mtime')
+      if (!version) throw new Error('Missing file version')
+      mtime = version
       const state = c.state(text)
       clean = state.doc
       if (view) view.setState(state)

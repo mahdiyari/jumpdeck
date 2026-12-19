@@ -27,6 +27,9 @@
 
   let list = $state<Tunnel[]>([])
   let form = $state<Form | null>(null)
+  const ports = $derived([...new Set((form ? [form] : list).flatMap((t) =>
+    t.kind !== 'R' && t.bindPort && t.bindPort > 0 && t.bindPort <= 65535 ? [t.bindPort] : [],
+  ))])
 
   const load = () => api<Tunnel[]>('GET', '/api/tunnels').then((r) => (list = r), fail)
   onMount(() => {
@@ -64,7 +67,18 @@
 </script>
 
 <Modal title="Tunnels" {onclose} wide>
-  <p class="note">L and D tunnels listen on the Jumpdeck server, not your laptop. R listens on the remote host.</p>
+  <p class="note">L and D listen on the Jumpdeck server, inside the container with Docker. R listens on the SSH host. “Listening” doesn’t verify the destination or publish a port.</p>
+  <details>
+    <summary>Docker Compose: reaching your tunnels</summary>
+    {#if form?.kind !== 'R'}
+      <p>With bridge networking, <code>127.0.0.1</code> inside Jumpdeck is container-only. For L or D, bind to <code>0.0.0.0</code> and add the needed mapping under <code>jumpdeck.ports</code>:</p>
+      <pre>{(ports.length ? ports : [1080]).map((p) => `- "127.0.0.1:${p}:${p}"`).join('\n')}{ports.length ? '' : '  # example'}</pre>
+      <p>Recreate the container, then connect to the first port on the Docker host’s localhost. Other containers on the same network can also reach the listener without authentication.</p>
+    {/if}
+    {#if !form || form.kind === 'R'}
+      <p>R needs no published port. Its destination is reached from the container: use a service name on the same network, not <code>127.0.0.1</code> for the Docker host.</p>
+    {/if}
+  </details>
   {#if list.length}
     <table class="tunnels">
       <tbody>
@@ -72,9 +86,12 @@
           <tr>
             <td>
               <span class="dot {t.status === 'up' ? 'ok' : t.status === 'retrying' ? 'warn' : ''}"></span>
-              {t.status}{#if t.status === 'retrying' && t.reason}: <span class="muted">{t.reason}</span>{/if}
+              {t.status === 'up' ? 'Listening' : t.status}{#if t.status === 'retrying' && t.reason}: <span class="muted">{t.reason}</span>{/if}
             </td>
-            <td class="mono">{describe(t)}</td>
+            <td>
+              <span class="mono">{describe(t)}</span>
+              <div class="muted">Listener: {t.kind === 'R' ? hostName(t.hostId) : 'Jumpdeck'}{#if t.kind !== 'R' && (t.bindAddr === '127.0.0.1' || t.bindAddr === 'localhost' || t.bindAddr === '::1')} · container-only on Docker bridge{/if}</div>
+            </td>
             <td>{t.autostart ? 'autostart' : ''}</td>
             <td class="row-actions always">
               {#if t.status === 'stopped'}
@@ -129,7 +146,7 @@
           <label class="narrow">Destination port <input type="number" bind:value={form.destPort} min="1" max="65535" required /></label>
         </div>
       {/if}
-      <label class="check"><input type="checkbox" bind:checked={form.autostart} /> Start automatically</label>
+      <label class="check"><input type="checkbox" bind:checked={form.autostart} /> Start on first unlock after restart</label>
       <div class="row end">
         <button type="button" onclick={() => (form = null)}>Cancel</button>
         <button class="primary">Save</button>
@@ -139,3 +156,11 @@
     <div class="row end"><button class="primary" disabled={!ui.hosts.length} onclick={() => (form = blank())}>+ New tunnel</button></div>
   {/if}
 </Modal>
+
+<style>
+  details { margin-bottom: 12px; }
+  summary { cursor: pointer; color: var(--accent); }
+  p, pre { margin: 6px 0; }
+  pre { background: var(--bg); padding: 8px; border-radius: 4px; user-select: all; }
+  td:not(.row-actions) { white-space: normal; overflow-wrap: anywhere; }
+</style>

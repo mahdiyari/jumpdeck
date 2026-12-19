@@ -25,7 +25,11 @@ export type Pane = {
 }
 export type Space = { key: string; name?: string; layout: Node; focus: string; zoom?: boolean; preset?: Preset }
 // A saved layout: a workspace's arrangement and what each pane opens, reopened in one go.
-export type Template = { key: string; name: string; layout: Node; panes: Record<string, { type: Pane['type']; hostId: number; cwd?: string; path?: string }> }
+export type Template = Omit<Space, 'name' | 'focus'> & {
+  name: string
+  focus?: string // absent on older layouts
+  panes: Record<string, Omit<Pane, 'key' | 'sessionId' | 'n'>>
+}
 
 export type DragItem =
   | { kind: 'pane'; key: string }
@@ -293,10 +297,11 @@ export function dropOnStrip(item: DragItem) {
 export function saveTemplate(s: Space, name: string) {
   const panes: Template['panes'] = {}
   for (const k of leaves(s.layout)) {
-    const p = paneOf(k)!
-    panes[k] = { type: p.type, hostId: p.hostId, cwd: termStatus[k]?.cwd ?? p.cwd, path: p.path }
+    const { key, sessionId, n, ...spec } = paneOf(k)!
+    spec.cwd = termStatus[k]?.cwd ?? spec.cwd
+    panes[k] = spec
   }
-  const t = { key: uid(), name, layout: $state.snapshot(s.layout), panes }
+  const t = { ...s, key: uid(), name, layout: $state.snapshot(s.layout), panes }
   ws.templates = [...ws.templates.filter((x) => x.name !== name), t]
 }
 
@@ -324,15 +329,26 @@ export function pruneTemplates() {
 // Opens a saved layout as a new workspace with new sessions; panes on deleted hosts are left out.
 export function openTemplate(t: Template) {
   let layout: Node | null = t.layout
+  const keys = new Map<string, string>()
   for (const k of leaves(t.layout)) {
     const spec = t.panes[k]
     if (!layout) break
-    layout = spec && (spec.type === 'overview' || ui.hosts.some((h) => h.id === spec.hostId))
-      ? replace(layout, k, { tab: newPane(spec.type, spec.hostId, { cwd: spec.cwd, path: spec.path }) })
-      : remove(layout, k)
+    if (!spec || (spec.type !== 'overview' && !ui.hosts.some((h) => h.id === spec.hostId))) {
+      layout = remove(layout, k)
+      continue
+    }
+    const key = newPane(spec.type, spec.hostId, spec)
+    keys.set(k, key)
+    layout = replace(layout, k, { tab: key })
   }
   if (!layout) return fail(new Error(`The hosts of "${t.name}" no longer exist`))
-  ws.active = addSpace(layout, { name: t.name })
+  // A Files pane can precede its terminal. Never follow a pane outside this copy of the layout.
+  for (const key of keys.values()) {
+    const p = paneOf(key)!
+    if (p.link) p.link = keys.get(p.link)
+  }
+  const focus = keys.get(t.focus ?? '') ?? leaves(layout)[0]
+  ws.active = addSpace(layout, { name: t.name, focus, zoom: t.zoom && keys.size > 1, preset: t.preset })
 }
 
 // --- persistence ---

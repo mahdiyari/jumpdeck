@@ -47,6 +47,7 @@ type Server struct {
 	totpPending []byte
 	totpLast    int64
 	ids         map[int64]*idNames // per host, see names
+	edits       sync.Map           // host and path currently being saved
 }
 
 func New(cfg Config, st *store.Store, v *vault.Vault, pool *sshpool.Pool, terms *term.Manager,

@@ -428,7 +428,7 @@ func (s *Server) fsUpload(w http.ResponseWriter, r *http.Request) error {
 				continue
 			}
 		}
-		if err := writeFile(sc, p, part); err != nil {
+		if err := writeFile(sc, p, part, ""); err != nil {
 			return fmt.Errorf("upload %s: %w", name, err)
 		}
 	}
@@ -438,7 +438,8 @@ func (s *Server) fsUpload(w http.ResponseWriter, r *http.Request) error {
 
 // writeFile replaces name with r's content through a temp file renamed over it, so a failed or cut-short write never
 // leaves half a file. Where that can't work (see startWrite) it overwrites name, after reading r whole.
-func writeFile(sc *sftp.Client, name string, r io.Reader) error {
+// For editor saves, check the original immediately before replacement or truncation, not before the upload.
+func writeFile(sc *sftp.Client, name string, r io.Reader, version string) error {
 	name, err := resolveTarget(sc, name)
 	if err != nil {
 		return err
@@ -455,12 +456,18 @@ func writeFile(sc *sftp.Client, name string, r io.Reader) error {
 		if len(b) > chunkMax {
 			return errInPlace(name)
 		}
+		if err := checkVersion(sc, name, version); err != nil {
+			return err
+		}
 		if f, err = sc.OpenFile(name, os.O_WRONLY|os.O_TRUNC); err != nil {
 			return err
 		}
 		r = bytes.NewReader(b)
 	}
 	_, err = f.ReadFromWithConcurrency(r, 0)
+	if err == nil && tmp != "" {
+		err = checkVersion(sc, name, version)
+	}
 	return finishWrite(sc, f, tmp, name, err)
 }
 
@@ -942,7 +949,7 @@ func copyTree(ctx context.Context, src, dst *sftp.Client, from, to string, move 
 				return err
 			}
 			// 1 MiB reads: pkg/sftp spreads them over concurrent requests (see bigReads)
-			err = writeFile(dst, t, ctxReader{ctx, bufio.NewReaderSize(f, 1<<20)})
+			err = writeFile(dst, t, ctxReader{ctx, bufio.NewReaderSize(f, 1<<20)}, "")
 			f.Close()
 			if err == nil {
 				err = dst.Chmod(t, mode)

@@ -2,6 +2,7 @@ package web
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -9,12 +10,46 @@ import (
 	"net/http"
 	"path"
 	"unicode/utf8"
+
+	"github.com/pkg/sftp"
 )
 
 const maxEdit = 5 << 20
 
-// version identifies a file's content for save conflicts: SFTP mtimes have whole seconds, so the size rides along.
-func version(fi fs.FileInfo) string { return fmt.Sprintf("%d-%d", fi.ModTime().Unix(), fi.Size()) }
+// X-Mtime is an opaque content version: SFTP timestamps miss equal-sized edits within a second.
+func checkVersion(sc *sftp.Client, p, want string) error {
+	if want == "" {
+		return nil
+	}
+	changed := errf(http.StatusConflict, "changed")
+	fi, err := sc.Stat(p)
+	if errors.Is(err, fs.ErrNotExist) {
+		return changed
+	}
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() || fi.Size() > maxEdit {
+		return changed
+	}
+	f, err := sc.Open(p)
+	if errors.Is(err, fs.ErrNotExist) {
+		return changed
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	h := sha256.New()
+	// Large reads let SFTP pipeline requests instead of waiting a round trip per 32 KiB.
+	if _, err := io.CopyBuffer(h, io.LimitReader(f, maxEdit+1), make([]byte, min(fi.Size()+1, 1<<20))); err != nil {
+		return err
+	}
+	if fmt.Sprintf("%x", h.Sum(nil)) != want {
+		return changed
+	}
+	return nil
+}
 
 // fsReadFile sends a text file for the editor, with its version in X-Mtime.
 func (s *Server) fsReadFile(w http.ResponseWriter, r *http.Request) error {
@@ -63,7 +98,7 @@ func (s *Server) fsReadFile(w http.ResponseWriter, r *http.Request) error {
 	h := w.Header()
 	h.Set("Content-Type", "text/plain; charset=utf-8")
 	h.Set("Cache-Control", "no-store")
-	h.Set("X-Mtime", version(fi))
+	h.Set("X-Mtime", fmt.Sprintf("%x", sha256.Sum256(b)))
 	w.Write(b)
 	return nil
 }
@@ -80,25 +115,20 @@ func (s *Server) fsWriteFile(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if want := r.URL.Query().Get("mtime"); want != "" {
-		fi, err := sc.Stat(p)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
-		if fi == nil || version(fi) != want {
-			return errf(http.StatusConflict, "changed")
-		}
+	// Two editor windows must not both pass the version check before either rename.
+	key := r.PathValue("id") + ":" + p
+	if _, busy := s.edits.LoadOrStore(key, struct{}{}); busy {
+		return errf(http.StatusConflict, "another save is in progress; try again")
 	}
-	if err := writeFile(sc, p, http.MaxBytesReader(w, r.Body, maxEdit)); err != nil {
+	defer s.edits.Delete(key)
+	h := sha256.New()
+	body := io.TeeReader(http.MaxBytesReader(w, r.Body, maxEdit), h)
+	if err := writeFile(sc, p, body, r.URL.Query().Get("mtime")); err != nil {
 		if errors.As(err, new(*http.MaxBytesError)) {
 			return errf(http.StatusRequestEntityTooLarge, "too large to save here (up to 5 MiB)")
 		}
 		return err
 	}
-	fi, err := sc.Stat(p)
-	if err != nil {
-		return err
-	}
-	writeJSON(w, http.StatusOK, map[string]string{"mtime": version(fi)})
+	writeJSON(w, http.StatusOK, map[string]string{"mtime": fmt.Sprintf("%x", h.Sum(nil))})
 	return nil
 }
