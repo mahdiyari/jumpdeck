@@ -11,7 +11,7 @@ unset __jd_f
 # OSC 7 (cwd), OSC 133 (prompt/command marks), OSC 2 (title). Inside Jumpdeck's tmux (JUMPDECK_TMUX, set at
 # launch in place of TMUX), OSC 7/133 go through DCS passthrough because tmux would swallow them; titles
 # reach the browser via set-titles.
-if [[ -n $JUMPDECK_TMUX ]]; then
+if [[ -n ${JUMPDECK_TMUX-} ]]; then
 	__jd_osc() { printf '\ePtmux;\e\e]%s\a\e\\' "$1"; }
 else
 	__jd_osc() { printf '\e]%s\a' "$1"; }
@@ -37,7 +37,7 @@ __jd_url() {
 # First in PROMPT_COMMAND: sees the command's exit status.
 __jd_precmd() {
 	local ec=$?
-	[ -n "$__jd_ran" ] && __jd_osc "133;D;$ec"
+	[ -n "${__jd_ran-}" ] && __jd_osc "133;D;$ec"
 	__jd_ran=
 	return $ec
 }
@@ -53,7 +53,7 @@ __jd_postcmd() {
 }
 
 __jd_preexec() {
-	[ -n "$__jd_armed" ] || return
+	[[ -n ${__jd_armed-} && $BASH_SUBSHELL == 0 ]] || return 0
 	__jd_armed=
 	[ "$1" = __jd_precmd ] && return # empty command line: this is PROMPT_COMMAND starting
 	__jd_ran=1
@@ -63,5 +63,17 @@ __jd_preexec() {
 
 __jd_b=$(__jd_osc '133;B')
 __jd_b="\[${__jd_b//\\/\\\\}\]"
-PROMPT_COMMAND="__jd_precmd${PROMPT_COMMAND:+;$PROMPT_COMMAND};__jd_postcmd"
-[ -z "$(trap -p DEBUG)" ] && trap '__jd_preexec "$BASH_COMMAND"' DEBUG
+# Bash 5.1+ runs each array entry separately. Older versions accept a single script.
+if (( BASH_VERSINFO[0] > 5 || BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1 )); then
+	# Each entry gets the original status. Don't fire the user's ERR trap a second time.
+	PROMPT_COMMAND=('__jd_precmd || :' "${PROMPT_COMMAND[@]}" __jd_postcmd)
+else
+	PROMPT_COMMAND=$'__jd_precmd\n'"${PROMPT_COMMAND-}"$'\n__jd_postcmd'
+fi
+if [[ -z $(trap -p DEBUG) ]]; then
+	trap '__jd_preexec "$BASH_COMMAND"' DEBUG
+elif shopt -q promptvars; then
+	# Leave the user's DEBUG trap intact. Bash 4.4+ expands PS0 only when a command runs.
+	__jd_c=$(__jd_osc '133;C')
+	PS0+='${__jd_ran:=$__jd_c}'
+fi

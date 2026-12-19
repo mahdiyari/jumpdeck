@@ -8,11 +8,10 @@
   import { terms, type FindOptions } from './registry'
   import { highlight, nearest, pattern, position, scan, type Range, type Result } from './find'
 
-  let { term, pane, lastRange, visible, focused }: {
-    term: Terminal; pane: Pane; lastRange: () => Range | undefined; visible: boolean; focused: boolean
+  let { term, pane, lastRange, visible, focused, showing = $bindable() }: {
+    term: Terminal; pane: Pane; lastRange: () => Range | undefined; visible: boolean; focused: boolean; showing: boolean
   } = $props()
 
-  let showing = $state(false)
   let field = $state<HTMLInputElement>()
   let options = $state<FindOptions>({ query: '', regex: false, exact: false, word: false })
   let scope = $state('pane')

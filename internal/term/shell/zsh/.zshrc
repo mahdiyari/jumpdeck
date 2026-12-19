@@ -6,7 +6,7 @@ ZDOTDIR=$__jd_zdotdir
 # OSC 7 (cwd), OSC 133 (prompt/command marks), OSC 2 (title). Inside Jumpdeck's tmux (JUMPDECK_TMUX, set at
 # launch in place of TMUX), OSC 7/133 go through DCS passthrough because tmux would swallow them; titles
 # reach the browser via set-titles.
-if [[ -n $JUMPDECK_TMUX ]]; then
+if [[ -n ${JUMPDECK_TMUX-} ]]; then
 	__jd_osc() { printf '\ePtmux;\e\e]%s\a\e\\' "$1" }
 else
 	__jd_osc() { printf '\e]%s\a' "$1" }
@@ -23,7 +23,6 @@ __jd_precmd() {
 # Last precmd hook: right before the prompt is drawn.
 __jd_prompt() {
 	setopt localoptions extendedglob nomultibyte
-	local LC_ALL=C
 	__jd_osc "7;file://$HOST${PWD//(#m)[^A-Za-z0-9\/._~-]/%${(l:2::0:)$(( [##16] #MATCH & 255 ))}}"
 	print -Pn '\e]2;%n@%m: %~\a'
 	__jd_osc '133;A'
@@ -37,5 +36,5 @@ __jd_preexec() {
 }
 
 __jd_b="%{$(__jd_osc '133;B')%}"
-precmd_functions=(__jd_precmd $precmd_functions __jd_prompt)
-preexec_functions+=(__jd_preexec)
+precmd_functions=(__jd_precmd ${precmd_functions[@]-} __jd_prompt)
+preexec_functions=(__jd_preexec ${preexec_functions[@]-})

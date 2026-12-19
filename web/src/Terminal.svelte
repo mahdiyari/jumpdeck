@@ -1,6 +1,8 @@
 <script lang="ts" module>
   // Keep renderers stable: evicting on each tab switch stalls the GPU and Chrome drops contexts before GC.
-  const GL_MAX = 12
+  // WebKit can create a WebGL2 context but drop glyphs from xterm's atlas. Use its DOM renderer there.
+  const webkit = /AppleWebKit\//.test(navigator.userAgent) && !/Chrome\//.test(navigator.userAgent)
+  const GL_MAX = webkit ? 0 : 12
   let glLive = 0
 </script>
 
@@ -43,6 +45,7 @@
   let el: HTMLDivElement
   let mounted = $state(false)
   let find = $state.raw<Find>()!
+  let searching = $state(false)
   let commands = $state.raw<Commands>()!
   let menu = $state<{ x: number; y: number; items: MenuItem[] } | null>(null)
   let fontDelta = $state(0)
@@ -717,9 +720,9 @@
 <div class="term-wrap" class:sync={!!peers} style:background={theme.background} style:--pred-bg={theme.background} style:--pred-fg={theme.foreground}>
   <div class="term" bind:this={el} role="region" aria-label="Terminal on {paneLabel(pane)}, drop files to upload" ondragover={dragover} ondrop={drop}></div>
   {#if mounted}
-    <Commands bind:this={commands} {term} {pane} onstart={() => { pred.reset(); drawPred(); cmdStart = performance.now(); cmdTitle = '' }}
+    <Commands bind:this={commands} {term} {pane} {searching} onstart={() => { pred.reset(); drawPred(); cmdStart = performance.now(); cmdTitle = '' }}
       onfinish={finished} {paste} openFile={(path, line, column) => editAt(pane.key, path, line, column)} />
-    <Find bind:this={find} {term} {pane} lastRange={() => commands.lastRange()} {visible} {focused} />
+    <Find bind:this={find} bind:showing={searching} {term} {pane} lastRange={() => commands.lastRange()} {visible} {focused} />
   {/if}
   {#if menu}
     <Menu {...menu} label="Terminal actions" onclose={() => (menu = null)} />

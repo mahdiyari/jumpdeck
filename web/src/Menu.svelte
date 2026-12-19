@@ -33,9 +33,9 @@
     }
   })
 
-  function ontoggle(e: ToggleEvent) {
+  // The queued toggle event can arrive after another menu has opened and close that one instead.
+  function onbeforetoggle(e: ToggleEvent) {
     if (e.newState !== 'closed') return
-    // A menu action can already have focused a search field or another pane.
     if (document.activeElement === document.body || el.contains(document.activeElement)) opener?.focus()
     onclose()
   }
@@ -50,7 +50,7 @@
   }
 </script>
 
-<div bind:this={el} class="menu" popover="manual" role="menu" tabindex="-1" aria-label={label} style:left="{x}px" style:top="{y}px" {ontoggle} {onkeydown}>
+<div bind:this={el} class="menu" popover="manual" role="menu" tabindex="-1" aria-label={label} style:left="{x}px" style:top="{y}px" {onbeforetoggle} {onkeydown}>
   {#each items as it, i (i)}
     {#if it === '-'}
       <hr />

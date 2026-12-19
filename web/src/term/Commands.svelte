@@ -1,17 +1,18 @@
 <script lang="ts">
-  import { onMount } from 'svelte'
+  import { onMount, untrack } from 'svelte'
   import type { Terminal, IMarker } from '@xterm/xterm'
   import type { Pane } from '../workspace.svelte'
-  import { termStatus, toast } from '../state.svelte'
+  import { prefs, termStatus, toast } from '../state.svelte'
   import { copyText } from '../util'
   import Menu, { type MenuItem } from '../Menu.svelte'
   import Icon from '../Icon.svelte'
   import { fileLinks } from './fileLinks'
   import { hint } from './shortcuts'
 
-  let { term, pane, onstart, onfinish, paste, openFile }: {
+  let { term, pane, searching, onstart, onfinish, paste, openFile }: {
     term: Terminal
     pane: Pane
+    searching: boolean
     onstart: () => void
     onfinish: (code: number) => void
     paste: (text: string) => void
@@ -19,19 +20,20 @@
   } = $props()
 
   type Point = { mark: IMarker; x: number }
-  type Command = { prompt: IMarker; cwd?: string; input?: Point; output?: Point; end?: Point; code?: number; ms?: number }
-  type Mark = { cmd: Command; row: number }
+  type Command = { prompt: IMarker; cwd?: string; input?: Point; output?: Point; end?: Point; code?: number; ms?: number; folded?: boolean }
+  type Mark = { cmd: Command; row: number; folded: boolean }
+  type Fold = { cmd: Command; row: number; lines: number; context: string }
   const commands: Command[] = []
   let replay = false
   let started: number | undefined
   let dirty = false
   let previous = -1
+  let previousPrompt: number | undefined
+  let selected = false
   let marks = $state.raw<Mark[]>([])
   let chosen = $state.raw<Command>()
   let pop = $state.raw<{ x: number; y: number; items: MenuItem[] }>()
-  let folded = $state.raw<Command>()
-  let foldText = $state('')
-  let foldRows = $state(0)
+  let folds = $state.raw<Fold[]>([])
   let gutter: HTMLDivElement
   let cell = $state(0)
   const normal = () => term.buffer.active.type === 'normal' && term.modes.mouseTrackingMode === 'none'
@@ -51,9 +53,9 @@
     started = undefined
     commands.forEach(dispose)
     commands.length = 0
-    pop = folded = chosen = undefined
+    pop = chosen = undefined
     marks = []
-    foldText = ''
+    folds = []
     dirty = true
   }
 
@@ -78,7 +80,6 @@
       if (c.input && c.input.mark !== c.prompt) c.input.mark.dispose()
       c.input = point(c.prompt)
     } else if (event === 'C') {
-      folded = undefined
       if (c && !c.output) c.output = point(c.input?.mark)
       if (!replay) {
         started = performance.now()
@@ -140,7 +141,6 @@
     // Never send Enter or a control key, including on shells without bracketed paste.
     const value = text(c, false).replace(/[\x00-\x1f\x7f-\x9f]+/g, ' ')
     if (value) {
-      unfold()
       term.scrollToBottom()
       term.focus()
       paste(value)
@@ -160,6 +160,14 @@
     return `Exit ${c.code}${elapsed}`
   }
 
+  function describe(c: Command) {
+    const input = c.input
+    const name = input && !input.mark.isDisposed
+      ? term.buffer.normal.getLine(input.mark.line)?.translateToString(true, input.x, input.x + 64).trim()
+      : ''
+    return name ? `${name}, ${status(c)}` : status(c)
+  }
+
   function actions(c: Command) {
     const input = range(c.input, c.output)
     const output = range(c.output, c.end)
@@ -168,8 +176,8 @@
       { label: 'Copy output', icon: 'copy', disabled: !output, run: () => copy(c, true) },
       { label: 'Edit at prompt', icon: 'pencil', disabled: !input || !!commands.at(-1)?.output, run: () => edit(c) },
     ]
-    if (output && output.end - output.start >= 4) {
-      items.push({ label: folded === c ? 'Expand output' : 'Collapse output', icon: folded === c ? 'chevron-down' : 'chevron-up', run: () => toggle(c) })
+    if (canFold(c)) {
+      items.push({ label: c.folded ? 'Expand output' : 'Collapse output', icon: c.folded ? 'chevron-down' : 'chevron-up', run: () => toggle(c) })
     }
     return items
   }
@@ -193,7 +201,6 @@
     const y = chosen?.prompt.line ?? (dir < 0 && b.viewportY === b.baseY ? cursor() : b.viewportY)
     const usable = (c: Command) => !c.prompt.isDisposed && (!failed || !!c.code)
     const next = dir < 0 ? commands.findLast((c) => usable(c) && c.prompt.line < y) : commands.find((c) => usable(c) && c.prompt.line > y)
-    unfold()
     if (next) {
       chosen = next
       term.scrollToLine(next.prompt.line)
@@ -203,59 +210,82 @@
     }
   }
 
-  function unfold() {
-    if (!folded) return
-    folded = undefined
+  function canFold(c: Command) {
+    return c.output && c.end && !c.output.mark.isDisposed && !c.end.mark.isDisposed &&
+      (c.folded || c.end.mark.line - c.output.mark.line >= 5)
+  }
+
+  function toggle(c: Command) {
+    if (!normal() || c.prompt.isDisposed || !c.end || !canFold(c)) return
+    c.folded = !c.folded
+    term.clearSelection()
+    const y = term.buffer.active.viewportY
+    if (!c.folded) term.scrollToLine(c.prompt.line)
+    else if (c.end.mark.line > y + term.rows) term.scrollToLine(c.end.mark.line - Math.ceil(term.rows / 2))
+    term.focus()
+    redraw()
+  }
+
+  function redraw() {
     dirty = true
     draw()
   }
 
-  // Compress just the rows above the following prompt. The cursor, live output and PTY scrollback stay native.
-  function toggle(c: Command) {
-    if (!normal() || !c.end || c.end.mark.isDisposed || c.prompt.isDisposed) return
-    folded = folded === c ? undefined : c
-    term.scrollToLine(folded ? Math.max(0, c.end.mark.line - Math.ceil(term.rows / 2)) : c.prompt.line)
-    term.focus()
-    dirty = true
-    draw()
-  }
+  // Search and selection address native buffer coordinates, not the compressed rows.
+  $effect(() => {
+    searching
+    untrack(redraw)
+  })
 
   function draw() {
     const b = term.buffer.active
     const available = normal()
     const y = available ? b.viewportY : -1
-    const tail = marks.at(-1)
-    if (!dirty && previous === y && (!tail || tail.cmd.prompt.line - y === tail.row)) return
-    if (!available) pop = folded = chosen = undefined
+    const latest = commands.at(-1)?.prompt.line
+    if (!dirty && previous === y && previousPrompt === latest) return
+    if (!available) pop = chosen = undefined
     previous = y
+    previousPrompt = latest
     dirty = false
-    if (chosen && (chosen.prompt.line < y || chosen.prompt.line >= y + term.rows)) chosen = undefined
-    foldRows = 0
-    let context = ''
-    if (folded?.end && folded.output) {
-      const n = folded.end.mark.line - y
-      if (n <= 0 || n > term.rows || folded.prompt.isDisposed || folded.output.mark.isDisposed) folded = undefined
-      else {
-        foldRows = n
-        const start = folded.output.mark.line
-        for (let i = Math.max(0, start - n + 1); i < start; i++) context += b.getLine(i)!.translateToString(true) + '\n'
-      }
-    }
-    foldText = context
     while (commands[0]?.prompt.isDisposed) dispose(commands.shift()!)
     if (!available || !commands.length || commands.at(-1)!.prompt.line < y) {
       if (marks.length) marks = []
+      if (folds.length) folds = []
+      chosen = undefined
       return
     }
+
+    // Work backwards from the live prompt. Only remap rows above a fold; never change PTY scrollback.
+    const compress = !searching && !selected
     const visible: Mark[] = []
+    const collapsed: Fold[] = []
+    let shift = 0
     for (let i = commands.length - 1; i >= 0; i--) {
       const cmd = commands[i]
-      if (cmd.prompt.isDisposed) continue
-      const row = cmd.prompt.line - y
-      if (row < foldRows) break
-      if (cmd.end && row < term.rows) visible.push({ cmd, row })
+      if (cmd.prompt.isDisposed || !cmd.end) continue
+      if (compress && cmd.folded && cmd.output && !cmd.output.mark.isDisposed && !cmd.end.mark.isDisposed) {
+        const lines = cmd.end.mark.line - cmd.output.mark.line
+        const row = cmd.end.mark.line - y + shift - 1
+        if (row >= 0 && row < term.rows && lines > 1) {
+          collapsed.push({ cmd, row, lines, context: '' })
+          shift += lines - 1
+        }
+      }
+      const row = cmd.prompt.line - y + shift
+      if (row < 0) break
+      if (row < term.rows) visible.push({ cmd, row, folded: !!cmd.folded })
     }
+    for (let i = 0; i < collapsed.length; i++) {
+      const fold = collapsed[i]
+      const end = fold.cmd.output!.mark.line
+      const count = fold.row - (collapsed[i + 1]?.row ?? -1) - 1
+      for (let line = Math.max(0, end - count); line < end; line++) {
+        fold.context += b.getLine(line)!.translateToString(true) + '\n'
+      }
+    }
+    if (chosen && !visible.some((m) => m.cmd === chosen)) chosen = undefined
     marks = visible
+    folds = collapsed
   }
 
   onMount(() => {
@@ -278,7 +308,11 @@
       term.onRender(draw),
       term.onResize(measure),
       term.buffer.onBufferChange(() => (dirty = true)),
-      term.onSelectionChange(() => term.hasSelection() && unfold()),
+      term.onSelectionChange(() => {
+        if (selected === term.hasSelection()) return
+        selected = !selected
+        redraw()
+      }),
     ]
     return () => {
       ro.disconnect()
@@ -289,16 +323,24 @@
 </script>
 
 <div class="gutter" bind:this={gutter}>
-  {#each marks as { cmd, row } (cmd.prompt.id)}
+  {#if prefs.screenReaderMode}
+    <span class="announcement" aria-live="polite" aria-atomic="true">{chosen ? describe(chosen) : ''}</span>
+  {/if}
+  {#each marks as { cmd, row, folded } (cmd.prompt.id)}
     <div class="mark" class:failed={!!cmd.code} class:chosen={chosen === cmd} style:top="{row * cell}px" style:height="{cell}px">
       <button
         class="trigger"
-        aria-label="Command actions, {status(cmd)}"
+        aria-label="Command actions, {describe(cmd)}"
         aria-haspopup="menu"
         onpointerdown={(e) => e.preventDefault()}
         onclick={(e) => {
           const r = e.currentTarget.getBoundingClientRect()
-          const jump = () => !cmd.prompt.isDisposed && term.scrollToLine(cmd.prompt.line)
+          const jump = () => {
+            if (cmd.prompt.isDisposed) return
+            chosen = cmd
+            term.scrollToLine(cmd.prompt.line)
+            term.focus()
+          }
           pop = { x: r.right, y: r.top, items: [{ label: 'Jump to command', hint: status(cmd), icon: 'terminal', run: jump }, ...actions(cmd)] }
         }}
       ><span><Icon name="ellipsis" size={14} />{status(cmd)}</span></button>
@@ -306,24 +348,26 @@
         <button disabled={!range(cmd.input, cmd.output)} onclick={() => copy(cmd, false)}>Copy command</button>
         <button disabled={!range(cmd.output, cmd.end)} onclick={() => copy(cmd, true)}>Copy output</button>
         <button aria-label="Edit at prompt" title="Edit at prompt" disabled={!cmd.input} onclick={() => edit(cmd)}><Icon name="pencil" size={13} /></button>
-        {#if cmd.output && cmd.end && cmd.end.mark.line - cmd.output.mark.line >= 5}
-          <button aria-label="Collapse output" title="Collapse output" onclick={() => toggle(cmd)}><Icon name="chevron-up" size={13} /></button>
+        {#if canFold(cmd)}
+          {@const label = folded ? 'Expand output' : 'Collapse output'}
+          <button aria-label={label} title={label} onclick={() => toggle(cmd)}><Icon name={folded ? 'chevron-down' : 'chevron-up'} size={13} /></button>
         {/if}
       </div>
     </div>
   {/each}
-  {#if folded && foldRows && folded.end && folded.output}
-    {@const c = folded}
+  {#if folds.length}
     <div
       class="fold"
-      style:height="{foldRows * cell}px"
+      style:height="{(folds[0].row + 1) * cell}px"
       style:font="{term.options.fontSize}px/{cell}px {term.options.fontFamily}"
       onwheel={(e) => term.scrollLines(Math.sign(e.deltaY) * 3)}
     >
-      <div class="context">{foldText}</div>
-      <button style:height="{cell}px" onclick={() => toggle(c)}>
-        <Icon name="chevron-down" size={14} /> Expand {folded.end.mark.line - folded.output.mark.line} lines · {status(c)}
-      </button>
+      {#each folds as { cmd, lines, context } (cmd.prompt.id)}
+        <button style:height="{cell}px" aria-label="Expand {lines} lines, {describe(cmd)}" onclick={() => toggle(cmd)}>
+          <Icon name="chevron-down" size={14} /> Expand {lines} lines · {status(cmd)}
+        </button>
+        <div class="context" aria-hidden="true">{context}</div>
+      {/each}
     </div>
   {/if}
 </div>
@@ -333,7 +377,8 @@
 
 <style>
   .gutter { position: absolute; left: 0; z-index: 8; }
-  .mark { position: absolute; display: flex; min-width: 100%; --color: var(--ok); }
+  .announcement { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .mark { position: absolute; display: flex; min-width: 100%; z-index: 1; --color: var(--ok); }
   .mark.failed { --color: var(--bad); }
   .mark button { display: flex; align-items: center; background: var(--bg2); border: 0; padding: 0 6px; font-size: 12px; }
   .mark button:hover:not(:disabled) { background: var(--hover); }
@@ -344,7 +389,7 @@
   .trigger span, .quick { display: none; }
   .trigger span { gap: 5px; align-items: center; padding: 0 6px; height: 100%; background: var(--bg2); }
   .mark:is(:hover, :focus-within) :is(span, .quick) { display: flex; }
-  .fold { position: absolute; left: 100%; top: 0; width: var(--screen); display: flex; flex-direction: column; justify-content: flex-end; overflow: hidden; background: var(--pred-bg); color: var(--pred-fg); }
+  .fold { position: absolute; left: 100%; top: 0; width: var(--screen); display: flex; flex-direction: column-reverse; overflow: hidden; background: var(--pred-bg); color: var(--pred-fg); }
   .context { flex: none; white-space: pre; user-select: text; }
   .fold button { display: flex; align-items: center; gap: 6px; flex: none; color: var(--accent); padding: 0 6px; font-size: 12px; }
 </style>
