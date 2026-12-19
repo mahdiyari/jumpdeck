@@ -30,6 +30,7 @@
   let cm: Awaited<ReturnType<typeof setup>> | undefined
   let clean: Text | undefined // the text as last loaded or saved
   let mtime = '' // the server's version of that text
+  let bom = false // the file starts with a UTF-8 BOM, kept out of the editor and written back on save
   let err = $state<{ msg: string; status: number } | null>(null)
   let loading = $state(true)
   let saving = $state(false)
@@ -113,12 +114,14 @@
       EditorView.updateListener.of(onupdate),
     ]
     return {
-      // CRLF files keep their line endings on save.
-      state: (doc: string) =>
-        EditorState.create({
+      // Line endings survive a save: CRLF stays CRLF, a stray CR in an LF file stays a CR (not a line break).
+      state: (doc: string) => {
+        const sep = doc.includes('\r\n') ? '\r\n' : doc.includes('\r') ? '\n' : ''
+        return EditorState.create({
           doc,
-          extensions: [exts, lang.of(support), dark.of(EditorView.darkTheme.of(uiDark())), doc.includes('\r\n') ? EditorState.lineSeparator.of('\r\n') : []],
-        }),
+          extensions: [exts, lang.of(support), dark.of(EditorView.darkTheme.of(uiDark())), sep ? EditorState.lineSeparator.of(sep) : []],
+        })
+      },
       view: (state: State) => new EditorView({ state, parent: host }),
       dark: (d: boolean) => dark.reconfigure(EditorView.darkTheme.of(d)),
     }
@@ -153,9 +156,11 @@
     err = null
     try {
       const [res, c] = await Promise.all([req('GET', q), cm ?? setup()])
-      const text = await res.text()
+      const raw = new TextDecoder('utf-8', { ignoreBOM: true }).decode(await res.arrayBuffer()) // res.text() drops the BOM
       if (gone) return
       cm = c
+      bom = raw.startsWith('\ufeff')
+      const text = bom ? raw.slice(1) : raw
       mtime = res.headers.get('X-Mtime') ?? ''
       const state = c.state(text)
       clean = state.doc
@@ -179,7 +184,7 @@
     saving = true
     const doc = view.state.doc
     try {
-      const res = await req('PUT', force ? q : `${q}&mtime=${encodeURIComponent(mtime)}`, view.state.sliceDoc())
+      const res = await req('PUT', force ? q : `${q}&mtime=${encodeURIComponent(mtime)}`, (bom ? '\ufeff' : '') + view.state.sliceDoc())
       mtime = (await res.json()).mtime
       touched(pane.hostId, [dirOf(pane.path!)])
       clean = doc
