@@ -21,6 +21,8 @@
   import { checkAlerts } from './alerts'
   import HostForm from './HostForm.svelte'
   import ImportHosts from './ImportHosts.svelte'
+  import Transfers from './Transfers.svelte'
+  import { transferState, clearTransfers } from './transfers.svelte'
   import Tunnels from './Tunnels.svelte'
   import Settings from './Settings.svelte'
   import Menu, { type MenuItem } from './Menu.svelte'
@@ -37,7 +39,7 @@
   let renaming = $state<string | null>(null) // workspace or pane key
   let menu = $state<{ x: number; y: number; label: string; items: MenuItem[] } | null>(null)
   let modal = $state<
-    null | { kind: 'host'; host: Host | null } | { kind: 'tunnels' | 'settings' | 'import' }
+    null | { kind: 'host'; host: Host | null } | { kind: 'tunnels' | 'settings' | 'import' | 'transfers' }
   >(null)
   let palette = $state(false)
   let arranging = $state(false)
@@ -155,7 +157,7 @@
 
   // Chrome reserves Ctrl+W/T/N in a browser tab (the page can't cancel them), so ask before a stray Ctrl+W closes it.
   $effect(() => {
-    if (!ws.panes.some((p) => p.type === 'term')) return
+    if (!transferState.active && !ws.panes.some((p) => p.type === 'term')) return
     const stop = (e: BeforeUnloadEvent) => e.preventDefault()
     addEventListener('beforeunload', stop)
     return () => removeEventListener('beforeunload', stop)
@@ -479,6 +481,7 @@
     add('All hosts overview', () => open('overview', 0))
     add('Add host', () => (modal = { kind: 'host', host: null }))
     add('Import SSH config', () => (modal = { kind: 'import' }))
+    add('Transfers', () => (modal = { kind: 'transfers' }))
     add('Tunnels', () => (modal = { kind: 'tunnels' }))
     add('Settings', () => (modal = { kind: 'settings' }))
     return c
@@ -620,6 +623,8 @@
 
   async function logout() {
     if (!await discard(ws.panes.map((p) => p.key))) return
+    if (transferState.active && !await askOk('Cancel active transfers?', 'Logging out cancels the transfers in this window.', 'Cancel transfers and log out', true)) return
+    clearTransfers()
     await api('POST', '/api/auth/logout').catch(() => {})
     ui.view = 'login'
   }
@@ -768,6 +773,7 @@
       {/if}
       <button onclick={() => (modal = { kind: 'host', host: null })}>+ Add host</button>
       <button onclick={() => (modal = { kind: 'import' })} title="Import hosts from ~/.ssh/config">Import SSH</button>
+      <button onclick={() => (modal = { kind: 'transfers' })}>Transfers{#if transferState.active}<span class="count">{transferState.active}</span>{/if}{#if transferState.failed}<span class="count error" title="Failed transfers">{transferState.failed} failed</span>{/if}</button>
       <button onclick={() => (modal = { kind: 'tunnels' })}>Tunnels</button>
       <button onclick={() => (modal = { kind: 'settings' })}>Settings</button>
       <button onclick={logout}>Log out</button>
@@ -969,6 +975,8 @@
   <HostForm host={modal.host} onclose={() => (modal = null)} onsaved={refresh} />
 {:else if modal?.kind === 'import'}
   <ImportHosts onclose={() => (modal = null)} onsaved={refresh} />
+{:else if modal?.kind === 'transfers'}
+  <Transfers onclose={() => (modal = null)} />
 {:else if modal?.kind === 'tunnels'}
   <Tunnels onclose={() => (modal = null)} />
 {:else if modal?.kind === 'settings'}

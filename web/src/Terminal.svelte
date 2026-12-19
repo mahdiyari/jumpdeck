@@ -18,7 +18,8 @@
   import { ImageAddon } from '@xterm/addon-image'
   import type { LigaturesAddon } from '@xterm/addon-ligatures'
   import '@xterm/xterm/css/xterm.css'
-  import { api, uploadInto, dropped, uploadLabel, fail, toast, hostName, ui, termStatus, prefs, termTheme, askOk, type Session } from './state.svelte'
+  import { api, dropped, fail, toast, hostName, ui, termStatus, prefs, termTheme, askOk, type Session } from './state.svelte'
+  import { transferState, uploadFiles } from './transfers.svelte'
   import { closePane, detachPane, endSession, focusPane, paneLabel, paneOf, splitPane, type Pane } from './workspace.svelte'
   import { editAt } from './Editor.svelte'
   import Menu, { type MenuItem } from './Menu.svelte'
@@ -53,7 +54,7 @@
   let fontDelta = $state(0)
   const fontSize = $derived(Math.max(8, Math.min(32, prefs.fontSize + fontDelta)))
   let notice = $state<null | { msg: string; action: string; run: () => void }>(null)
-  let uploading = $state('')
+  const uploads = $derived(transferState.running.filter((t) => t.pane === pane.key))
   let ctrl = $state(false)
   let alt = $state(false)
   const theme = $derived(termTheme())
@@ -757,22 +758,11 @@
     e.dataTransfer.dropEffect = 'copy'
   }
 
-  async function drop(e: DragEvent) {
+  function drop(e: DragEvent) {
     if (!e.dataTransfer?.types.includes('Files')) return
     e.preventDefault()
     const dir = termStatus[pane.key]?.cwd ?? '.'
-    try {
-      const items = await dropped(e.dataTransfer)
-      if (!items.length) return
-      const label = uploadLabel(items)
-      uploading = `Uploading ${label}…`
-      if (await uploadInto(`/api/hosts/${pane.hostId}/fs`, dir, items, (f) => (uploading = `Uploading ${label}… ${Math.round(f * 100)}%`)))
-        toast(`Uploaded ${label} to ${dir === '.' ? 'home' : dir}`)
-    } catch (err) {
-      fail(err)
-    } finally {
-      uploading = ''
-    }
+    uploadFiles(pane.key, pane.hostId, false, dir, dropped(e.dataTransfer), undefined, true)
   }
 
   const keep = (e: PointerEvent) => e.preventDefault() // key row buttons must not take focus from xterm
@@ -789,9 +779,12 @@
   {#if menu}
     <Menu {...menu} label="Terminal actions" onclose={() => (menu = null)} />
   {/if}
-  {#if notice || uploading}
+  {#if notice || uploads.length}
     <div class="term-notice" role="status">
-      {#if uploading}<span>{uploading}</span>{/if}
+      {#each uploads as t (t)}
+        <span>{t.frac === 1 ? 'Finishing…' : t.step}{t.frac !== undefined ? ` ${Math.round(t.frac * 100)}%` : ''}</span>
+        <button aria-label="Cancel upload of {t.label}" onclick={t.cancel}>Cancel</button>
+      {/each}
       {#if notice}
         {notice.msg}
         <button onclick={notice.run}>{notice.action}</button>

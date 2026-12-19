@@ -48,6 +48,7 @@ type Server struct {
 	totpLast    int64
 	ids         map[int64]*idNames // per host, see names
 	edits       sync.Map           // host and path currently being saved
+	downloads   sync.Map           // live browser downloads, keyed by one-use ticket
 	hostMu      sync.Mutex         // serialize jump-chain validation and host saves
 }
 

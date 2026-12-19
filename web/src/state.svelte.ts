@@ -280,8 +280,10 @@ function sudoPassword(hostId: string): Promise<boolean> {
 
 export async function handleError<T>(path: string, status: number, data: Record<string, any>, retry: () => Promise<T>): Promise<T> {
   if (status === 401 && !credPaths.includes(path) && ui.view === 'main') ui.view = 'reauth'
-  const host = path.match(/^\/api\/hosts\/(\d+)\/rootfs/)?.[1]
-  if (status === 403 && data.error === 'sudo-password' && host) {
+  // A paste can need sudo on the source, not the host in the destination URL.
+  const source = path.endsWith('/paste') && /^sudo-password:(\d+)$/.exec(data.error)?.[1]
+  const host = source || path.match(/^\/api\/hosts\/(\d+)\/rootfs/)?.[1]
+  if (status === 403 && (source || data.error === 'sudo-password') && host) {
     if (await sudoPassword(host)) return retry()
     throw new ApiError(status, { error: 'root access needs the sudo password' })
   }
@@ -326,13 +328,17 @@ export async function api<T = any>(method: string, path: string, body?: unknown,
 /** A file or, without `file`, a folder to create; `path` is relative to the upload folder. */
 export type UploadItem = { path: string; file?: File }
 
-/** Files and folders (recursively) of a drop, folders before their contents. */
-export async function dropped(dt: DataTransfer): Promise<UploadItem[]> {
-  // entries must be taken before the first await: the DataTransfer is emptied once the drop handler returns
-  const entries = [...dt.items].map((i) => i.webkitGetAsEntry()).filter((e) => e !== null)
+/** Capture the entries before the drop handler returns; a large folder scan can be cancelled and retried. */
+export function dropped(dt: DataTransfer) {
+  const entries = [...dt.items].map((i) => i.webkitGetAsEntry?.()).filter((e) => e != null)
+  return entries.length ? (signal: AbortSignal) => scan(entries, signal) : asUploads(dt.files)
+}
+
+async function scan(entries: FileSystemEntry[], signal: AbortSignal): Promise<UploadItem[]> {
   const items: UploadItem[] = []
   const walk = async (entries: FileSystemEntry[]) => {
     for (const e of entries) {
+      signal.throwIfAborted()
       const path = e.fullPath.replace(/^\/+/, '')
       if (e.isFile) {
         items.push({ path, file: await new Promise<File>((res, rej) => (e as FileSystemFileEntry).file(res, rej)) })
@@ -357,11 +363,11 @@ export function uploadLabel(items: UploadItem[]): string {
 
 // One upload request (XHR: fetch has no upload progress). An abort rejects with an AbortError; a lost connection with
 // an error marked transient.
-function send(method: string, url: string, body: FormData | Blob, onprogress: (frac: number) => void, signal?: AbortSignal): Promise<any> {
+function send(url: string, body: FormData | Blob, onprogress: (frac: number) => void, signal: AbortSignal, accepted?: (n: number) => void): Promise<any> {
   const { promise, resolve, reject } = Promise.withResolvers<any>()
-  if (signal?.aborted) return Promise.reject(new DOMException('upload cancelled', 'AbortError'))
+  signal.throwIfAborted()
   const x = new XMLHttpRequest()
-  x.open(method, url)
+  x.open('POST', url)
   x.upload.onprogress = (e) => e.lengthComputable && onprogress(e.loaded / e.total)
   x.onload = () => {
     let data
@@ -371,24 +377,37 @@ function send(method: string, url: string, body: FormData | Blob, onprogress: (f
       data = { error: x.statusText || `HTTP ${x.status}` }
     }
     if (x.status < 300) return resolve(data)
-    handleError(url.split('?')[0], x.status, data, () => send(method, url, body, onprogress, signal)).then(resolve, reject)
+    const n = Number(x.getResponseHeader('X-Jumpdeck-Accepted'))
+    if (n && accepted) {
+      accepted(n)
+      return reject(new ApiError(x.status, data))
+    }
+    handleError(url.split('?')[0], x.status, data, () => send(url, body, onprogress, signal, accepted)).then(resolve, reject)
   }
   x.onerror = () => reject(Object.assign(new Error('connection lost during upload'), { transient: true }))
   x.onabort = () => reject(new DOMException('upload cancelled', 'AbortError'))
-  signal?.addEventListener('abort', () => x.abort())
+  const abort = () => x.abort()
+  signal.addEventListener('abort', abort)
+  x.onloadend = () => signal.removeEventListener('abort', abort)
   x.send(body)
   return promise
 }
 
 // Tries a request again after a lost connection or a proxy's gateway error, waiting 1, 2, 4 s.
-async function retrying<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+async function retrying<T>(fn: () => Promise<T>, signal: AbortSignal): Promise<T> {
   for (let i = 0; ; i++) {
     try {
       return await fn()
     } catch (e) {
       const transient = (e instanceof Error && 'transient' in e) || (e instanceof ApiError && [502, 503, 504].includes(e.status))
-      if (!transient || i === 3 || signal?.aborted) throw e
-      await new Promise((r) => setTimeout(r, 1000 << i))
+      if (!transient || i === 3 || signal.aborted) throw e
+      const { promise, resolve } = Promise.withResolvers<void>()
+      const timer = setTimeout(resolve, 1000 << i)
+      const abort = () => resolve()
+      signal.addEventListener('abort', abort)
+      await promise
+      signal.removeEventListener('abort', abort)
+      clearTimeout(timer)
     }
   }
 }
@@ -397,7 +416,7 @@ async function retrying<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<
 // together in batches, big ones in pieces.
 const CHUNK = 8 << 20
 
-async function upload(base: string, dir: string, items: UploadItem[], skip: boolean, onprogress: (frac: number) => void, signal?: AbortSignal): Promise<string[]> {
+async function upload(base: string, dir: string, items: UploadItem[], skip: boolean, onprogress: (frac: number) => void, signal: AbortSignal, accepted: (n: number) => void): Promise<string[]> {
   const total = items.reduce((n, i) => n + (i.file?.size ?? 0), 0) || 1
   let done = 0
   const skipped: string[] = []
@@ -410,8 +429,11 @@ async function upload(base: string, dir: string, items: UploadItem[], skip: bool
     for (const i of batch) i.file ? (fd.append('path', i.path), fd.append('file', i.file)) : fd.append('dir', i.path)
     const n = size
     const url = `${base}/upload?path=${encodeURIComponent(dir)}${skip ? '&skip=1' : ''}`
-    const r = await retrying(() => send('POST', url, fd, (f) => onprogress((done + f * n) / total), signal), signal)
+    const post = () => send(url, fd, (f) => onprogress((done + f * n) / total), signal, accepted)
+    // A lost reply might hide a committed write. Re-check conflicts before repeating a replacement.
+    const r = await (skip ? retrying(post, signal) : post())
     skipped.push(...r.skipped)
+    accepted(batch.length)
     done += n
     batch = []
     size = 0
@@ -422,6 +444,7 @@ async function upload(base: string, dir: string, items: UploadItem[], skip: bool
     if (n > CHUNK) {
       await flush()
       if (await pieces(base, `${dir.replace(/\/$/, '')}/${i.path}`, i.file!, skip, (f) => onprogress((done + f * n) / total), signal)) skipped.push(i.path)
+      accepted(1)
       done += n
       continue
     }
@@ -434,13 +457,15 @@ async function upload(base: string, dir: string, items: UploadItem[], skip: bool
 }
 
 // Uploads a big file in pieces; true when skipped (it existed).
-async function pieces(base: string, path: string, file: File, skip: boolean, onprogress: (frac: number) => void, signal?: AbortSignal): Promise<boolean> {
-  const url = `${base}/chunk?path=${encodeURIComponent(path)}&id=${crypto.randomUUID().replaceAll('-', '')}`
+async function pieces(base: string, path: string, file: File, skip: boolean, onprogress: (frac: number) => void, signal: AbortSignal): Promise<boolean> {
+  // randomUUID is unavailable over plain HTTP on a LAN.
+  const id = crypto.getRandomValues(new Uint8Array(16)).reduce((s, b) => s + b.toString(16).padStart(2, '0'), '')
+  const url = `${base}/chunk?path=${encodeURIComponent(path)}&id=${id}`
   try {
     for (let off = 0; off < file.size; off += CHUNK) {
       const end = Math.min(off + CHUNK, file.size)
       const q = `&offset=${off}${end === file.size ? '&final=1' : ''}${skip && !off ? '&skip=1' : ''}`
-      const r: { skipped?: boolean } = await retrying(() => send('POST', url + q, file.slice(off, end), (f) => onprogress((off + f * (end - off)) / file.size), signal), signal)
+      const r: { skipped?: boolean } = await retrying(() => send(url + q, file.slice(off, end), (f) => onprogress((off + f * (end - off)) / file.size), signal), signal)
       if (r.skipped) return true
     }
   } catch (e) {
@@ -450,14 +475,12 @@ async function pieces(base: string, path: string, file: File, skip: boolean, onp
   return false
 }
 
-// Uploads into dir of the host, asking first when names at the top already exist there (names: the folder's entries,
-// when the caller has them). Resolves false when the user cancelled.
-// base: the host's file API, /api/hosts/ID/fs (or /rootfs).
-export async function uploadInto(base: string, dir: string, items: UploadItem[], onprogress: (frac: number) => void, signal?: AbortSignal, names?: string[]): Promise<boolean> {
-  names ??= (await api<{ entries: { name: string }[] }>('GET', `${base}?path=${encodeURIComponent(dir)}`)).entries.map((e) => e.name)
+// Keep only unacknowledged items for a retry, with a fresh conflict check on every attempt.
+export async function uploadInto(base: string, dir: string, items: UploadItem[], onprogress: (frac: number) => void, signal: AbortSignal, names: string[]): Promise<void> {
+  signal.throwIfAborted()
   const taken = new Set(names)
   const clash = [...new Set(items.map((i) => i.path.split('/')[0]))].filter((n) => taken.has(n))
-  let skip = false
+  let skip = true
   if (clash.length) {
     const r = await ask({
       title: clash.length === 1 ? `"${clash[0]}" already exists` : `${clash.length} items already exist`,
@@ -469,12 +492,17 @@ export async function uploadInto(base: string, dir: string, items: UploadItem[],
         { label: 'Replace', value: 'replace', primary: true },
       ],
     })
-    if (!r?.button) return false
+    if (!r?.button) throw new DOMException('Upload cancelled', 'AbortError')
     skip = r.button === 'skip'
   }
-  const skipped = await upload(base, dir, items, skip, onprogress, signal)
-  if (skipped.length) toast(`Kept ${skipped.length} existing ${skipped.length === 1 ? 'file' : 'files'}`)
-  return true
+  let sent = 0
+  try {
+    const skipped = await upload(base, dir, items, skip, onprogress, signal, (n) => (sent += n))
+    if (skipped.length) toast(`Kept ${skipped.length} existing ${skipped.length === 1 ? 'file' : 'files'}`)
+  } catch (e) {
+    if (sent) items.splice(0, sent)
+    throw e
+  }
 }
 
 // Bumped after a change to folders of a host (absolute paths), so every Files pane showing one of them reloads.

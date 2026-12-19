@@ -1,6 +1,4 @@
 <script lang="ts" module>
-  // What Cut / Copy put aside, for a paste in any Files pane, also one on another host.
-  const clip = $state({ hostId: 0, root: false, paths: [] as string[], move: false })
   // A drag of rows, seen by every Files pane: target is the data-drop key under the pointer.
   const dnd = $state({ on: false, owner: '', hostId: 0, root: false, paths: [] as string[], label: '', x: 0, y: 0, target: '', copy: false })
   const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
@@ -9,7 +7,8 @@
 <script lang="ts">
   import { onMount, untrack, tick } from 'svelte'
   import { SvelteSet } from 'svelte/reactivity'
-  import { api, fail, toast, askOk, askText, dropped, asUploads, uploadLabel, uploadInto, hostName, fsChanged, touched, dirOf, termStatus, type UploadItem } from './state.svelte'
+  import { api, fail, toast, askOk, askText, dropped, asUploads, fsChanged, touched, dirOf, termStatus, hostName } from './state.svelte'
+  import { clip, downloadFiles, pasteFiles, transferState, uploadFiles } from './transfers.svelte'
   import { editFile, paneOf, spaceOf, type Pane } from './workspace.svelte'
   import { leaves } from './layout'
   import { fmtBytes, copyText } from './util'
@@ -18,7 +17,7 @@
   import Modal from './Modal.svelte'
 
   type Entry = { name: string; size: number; mode: string; perm: string; isDir: boolean; isLink: boolean; target?: string; mtime: number; owner: string; group: string }
-  type Task = { id: number; label: string; frac?: number; cancel?: () => void }
+  type Task = { label: string; step?: string; frac?: number; cancel?: () => void }
 
   let { pane = $bindable(), visible = true, onterminal }: { pane: Pane; visible?: boolean; onterminal: (cwd: string) => void } = $props()
 
@@ -35,7 +34,8 @@
   let anchor = '' // where a Shift range starts
   let dragging = $state(false)
   let dropRow = $state('') // a folder row under a drag of files from the computer
-  let tasks = $state<Task[]>([])
+  let actions = $state<{ id: number; label: string }[]>([])
+  const tasks = $derived<Task[]>([...actions, ...transferState.running.filter((t) => t.pane === pane.key)])
   let menu = $state<{ x: number; y: number; items: MenuItem[] } | null>(null)
   let chmodFor = $state<{ entries: Entry[]; mode: number } | null>(null)
   let picker: HTMLInputElement
@@ -116,13 +116,13 @@
 
   async function act(label: string, dirs: string[], fn: () => Promise<unknown>) {
     const t = { id: ++taskId, label }
-    tasks.push(t)
+    actions.push(t)
     try {
       await fn()
     } catch (e) {
       fail(e)
     } finally {
-      tasks = tasks.filter((x) => x.id !== t.id)
+      actions = actions.filter((x) => x.id !== t.id)
       touched(pane.hostId, dirs)
     }
   }
@@ -186,10 +186,7 @@
 
   function download(list: Entry[]) {
     if (!list.length) return
-    const a = document.createElement('a')
-    a.href = `${base}/download?${list.map((e) => `path=${encodeURIComponent(abs(e.name))}`).join('&')}`
-    a.download = ''
-    a.click()
+    downloadFiles(pane.key, pane.hostId, !!pane.sudo, list.map((e) => abs(e.name)), list.length > 1 || list[0].isDir)
   }
 
   function toClip(list: Entry[], move: boolean) {
@@ -201,32 +198,8 @@
     toast(`${move ? 'Cut' : 'Copied'} ${list.length === 1 ? list[0].name : `${list.length} items`}: paste in any Files pane`)
   }
 
-  async function paste(dir = path) {
-    if (clip.paths.length && (await transfer(clip.hostId, clip.root, [...clip.paths], clip.move, pane.hostId, !!pane.sudo, dir)) && clip.move) clip.paths = []
-  }
-
-  // Copies or moves paths of one host (as root or not) into dir of another (or the same); true when it worked.
-  async function transfer(from: number, fromRoot: boolean, paths: string[], move: boolean, to: number, toRoot: boolean, dir: string) {
-    const what = paths.length === 1 ? paths[0].split('/').pop() : `${paths.length} items`
-    const ctl = new AbortController()
-    const t = $state<Task>({ id: ++taskId, label: `${move ? 'Moving' : 'Copying'} ${what}${from === to ? '' : ` from ${hostName(from)}`}`, cancel: () => ctl.abort() })
-    tasks.push(t)
-    try {
-      const url = `/api/hosts/${to}/${toRoot ? 'rootfs' : 'fs'}/paste?path=${encodeURIComponent(dir)}`
-      await api('POST', url, { from, fromRoot, paths, move }, (step) => (t.label = step), ctl.signal)
-      return true
-    } catch (e) {
-      // what was copied before the cancel stays, as in other file managers
-      if ((e as Error).name !== 'AbortError') fail(e)
-      return false
-    } finally {
-      tasks = tasks.filter((x) => x.id !== t.id)
-      touched(to, [dir])
-      if (move) {
-        await tick() // let destination panes observe the change before publishing the source folders
-        touched(from, [...new Set(paths.map(dirOf))])
-      }
-    }
+  function paste(dir = path) {
+    pasteFiles(pane.key, clip.hostId, clip.root, clip.paths, clip.move, pane.hostId, !!pane.sudo, dir)
   }
 
   // Dragging rows (mouse or pen) onto a folder row, a crumb or any Files pane: a move within one host, a copy to
@@ -280,7 +253,7 @@
     const same = +h === hostId && (r === '1') === root
     if (same && paths.some((p) => dir === p || dir.startsWith(p + '/'))) return // onto itself
     if (same && !copy && paths.every((p) => dirOf(p) === dir)) return // already there
-    transfer(hostId, root, paths, !copy, +h, r === '1', dir)
+    pasteFiles(pane.key, hostId, root, paths, !copy, +h, r === '1', dir)
   }
 
   function dragKey(ev: KeyboardEvent) {
@@ -290,19 +263,8 @@
     dragStop()
   }
 
-  async function send(items: UploadItem[], dir = path) {
-    if (!items.length) return
-    const ctl = new AbortController()
-    const t = $state<Task>({ id: ++taskId, label: `Uploading ${uploadLabel(items)}`, frac: 0, cancel: () => ctl.abort() })
-    tasks.push(t)
-    try {
-      await uploadInto(base, dir, items, (f) => (t.frac = f), ctl.signal, dir === path ? entries.map((e) => e.name) : undefined)
-    } catch (e) {
-      if ((e as Error).name !== 'AbortError') fail(e)
-    } finally {
-      tasks = tasks.filter((x) => x.id !== t.id)
-      touched(pane.hostId, [dir])
-    }
+  function send(items: ReturnType<typeof dropped>, dir = path) {
+    uploadFiles(pane.key, pane.hostId, !!pane.sudo, dir, items, dir && dir === path ? entries.map((e) => e.name) : undefined)
   }
 
   function chmod(list: Entry[]) {
@@ -439,7 +401,7 @@
     e.stopPropagation()
     dragging = false
     dropRow = ''
-    if (e.dataTransfer) dropped(e.dataTransfer).then((items) => send(items, dir), fail)
+    if (e.dataTransfer) send(dropped(e.dataTransfer), dir)
   }
 
   function sortBy(k: 'name' | 'size' | 'mtime') {
@@ -491,10 +453,14 @@
 
   {#if tasks.length}
     <div class="tasks" role="status">
-      {#each tasks as t (t.id)}
+      {#each tasks as t (t)}
         <div class="task">
-          <span class="label">{t.frac === 1 ? 'Finishing…' : t.label}</span>
-          {#if t.frac !== undefined}<progress value={t.frac} max="1"></progress><span class="pct">{Math.round(t.frac * 100)}%</span>{:else}<progress></progress>{/if}
+          <span class="label">{t.frac === 1 ? 'Finishing…' : t.step || t.label}</span>
+          {#if t.frac === undefined}
+            <progress aria-label={t.label}></progress>
+          {:else}
+            <progress aria-label={t.label} value={t.frac} max="1"></progress><span class="pct">{Math.round(t.frac * 100)}%</span>
+          {/if}
           {#if t.cancel}<button class="icon" title="Cancel" aria-label="Cancel {t.label}" onclick={t.cancel}><Icon name="x" size={14} /></button>{/if}
         </div>
       {/each}

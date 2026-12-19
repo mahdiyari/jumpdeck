@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/mahdiyari/jumpdeck/internal/progress"
+	"github.com/mahdiyari/jumpdeck/internal/sshpool"
 	"github.com/mahdiyari/jumpdeck/internal/term"
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
@@ -246,8 +247,136 @@ func attachment(w http.ResponseWriter, name string) {
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
 }
 
-// fsDownload streams a file, or a folder or several ?path= as zip. Nothing is buffered whole.
+// The browser still downloads the attachment directly (including large files and zips).
+// A parallel progress stream owns a one-use ticket for exactly that URL and can stop it.
+type downloadWatch struct {
+	ctx     context.Context
+	started chan struct{}
+	done    chan error
+}
+
 func (s *Server) fsDownload(w http.ResponseWriter, r *http.Request) error {
+	q := r.URL.Query()
+	if q.Get("watch") == "1" {
+		return streamSteps(w, r, func(ctx context.Context) (any, error) {
+			d := &downloadWatch{ctx, make(chan struct{}), make(chan error, 1)}
+			id := rand.Text()
+			q.Del("watch")
+			q.Set("ticket", id)
+			key := r.URL.Path + "?" + q.Encode()
+			s.downloads.Store(key, d)
+			defer s.downloads.Delete(key)
+			progress.Step(ctx, "download %s", id)
+			select {
+			case <-ctx.Done():
+				return nil, nil
+			case <-time.After(30 * time.Second):
+				return nil, errf(http.StatusRequestTimeout, "download did not start; check the browser's download permissions")
+			case <-d.started:
+			}
+			select {
+			case <-ctx.Done():
+				return nil, nil
+			case err := <-d.done:
+				if errors.Is(err, context.Canceled) {
+					return map[string]bool{"cancelled": true}, nil
+				}
+				return nil, err
+			}
+		})
+	}
+	if !q.Has("ticket") {
+		return s.sendDownload(w, r)
+	}
+	value, found := s.downloads.LoadAndDelete(r.URL.Path + "?" + q.Encode())
+	if !found {
+		return ok(w) // cancelled or expired: even an automatic Range retry must not restart it
+	}
+	d := value.(*downloadWatch)
+	close(d.started)
+	ctx, cancel := context.WithCancel(d.ctx)
+	defer cancel()
+	defer context.AfterFunc(r.Context(), cancel)()
+	// A browser may have paused the download while Write is blocked. Interrupt that write
+	// and join the callback before handing the connection back to net/http.
+	ctrl := http.NewResponseController(w)
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		ctrl.SetWriteDeadline(time.Now())
+		close(interrupted)
+	})
+	out := &downloadWriter{ResponseWriter: w, ctx: ctx}
+	err := s.sendDownload(out, r.WithContext(ctx))
+	if err == nil {
+		err = cmp.Or(ctx.Err(), out.err)
+	}
+	if err == nil && out.size != "" && out.size != strconv.FormatInt(out.sent, 10) {
+		err = io.ErrUnexpectedEOF // ServeContent does not return copy errors
+	}
+	if err == nil {
+		err = ctrl.Flush()
+	}
+	if !stop() {
+		<-interrupted
+	}
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	out.report()
+	d.done <- err
+	if err != nil {
+		if out.started {
+			panic(http.ErrAbortHandler) // never finish a partial zip as if it were complete
+		}
+		w.Header().Del("Content-Disposition")
+		return ok(w) // the progress stream reports the error and handles any prompts
+	}
+	return nil
+}
+
+type downloadWriter struct {
+	http.ResponseWriter
+	ctx     context.Context
+	started bool
+	size    string
+	sent    int64
+	last    time.Time
+	err     error
+}
+
+func (w *downloadWriter) WriteHeader(status int) {
+	w.started = true
+	w.size = w.Header().Get("Content-Length")
+	if status >= 400 {
+		w.err = errf(status, "%s", http.StatusText(status))
+		return
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *downloadWriter) Write(p []byte) (int, error) {
+	if err := cmp.Or(w.ctx.Err(), w.err); err != nil {
+		return 0, err
+	}
+	if !w.started {
+		w.WriteHeader(http.StatusOK)
+	}
+	n, err := w.ResponseWriter.Write(p)
+	w.sent += int64(n)
+	w.err = err
+	if time.Since(w.last) > 250*time.Millisecond {
+		w.report()
+	}
+	return n, err
+}
+
+func (w *downloadWriter) report() {
+	progress.Step(w.ctx, "bytes %d %s", w.sent, w.size)
+	w.last = time.Now()
+}
+
+// sendDownload streams a file, or a folder or several ?path= as zip. Nothing is buffered whole.
+func (s *Server) sendDownload(w http.ResponseWriter, r *http.Request) error {
 	sc, release, err := s.sftpFor(r)
 	if err != nil {
 		return err
@@ -288,8 +417,8 @@ func (s *Server) fsDownload(w http.ResponseWriter, r *http.Request) error {
 		attachment(w, name)
 		if st.Size() == 0 {
 			// /proc and /sys files say 0 bytes and have content: send what reading gives, without Range support.
-			io.Copy(w, f)
-			return nil
+			_, err := io.Copy(w, f)
+			return err
 		}
 		// ServeContent answers Range requests, so a broken download resumes.
 		http.ServeContent(w, r, name, st.ModTime(), &bigReads{f: f})
@@ -315,6 +444,9 @@ func (s *Server) fsDownload(w http.ResponseWriter, r *http.Request) error {
 		}
 		walker := sc.Walk(walk)
 		for walker.Step() {
+			if err := r.Context().Err(); err != nil {
+				return err
+			}
 			rel := path.Join(top, strings.TrimPrefix(walker.Path(), walk))
 			if err := walker.Err(); err != nil {
 				skipped = append(skipped, fmt.Sprintf("%s: %v", rel, err))
@@ -350,8 +482,7 @@ func (s *Server) fsDownload(w http.ResponseWriter, r *http.Request) error {
 			}
 			f.Close()
 			if err != nil {
-				slog.Warn("zip aborted", "path", walker.Path(), "err", err)
-				return nil
+				return fmt.Errorf("zip %s: %w", rel, err)
 			}
 		}
 	}
@@ -360,8 +491,7 @@ func (s *Server) fsDownload(w http.ResponseWriter, r *http.Request) error {
 			fmt.Fprintf(fw, "Jumpdeck could not include these:\n\n%s\n", strings.Join(skipped, "\n"))
 		}
 	}
-	zw.Close()
-	return nil
+	return zw.Close()
 }
 
 // fsUpload pipes each multipart file straight into the remote file (see writeFile). A "dir" field creates a folder,
@@ -383,8 +513,14 @@ func (s *Server) fsUpload(w http.ResponseWriter, r *http.Request) error {
 	// skip=1: files that already exist are left alone and listed back.
 	skip := r.URL.Query().Get("skip") == "1"
 	skipped := []string{}
+	accepted := 0
+	// A multipart batch can fail after committing some files. Retry only the rest.
+	defer func() { w.Header().Set("X-Jumpdeck-Accepted", strconv.Itoa(accepted)) }()
 	var rel string
 	for {
+		if err := r.Context().Err(); err != nil {
+			return err
+		}
 		part, err := mr.NextPart()
 		if errors.Is(err, io.EOF) {
 			break
@@ -409,6 +545,7 @@ func (s *Server) fsUpload(w http.ResponseWriter, r *http.Request) error {
 			if err := sc.MkdirAll(p); err != nil {
 				return fmt.Errorf("create folder %s: %w", b, err)
 			}
+			accepted++
 			continue
 		}
 		if form != "file" {
@@ -425,12 +562,14 @@ func (s *Server) fsUpload(w http.ResponseWriter, r *http.Request) error {
 		if skip {
 			if _, err := sc.Lstat(p); err == nil {
 				skipped = append(skipped, name)
+				accepted++
 				continue
 			}
 		}
-		if err := writeFile(sc, p, part, ""); err != nil {
+		if err := writeFile(sc, p, ctxReader{r.Context(), part}, ""); err != nil {
 			return fmt.Errorf("upload %s: %w", name, err)
 		}
+		accepted++
 	}
 	writeJSON(w, 200, map[string]any{"skipped": skipped})
 	return nil
@@ -601,7 +740,7 @@ func (s *Server) fsUploadChunk(w http.ResponseWriter, r *http.Request) error {
 		_, err = f.ReadFromWithConcurrency(http.MaxBytesReader(w, r.Body, chunkMax), 0)
 	}
 	if err == nil && q.Get("final") == "1" {
-		err = finishWrite(sc, f, tmp, name, nil)
+		err = finishWrite(sc, f, tmp, name, r.Context().Err())
 	} else if cerr := f.Close(); err == nil {
 		err = cerr // a failed piece keeps the temp file for its retry
 	}
@@ -784,6 +923,8 @@ func (s *Server) fsPaste(w http.ResponseWriter, r *http.Request) error {
 		FromRoot bool     `json:"fromRoot"`
 		Paths    []string `json:"paths"`
 		Move     bool     `json:"move"`
+		Retry    bool     `json:"retry"`
+		Target   string   `json:"target"`
 	}
 	if err := readJSON(r, &b); err != nil {
 		return err
@@ -808,6 +949,9 @@ func (s *Server) fsPaste(w http.ResponseWriter, r *http.Request) error {
 		if !same {
 			var release2 func()
 			if src, release2, err = s.sftpAs(ctx, b.From, b.FromRoot); err != nil {
+				if errors.Is(err, sshpool.ErrSudoPassword) {
+					return nil, errf(403, "sudo-password:%d", b.From)
+				}
 				return nil, err
 			}
 			defer release2()
@@ -817,7 +961,10 @@ func (s *Server) fsPaste(w http.ResponseWriter, r *http.Request) error {
 			return nil, err
 		}
 		verb := map[bool]string{false: "Copying", true: "Moving"}[b.Move]
-		for _, q := range b.Paths {
+		for i, q := range b.Paths {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			p, err := requirePath(src, q)
 			if err != nil {
 				return nil, err
@@ -825,47 +972,94 @@ func (s *Server) fsPaste(w http.ResponseWriter, r *http.Request) error {
 			name := path.Base(p)
 			target := path.Join(dir, name)
 			if same && b.Move && target == p {
+				progress.Step(ctx, "done")
 				continue
 			}
 			if b.From == to && strings.HasPrefix(dir+"/", p+"/") {
 				return nil, errf(400, "can't put %s inside itself", name)
 			}
+			// If the response was lost after publishing a copy, never invent another name on retry.
+			retry := i == 0 && b.Retry
+			if retry && !b.Move && b.Target != "" {
+				if path.Base(b.Target) != b.Target || b.Target == "." || b.Target == ".." {
+					return nil, errf(400, "bad copy target")
+				}
+				target = path.Join(dir, b.Target)
+			}
 			if _, err := dst.Lstat(target); err == nil {
+				if retry {
+					return nil, errf(409, "%s already exists. Check both folders before retrying; nothing was overwritten.", target)
+				}
 				if b.Move {
 					return nil, errf(409, "%s already exists in %s", name, dir)
 				}
 				target = freeName(dst, target)
+			} else if !errors.Is(err, fs.ErrNotExist) {
+				return nil, err
 			}
+			progress.Step(ctx, "target:%s", path.Base(target))
 			progress.Step(ctx, "%s %s", verb, name)
-			switch {
-			case same && b.Move:
-				if err := dst.Rename(p, target); err != nil {
-					// SFTP can't rename across filesystems; mv can.
-					if merr := s.run(ctx, to, root, "mv -- "+term.ShellQuote(p)+" "+term.ShellQuote(target)); merr != nil {
-						return nil, merr
-					}
-					if _, serr := dst.Lstat(p); serr == nil {
-						return nil, err
-					}
-				}
-			case same:
-				cerr := s.run(ctx, to, root, "cp -a -- "+term.ShellQuote(p)+" "+term.ShellQuote(target))
-				if _, serr := dst.Lstat(target); serr != nil {
-					// no shell on the host: the slow way
-					if err := copyTree(ctx, src, dst, p, target, false); err != nil {
-						return nil, cmp.Or(cerr, err)
-					}
-				} else if cerr != nil {
-					return nil, cerr
-				}
-			default:
-				if err := copyTree(ctx, src, dst, p, target, b.Move); err != nil {
-					return nil, err
-				}
+			if err := s.pasteItem(ctx, src, dst, to, root, p, target, same, b.Move); err != nil {
+				return nil, err
 			}
+			progress.Step(ctx, "done")
 		}
 		return nil, nil
 	})
+}
+
+func (s *Server) pasteItem(ctx context.Context, src, dst *sftp.Client, to int64, root bool, p, target string, same, move bool) error {
+	if same && move {
+		if err := dst.Rename(p, target); err != nil {
+			// SFTP can't rename across filesystems; mv can.
+			if merr := s.run(ctx, to, root, "mv -- "+term.ShellQuote(p)+" "+term.ShellQuote(target)); merr != nil {
+				return merr
+			}
+			if _, serr := dst.Lstat(p); serr == nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	// Stage the whole item, not just individual files. A cancelled tree can then be retried
+	// without merging into an incomplete destination or deleting anything at the source.
+	tmp := path.Join(path.Dir(target), ".jd-copy-"+rand.Text())
+	defer func() {
+		if tmp != "" {
+			if err := dst.RemoveAll(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				slog.Warn("cleaning up partial copy", "path", tmp, "err", err)
+			}
+		}
+	}()
+	publish := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := dst.Rename(tmp, target); err != nil {
+			return err
+		}
+		tmp = ""
+		return nil
+	}
+	if same {
+		cerr := s.run(ctx, to, root, "cp -a -- "+term.ShellQuote(p)+" "+term.ShellQuote(tmp))
+		if _, serr := dst.Lstat(tmp); serr == nil {
+			if cerr != nil {
+				return cerr
+			}
+			return publish()
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// No shell on the host: the slow way.
+		if err := copyTree(ctx, src, dst, p, tmp, false, publish); err != nil {
+			return cmp.Or(cerr, err)
+		}
+		return nil
+	}
+	return copyTree(ctx, src, dst, p, tmp, move, publish)
 }
 
 // ctxReader stops a long copy once ctx is done.
@@ -901,7 +1095,7 @@ func freeName(sc *sftp.Client, p string) string {
 }
 
 // copyTree copies between SFTP clients. A move removes only copied entries, after the whole copy succeeds.
-func copyTree(ctx context.Context, src, dst *sftp.Client, from, to string, move bool) error {
+func copyTree(ctx context.Context, src, dst *sftp.Client, from, to string, move bool, publish func() error) error {
 	type original struct {
 		path string
 		info fs.FileInfo
@@ -970,6 +1164,9 @@ func copyTree(ctx context.Context, src, dst *sftp.Client, from, to string, move 
 		if err := dst.Chmod(dirs[i].path, dirs[i].mode); err != nil {
 			return err
 		}
+	}
+	if err := publish(); err != nil {
+		return err
 	}
 	// Children first. Never remove recursively: another process may have added files during the copy.
 	for i := len(copied) - 1; i >= 0; i-- {

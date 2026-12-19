@@ -159,7 +159,9 @@ tr:hover .row-actions, tr:focus-within .row-actions, .row-actions.always { opaci
 .spark polyline { fill: none; stroke: var(--accent); stroke-width: 1; vector-effect: non-scaling-stroke; }
 .detached { border-top: 1px solid var(--line); max-height: 30%; overflow-y: auto; }
 .ticon { display: inline-flex; flex: none; color: var(--muted); margin-right: 6px; }
-.side-buttons { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 8px; border-top: 1px solid var(--line); }
+.side-buttons { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; padding: 8px; border-top: 1px solid var(--line); }
+.side-buttons button { white-space: normal; }
+.side-buttons .error { color: var(--bad); }
 .side-buttons .install { grid-column: 1 / -1; }
 .persist { display: inline-flex; flex: none; color: var(--accent); }
 

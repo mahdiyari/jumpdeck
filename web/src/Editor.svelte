@@ -13,6 +13,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import { prefs, uiDark, ask, askOk, fail, handleError, ApiError, touched, dirOf } from './state.svelte'
+  import { downloadFiles } from './transfers.svelte'
   import { dirty, type Pane } from './workspace.svelte'
   import Icon from './Icon.svelte'
   import type { EditorView, ViewUpdate } from '@codemirror/view'
@@ -23,7 +24,6 @@
   const q = `?path=${encodeURIComponent(pane.path!)}`
   const fsBase = `/api/hosts/${pane.hostId}/${pane.sudo ? 'rootfs' : 'fs'}`
   const url = `${fsBase}/file`
-  const download = `${fsBase}/download${q}`
 
   let host: HTMLDivElement
   let view = $state.raw<EditorView>()
@@ -266,7 +266,9 @@
     <div class="pad" role="alert">
       <p class="error">Can't open {pane.path}: {err.msg}</p>
       <p>
-        {#if err.status === 413 || err.status === 415}<a href={download} download>Download it</a>{/if}
+        {#if err.status === 413 || err.status === 415}
+          <button class="link" onclick={() => downloadFiles(pane.key, pane.hostId, !!pane.sudo, [pane.path!], false)}>Download it</button>
+        {/if}
         <button class="link" onclick={load}>Try again</button>
       </p>
     </div>

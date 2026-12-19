@@ -24,6 +24,13 @@ Without Docker: `cd web && npm ci && npm run build && cd .. && go generate ./int
 
 ssh-agent auth uses `SSH_AUTH_SOCK` (mount the socket into the container to use it there).
 
+## Managing hosts and transfers
+
+- **Import SSH** reads a local `~/.ssh/config` or pasted text. Review concrete aliases, wildcard defaults, users, ports and jump hosts before importing. Existing names are skipped. Choose the SSH agent or a saved credential; `IdentityFile` is a hint, not a key upload. Include files and Match rules aren't evaluated. Use a single alias for `ProxyJump`; replace unsupported proxy commands with explicit jump hosts.
+- **Test connection** in Add or Edit checks the proposed SSH login, including each jump, without saving the host or starting a shell. Verify new fingerprints before trusting them. Trust decisions are saved separately.
+- Search by name, address, port, user, group or tag. Star a host to pin it above the groups across browsers.
+- **Transfers** tracks uploads, downloads and copies or moves across workspaces in this window. You can close the originating pane. Keep the page open to finish, cancel or retry transfers; reloading or logging out clears the list. Check both folders if a move was interrupted after its destination appeared.
+
 ## Tunnels with Docker Compose
 
 **Local (L)** and **SOCKS (D)** listen where Jumpdeck runs, not in your browser. With the default bridge network, a listener bound to `127.0.0.1` is reachable only inside the container. “Listening” means the socket is open, not that Docker published it or the destination is reachable.
