@@ -81,11 +81,6 @@ func (m *Manager) installAgent(ctx context.Context, client *ssh.Client, hostID i
 		}
 		return nil
 	}
-	sc, release, err := m.pool.SFTP(ctx, hostID)
-	if err != nil {
-		return err
-	}
-	defer release()
 	f, err := agents.Open(name)
 	if err != nil {
 		return err
@@ -96,10 +91,10 @@ func (m *Manager) installAgent(ctx context.Context, client *ssh.Client, hostID i
 		return err
 	}
 	progress.Step(ctx, "Installing the Jumpdeck agent in ~/.jumpdeck (%.1f MB, first time and after Jumpdeck updates)", float64(st.Size())/1e6)
-	if err := upload(sc, dir+"/jumpdeck-agent", f, 0o755); err != nil {
+	if err := put(client, dir+"/jumpdeck-agent", f, 0o755); err != nil {
 		return err
 	}
-	if err := upload(sc, dir+"/jumpdeck-agent.sum", strings.NewReader(sum), 0o600); err != nil {
+	if err := put(client, dir+"/jumpdeck-agent.sum", strings.NewReader(sum), 0o600); err != nil {
 		return err
 	}
 	progress.Step(ctx, "Checking that the agent runs")

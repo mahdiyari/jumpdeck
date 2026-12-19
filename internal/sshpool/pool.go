@@ -119,6 +119,9 @@ func (p *Pool) Terminal(ctx context.Context, hostID int64) (*ssh.Client, func(),
 	return c.client, release, nil
 }
 
+// errNoSFTP: the host's SSH server has no SFTP server to start.
+var errNoSFTP = errors.New("the host has no SFTP server, which Files needs. On OpenWrt: opkg update && opkg install openssh-sftp-server (25.12 and later: apk add openssh-sftp-server)")
+
 // SFTP returns the host's shared SFTP client.
 func (p *Pool) SFTP(ctx context.Context, hostID int64) (*sftp.Client, func(), error) {
 	c, release, err := p.get(ctx, hostID, false)
@@ -130,8 +133,17 @@ func (p *Pool) SFTP(ctx context.Context, hostID int64) (*sftp.Client, func(), er
 	if c.sftp == nil {
 		c.sftp, err = sftp.NewClient(c.client, sftp.UseConcurrentWrites(true))
 		if err != nil {
+			// The connection still opens sessions, so it was SFTP that would not start (Dropbear without sftp-server
+			// refuses the subsystem or closes it at once).
+			if ss, serr := c.client.NewSession(); serr == nil {
+				ss.Close()
+				slog.Info("no sftp server", "host", hostID, "err", err)
+				err = errNoSFTP
+			} else {
+				err = fmt.Errorf("sftp: %w", err)
+			}
 			release()
-			return nil, nil, fmt.Errorf("sftp: %w", err)
+			return nil, nil, err
 		}
 	}
 	return c.sftp, release, nil

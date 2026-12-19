@@ -17,7 +17,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 
 	"github.com/mahdiyari/jumpdeck/internal/progress"
@@ -132,15 +131,7 @@ func (m *Manager) prepare(ctx context.Context, client *ssh.Client, hostID int64,
 	stamp := shellSum + ":" + term
 	if f[6] != stamp {
 		progress.Step(ctx, "Installing shell integration")
-		sc, release, err := m.pool.SFTP(ctx, hostID)
-		if err != nil {
-			return remote{}, err
-		}
-		defer release()
-		if err := sc.MkdirAll(dir + "/zsh"); err != nil {
-			return remote{}, err
-		}
-		if err := sc.Chmod(dir, 0o700); err != nil {
+		if _, err := output(client, "sh -c "+ShellQuote("mkdir -p "+ShellQuote(dir+"/zsh")+" && chmod 700 "+ShellQuote(dir))); err != nil {
 			return remote{}, err
 		}
 		for _, file := range integration {
@@ -148,11 +139,11 @@ func (m *Manager) prepare(ctx context.Context, client *ssh.Client, hostID int64,
 			if file.name == "tmux.conf" {
 				src = io.MultiReader(src, strings.NewReader("set -gq default-terminal "+term+"\n"))
 			}
-			if err := upload(sc, dir+"/"+file.name, src, 0o644); err != nil {
+			if err := put(client, dir+"/"+file.name, src, 0o644); err != nil {
 				return remote{}, err
 			}
 		}
-		if err := upload(sc, dir+"/shell.sum", strings.NewReader(stamp), 0o600); err != nil {
+		if err := put(client, dir+"/shell.sum", strings.NewReader(stamp), 0o600); err != nil {
 			return remote{}, err
 		}
 	}
@@ -174,28 +165,25 @@ func (m *Manager) prepare(ctx context.Context, client *ssh.Client, hostID int64,
 	return r, nil
 }
 
-// upload replaces name atomically, so a shell starting concurrently never reads half a file
-// and a running agent keeps its old binary.
-func upload(sc *sftp.Client, name string, r io.Reader, mode os.FileMode) error {
-	tmp := name + ".tmp-" + newID()[:8]
-	f, err := sc.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+// put replaces name atomically, so a shell starting concurrently never reads half a file and a running agent
+// keeps its old binary. A plain command, not SFTP: Dropbear (OpenWrt) usually has no SFTP server.
+func put(client *ssh.Client, name string, r io.Reader, mode os.FileMode) error {
+	ss, err := client.NewSession()
 	if err != nil {
 		return err
 	}
-	_, err = io.Copy(f, r)
-	if err == nil {
-		err = f.Chmod(mode)
+	defer ss.Close()
+	var stderr bytes.Buffer
+	ss.Stdin, ss.Stderr = r, &stderr
+	tmp := ShellQuote(name + ".tmp-" + newID()[:8])
+	script := fmt.Sprintf("umask 077 && cat > %[1]s && chmod %[2]o %[1]s && mv -f %[1]s %[3]s || { rm -f %[1]s; exit 1; }", tmp, mode, ShellQuote(name))
+	if err := ss.Run("sh -c " + ShellQuote(script)); err != nil {
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return fmt.Errorf("%s: %w", msg, err)
+		}
+		return err
 	}
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err == nil {
-		err = sc.PosixRename(tmp, name)
-	}
-	if err != nil {
-		sc.Remove(tmp)
-	}
-	return err
+	return nil
 }
 
 // output runs cmd on its own channel. *ssh.ExitError means it ran and failed.
