@@ -162,7 +162,8 @@ $effect.root(() => {
 })
 
 export const ui = $state({
-  view: 'boot' as 'boot' | 'setup' | 'login' | 'main' | 'reauth',
+  view: 'boot' as 'boot' | 'setup' | 'login' | 'main' | 'reauth' | 'restored',
+  keyMismatch: false,
   totp: false,
   hosts: [] as Host[],
   metrics: {} as Record<string, HostMetrics>,

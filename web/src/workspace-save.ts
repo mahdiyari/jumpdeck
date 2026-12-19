@@ -123,6 +123,12 @@ export function workspaceSave(workspaces: typeof ws) {
       migrating = !result.state.spaces
       return result.state
     },
+    async flush() {
+      clearTimeout(timer)
+      latest = JSON.stringify(workspaces)
+      await save()
+      if (!version || latest !== saved || unconfirmed) throw new Error('Resolve workspace saving errors before backing up.')
+    },
     ready(pruned: boolean) {
       const body = JSON.stringify(workspaces)
       saved = pruned || (migrating && workspaces.spaces.length) ? '' : body

@@ -234,6 +234,11 @@ func (s *Server) checkPassword(pw string) ([]byte, store.User, error) {
 }
 
 func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) error {
+	// The password used to encrypt a snapshot must also unlock the vault stored in it.
+	if !s.backupMu.TryLock() {
+		return errf(409, "a backup or restore is already in progress")
+	}
+	defer s.backupMu.Unlock()
 	var b struct{ Old, New string }
 	if err := readJSON(r, &b); err != nil {
 		return err

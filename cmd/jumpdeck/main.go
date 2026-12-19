@@ -39,7 +39,11 @@ func main() {
 
 func run() error {
 	addr := env("JUMPDECK_ADDR", "127.0.0.1:8080")
-	cfg := web.Config{KeyFile: os.Getenv("JUMPDECK_KEY_FILE")}
+	cfg := web.Config{
+		DataDir: env("JUMPDECK_DATA", "./data"),
+		KeyFile: os.Getenv("JUMPDECK_KEY_FILE"),
+		Restart: make(chan struct{}),
+	}
 	if c := os.Getenv("JUMPDECK_TRUSTED_PROXY"); c != "" {
 		_, n, err := net.ParseCIDR(c)
 		if err != nil {
@@ -53,7 +57,7 @@ func run() error {
 	}
 	cfg.SPA = dist
 
-	st, err := store.Open(env("JUMPDECK_DATA", "./data"))
+	st, err := store.Open(cfg.DataDir)
 	if err != nil {
 		return err
 	}
@@ -81,15 +85,27 @@ func run() error {
 	errc := make(chan error, 1)
 	go func() { errc <- hs.ListenAndServe() }()
 	slog.Info("jumpdeck listening", "addr", addr)
+	var restart bool
 	select {
 	case err := <-errc:
 		return err
 	case <-ctx.Done():
+	case <-cfg.Restart:
+		restart = true
+		stop()
 	}
 	sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := hs.Shutdown(sctx); err != nil && !errors.Is(err, context.DeadlineExceeded) {
 		return err
+	}
+	if restart {
+		// A restore replaces every host and the vault. No old worker, SSH connection or login may survive.
+		exe, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		return syscall.Exec(exe, os.Args, os.Environ())
 	}
 	return nil
 }

@@ -6,6 +6,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import Modal from './Modal.svelte'
+  import Backup from './Backup.svelte'
   import { ui, api, askOk, fail, toast, prefs, defaultPrefs, themes, termTheme, type Credential, type TermPrefs } from './state.svelte'
   import { chime, copyText, fontStack } from './util'
   import { actions, hint, rebind, shortcutGroups, type Action } from './term/shortcuts'
@@ -24,8 +25,10 @@
     { id: 'security', label: 'Security', icon: 'shield' },
     { id: 'credentials', label: 'Credentials', icon: 'key-round' },
     { id: 'known', label: 'Known hosts', icon: 'fingerprint' },
+    { id: 'backup', label: 'Backup & restore', icon: 'download' },
   ]
   let section = $state(lastSection)
+  let backupBusy = $state(false)
   $effect(() => void (lastSection = section))
 
   let totp = $state(ui.totp)
@@ -196,11 +199,11 @@
   <input type="checkbox" role="switch" class="switch" aria-label={label} {checked} onchange={(e) => set(e.currentTarget.checked)} />
 {/snippet}
 
-<Modal title="Settings" {onclose} full>
+<Modal title="Settings" {onclose} full locked={backupBusy}>
   <div class="settings">
     <nav aria-label="Settings sections">
       {#each sections as s (s.id)}
-        <button class:on={section === s.id} aria-current={section === s.id ? 'page' : undefined} onclick={() => (section = s.id)}>
+        <button class:on={section === s.id} disabled={backupBusy} aria-current={section === s.id ? 'page' : undefined} onclick={() => (section = s.id)}>
           <Icon name={s.icon} />{s.label}
         </button>
       {/each}
@@ -530,6 +533,13 @@
             </div>
           {/if}
         </div>
+      {:else if section === 'backup'}
+        <div class="head">
+          <h3>Backup & restore</h3>
+          <p class="muted">Includes login and two-factor settings, hosts, credentials, trusted keys, tunnels, metrics, saved workspaces and persistent session references.</p>
+        </div>
+        <Backup bind:busy={backupBusy} />
+        <p class="muted">Excludes browser preferences, unsaved edits, remote files, shell processes and the optional unattended unlock key.</p>
       {:else if section === 'credentials'}
         <div class="head with-action">
           <div><h3>Credentials</h3><p class="muted">Private keys and passwords hosts log in with. Stored encrypted.</p></div>

@@ -27,6 +27,8 @@ import (
 )
 
 type Config struct {
+	DataDir      string
+	Restart      chan struct{}
 	KeyFile      string
 	TrustedProxy *net.IPNet
 	SPA          fs.FS
@@ -50,6 +52,7 @@ type Server struct {
 	edits       sync.Map           // host and path currently being saved
 	downloads   sync.Map           // live browser downloads, keyed by one-use ticket
 	hostMu      sync.Mutex         // serialize jump-chain validation and host saves
+	backupMu    sync.Mutex         // only one snapshot or restore in memory at a time
 }
 
 func New(cfg Config, st *store.Store, v *vault.Vault, pool *sshpool.Pool, terms *term.Manager,
@@ -71,6 +74,8 @@ func (s *Server) Handler() http.Handler {
 	authed("POST /api/auth/totp/setup", s.totpSetup)
 	authed("POST /api/auth/totp/enable", s.totpEnable)
 	authed("POST /api/auth/totp/disable", s.totpDisable)
+	authed("POST /api/backup", s.backup)
+	authed("POST /api/restore", s.restore)
 
 	authed("GET /api/credentials", s.listCredentials)
 	authed("POST /api/credentials", s.saveCredential)

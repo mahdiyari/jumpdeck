@@ -354,6 +354,7 @@ export function openTemplate(t: Template) {
 // --- persistence ---
 
 const persistence = workspaceSave(ws)
+export const flushWorkspace = persistence.flush
 
 // Before workspaces, this browser kept {tabs, layout, focus, zoom} (or older {tabs, active, right}) in localStorage.
 function fromLocal() {

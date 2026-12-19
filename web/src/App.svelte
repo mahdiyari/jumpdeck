@@ -23,6 +23,15 @@
 
 {#if ui.view === 'main' || ui.view === 'reauth'}
   <Workspace />
+{:else if ui.view === 'restored'}
+  <div class="center">
+    <div class="card">
+      <h1>Backup restored</h1>
+      <p>Jumpdeck is restarting. Use the password and authenticator from the time of the backup.</p>
+      {#if ui.keyMismatch}<p class="warning">The unattended unlock key belongs to a different vault. Move it aside before logging in to generate a new key.</p>{/if}
+      <button class="primary" onclick={() => location.reload()}>Continue to login</button>
+    </div>
+  </div>
 {:else if ui.view !== 'boot'}
   {#key ui.view}<Login />{/key}
 {:else if bootError}

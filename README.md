@@ -47,6 +47,14 @@ The first port is on the Docker host, the second is inside Jumpdeck. Keep the ho
 
 ## Backup and restore
 
+**In the app:** Settings → Backup & restore → Download backup. Enter your login password to download an encrypted `.jumpdeck` file. It includes hosts, credentials, trusted keys, tunnels, login and two-factor settings, persistent session references, saved workspaces and metrics. Keep the password and authenticator from the time of the backup. Browser preferences, unsaved edits, remote files, running processes and unattended unlock keys are not included.
+
+To recover, use the same Jumpdeck version. On a fresh installation, set a temporary password first. Save open editors, finish transfers, close other Jumpdeck tabs and back up the current installation. Choose **Restore**, select a trusted `.jumpdeck` file and enter both passwords. Confirming replaces all server data and restarts Jumpdeck, ending plain shells and signing everyone out. Log in with the restored credentials. If the unattended key belongs to another vault, move it aside before logging in to recreate it.
+
+Browser backups support up to 128 MiB encrypted and 1 GiB unpacked. Allow the backup size plus multipart overhead on `/api/restore` at your reverse proxy. For larger installations or recovery without the UI use the separate procedures below. Their archives are not `.jumpdeck` files.
+
+### Offline and SQLite backups
+
 Don't copy `jumpdeck.db` alone while Jumpdeck runs. Recent changes can still be in `jumpdeck.db-wal`. Keep backups private and keep the login password and authenticator from the time of the backup. Store any unattended unlock key separately. Backups don't include remote files or running shells.
 
 **Docker Compose**, from the repository root. This stops Jumpdeck briefly, ending plain shells. The archive includes the database and any remaining write-ahead log, not `/data/key`.
