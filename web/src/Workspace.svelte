@@ -7,7 +7,7 @@
   import { forgetWindow } from './term/history'
   import Modal from './Modal.svelte'
   import { install, promptInstall } from './install.svelte'
-  import { viewport } from './viewport.svelte'
+  import { poll, viewport } from './viewport.svelte'
   import WorkspaceSwitcher from './mobile/WorkspaceSwitcher.svelte'
   import { leaves, rects, resize, equalize, equalizeAll, neighbor, nudge, swap, presets, presetNames, type Divider, type Dir, type Rect } from './layout'
   import {
@@ -63,7 +63,7 @@
 
   async function refresh() {
     if (loading || ui.view !== 'main') return
-    loading = !initialized
+    loading = true
     loadError = ''
     try {
       const [h, m, s] = await Promise.all([
@@ -89,9 +89,7 @@
 
   $effect(() => {
     if (ui.view !== 'main') return
-    untrack(refresh)
-    const iv = setInterval(refresh, 10000)
-    return () => clearInterval(iv)
+    return untrack(() => poll(refresh, 10000))
   })
 
   onMount(() => () => {
@@ -113,6 +111,21 @@
     layout.leaves.some((r) => r.w * paneWidth < 340 || r.h * paneHeight < 240)))
   const geo = $derived(space && (space.zoom || narrow) ? rects({ tab: space.focus }) : layout)
   const multi = $derived(geo.leaves.length > 1)
+  // Handhelds keep a few recent viewers warm. Writers and newly created sessions stay mounted;
+  // a plain shell also needs an attachment to keep its 30-minute expiry from starting.
+  let warm = $state.raw<string[]>([])
+  const plain = $derived(new Set(ui.sessions.filter((s) => s.kind === 'plain').map((s) => s.id)))
+  $effect(() => {
+    if (!viewport.handheld) return
+    const visible = geo.leaves.map((l) => l.tab).filter((k) => paneOf(k)?.type === 'term')
+    if (visible.length) warm = [...visible, ...untrack(() => warm).filter((k) => !visible.includes(k))].slice(0, 4)
+  })
+
+  function mountTerminal(p: Pane, visible: boolean) {
+    if (!viewport.handheld || visible || !p.sessionId || plain.has(p.sessionId) || warm.includes(p.key)) return true
+    const st = termStatus[p.key]
+    return st && (!st.viewOnly || st.keep)
+  }
   const candidates = $derived(geo.leaves.map((l) => paneOf(l.tab)!).filter((p) => p.type === 'term'))
   const available = $derived(candidates.filter((p) => termStatus[p.key]?.ready).map((p) => p.key))
   const broadcasting = $derived(targets.length > 1 && targets.every((k) => available.includes(k)))
@@ -713,7 +726,9 @@
 
 {#snippet connection(p: Pane)}
   {@const st = termStatus[p.key]}
-  {#if p.type === 'term' && st}
+  {#if p.type === 'term' && !st}
+    <span class="kind">Not loaded</span>
+  {:else if p.type === 'term' && st}
     {@const fallback = st.kind === 'plain' && ui.hosts.find((h) => h.id === p.hostId)?.persist !== 'off'}
     {@const note = ui.sessions.find((s) => s.id === p.sessionId)?.note}
     <span class="kind" class:warn={fallback || !st.ready}
@@ -1010,7 +1025,7 @@
     <div class="panes" bind:this={panesEl} bind:clientWidth={paneWidth} bind:clientHeight={paneHeight}>
       {#each ws.panes as p, i (p.key)}
         {@const r = geo.leaves.find((l) => l.tab === p.key)}
-        <!-- Every pane stays mounted and is only positioned, so moving panes around never reconnects a terminal. -->
+        <!-- Keep pane identity across layout changes, including when a viewer is deferred. -->
         <div
           class="pane"
           class:on={!!r}
@@ -1050,7 +1065,9 @@
             </div>
           {/if}
           {#if p.type === 'term'}
-            <Terminal bind:pane={ws.panes[i]} visible={!!r} focused={p.key === focus} peers={broadcasting && targets.includes(p.key) ? targets : null} onpanes={() => (sheet = 'spaces')} />
+            {#if mountTerminal(p, !!r)}
+              <Terminal bind:pane={ws.panes[i]} visible={!!r} focused={p.key === focus} peers={broadcasting && targets.includes(p.key) ? targets : null} onpanes={() => (sheet = 'spaces')} />
+            {/if}
           {:else if p.type === 'files'}
             <Files bind:pane={ws.panes[i]} visible={!!r} onterminal={(cwd) => splitPane(p.key, undefined, 'term', { cwd })} />
           {:else if p.type === 'stats'}

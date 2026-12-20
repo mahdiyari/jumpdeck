@@ -1,5 +1,7 @@
 <script lang="ts">
+  import { tick } from 'svelte'
   import { ui, api, ApiError } from './state.svelte'
+  import { viewport } from './viewport.svelte'
 
   const setup = ui.view === 'setup'
   let password = $state('')
@@ -8,9 +10,11 @@
   let err = $state('')
   let busy = $state(false)
   let needTotp = $state(ui.totp)
+  let codeField = $state<HTMLInputElement>()!
 
   async function submit(e: SubmitEvent) {
     e.preventDefault()
+    if (busy) return
     err = ''
     if (setup && password !== confirm) return (err = 'Passwords do not match')
     busy = true
@@ -19,8 +23,13 @@
       else await api('POST', '/api/auth/login', needTotp && code ? { password, totp: code } : { password })
       ui.view = 'main'
     } catch (e) {
-      if (e instanceof ApiError && e.data.totp) needTotp = true
       err = e instanceof ApiError && e.status === 429 ? 'Too many attempts. Wait a minute and try again.' : (e as Error).message
+      if (e instanceof ApiError && e.data.totp) {
+        needTotp = true
+        await tick()
+        codeField.focus()
+        codeField.select()
+      }
     } finally {
       busy = false
     }
@@ -28,22 +37,25 @@
 </script>
 
 <div class="center">
-  <form class="card" onsubmit={submit}>
+  <form class="card" method="post" onsubmit={submit} aria-busy={busy}>
     <h1>Jumpdeck</h1>
+    <!-- The vault has one account; give password managers a stable name across setup and login. -->
+    <input hidden name="username" autocomplete="username" value="Jumpdeck" />
     {#if setup}<p class="muted">First run: choose the password that protects this workspace. To recover an installation, set a temporary password here, then open Settings → Backup & restore.</p>{/if}
     {#if ui.view === 'reauth'}<p class="muted">Session expired. Log in to continue. Unsaved edits are still open; save them after logging in.</p>{/if}
     <label>
       Password
       <!-- svelte-ignore a11y_autofocus -->
-      <input type="password" bind:value={password} required minlength={setup ? 8 : undefined} autocomplete={setup ? 'new-password' : 'current-password'} autofocus />
+      <input type="password" name="password" bind:value={password} required minlength={setup ? 8 : undefined}
+        autocomplete={setup ? 'new-password' : 'current-password'} enterkeyhint={setup || needTotp ? 'next' : 'go'} autofocus={!viewport.handheld} />
     </label>
     {#if setup}
-      <label>Confirm password <input type="password" bind:value={confirm} required autocomplete="new-password" /></label>
+      <label>Confirm password <input type="password" name="confirm-password" bind:value={confirm} required autocomplete="new-password" enterkeyhint="go" /></label>
     {/if}
     {#if needTotp && !setup}
       <label>
         Authenticator code
-        <input bind:value={code} inputmode="numeric" autocomplete="one-time-code" pattern={'[0-9]{6}'} maxlength="6" required />
+        <input name="totp" bind:this={codeField} bind:value={code} inputmode="numeric" autocomplete="one-time-code" enterkeyhint="go" pattern={'[0-9]{6}'} maxlength="6" required />
       </label>
     {/if}
     {#if err}<p class="error" role="alert">{err}</p>{/if}

@@ -3,6 +3,7 @@
   import uPlot from 'uplot'
   import 'uplot/dist/uPlot.min.css'
   import { applied } from './state.svelte'
+  import { viewport } from './viewport.svelte'
 
   // fill: 'heat' shades by level, green to red over the value range (for percentages); 'fade' fades the line's color out.
   type Series = { label: string; stroke: string; fill?: 'heat' | 'fade' }
@@ -34,9 +35,55 @@
     return Math.ceil(w + (a.ticks?.size ?? 10) + (a.gap ?? 5) + 4)
   }
 
+  // Use the plot area as a slider. Keep vertical panning native so a stack of charts can still scroll.
+  function inspect(p: uPlot) {
+    const area = p.over
+    area.tabIndex = 0
+    area.setAttribute('role', 'slider')
+    area.setAttribute('aria-label', `Inspect ${series.map((s) => s.label).join(', ')}`)
+    area.setAttribute('aria-valuemin', '0')
+    const live = () => p.setCursor({ left: -10, top: -10 })
+    const show = (i: number) => p.setCursor({ left: p.valToPos(p.data[0][i], 'x'), top: area.clientHeight / 2 })
+    const scrub = (e: PointerEvent) => {
+      if (e.pointerType === 'mouse' || !e.isPrimary || !e.buttons) return
+      if (e.type === 'pointerdown') {
+        e.preventDefault()
+        area.focus({ preventScroll: true })
+      }
+      show(p.posToIdx(e.clientX - area.getBoundingClientRect().left))
+    }
+    area.onpointerdown = area.onpointermove = scrub
+    area.onpointercancel = area.onblur = live
+    area.onkeydown = (e) => {
+      const last = p.data[0].length - 1
+      const i = p.cursor.idx ?? last
+      switch (e.key) {
+        case 'ArrowRight': case 'ArrowUp': show(Math.min(last, i + 1)); break
+        case 'ArrowLeft': case 'ArrowDown': show(Math.max(0, i - 1)); break
+        case 'Home': show(0); break
+        case 'End': case 'Escape': live(); break
+        default: return
+      }
+      e.preventDefault()
+    }
+  }
+
+  function describe(p: uPlot) {
+    const last = p.data[0].length - 1
+    const i = p.legend.idx ?? last
+    const values = series.map((s, j) => {
+      const v = p.data[j + 1][i]
+      return `${s.label}: ${v == null ? 'no data' : fmt(v)}`
+    })
+    p.over.setAttribute('aria-valuemax', String(last))
+    p.over.setAttribute('aria-valuenow', String(i))
+    p.over.setAttribute('aria-valuetext', `${dayTime.format(p.data[0][i] * 1000)}, ${values.join(', ')}`)
+  }
+
   // A canvas can't use CSS variables, so colors are resolved here and the chart is rebuilt when the theme changes.
   $effect(() => {
     void applied.theme
+    const mobile = viewport.mobile
     const css = getComputedStyle(document.documentElement)
     const color = (v: string) => v.replace(/var\((--[\w-]+)\)/, (_, n) => css.getPropertyValue(n).trim())
     const axis = {
@@ -66,6 +113,7 @@
         new uPlot(
           {
             width: el.clientWidth,
+            hooks: mobile ? { ready: [inspect], setLegend: [describe] } : {},
             height,
             cursor: { sync: { key: sync }, points: { stroke: plain, fill: plain } },
             legend: { markers: { stroke: plain, fill: plain } },
@@ -113,3 +161,8 @@
   {#if title}<figcaption>{title}</figcaption>{/if}
   <div bind:this={el}></div>
 </figure>
+
+<style>
+  .chart :global(.u-over[role=slider]) { touch-action: pan-y pinch-zoom; }
+  :global(:root:is([data-compact], [data-touch])) .chart :global(.u-legend th) { min-height: 44px; display: inline-flex; align-items: center; }
+</style>

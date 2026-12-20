@@ -12,19 +12,22 @@
 
 <script lang="ts">
   import { onMount } from 'svelte'
-  import { prefs, uiDark, ask, askOk, fail, handleError, ApiError, touched, dirOf } from './state.svelte'
+  import { prefs, uiDark, ask, askOk, fail, handleError, ApiError, touched, dirOf, hostName } from './state.svelte'
   import { downloadFiles } from './transfers.svelte'
-  import { dirty, type Pane } from './workspace.svelte'
+  import { dirty, ws, type Pane } from './workspace.svelte'
   import Icon from './Icon.svelte'
-  import { viewport } from './viewport.svelte'
+  import { viewport, watchBack } from './viewport.svelte'
   import type { EditorView, ViewUpdate } from '@codemirror/view'
   import type { Extension, Text, EditorState as State } from '@codemirror/state'
 
   let { pane = $bindable(), visible, focused }: { pane: Pane; visible: boolean; focused: boolean } = $props()
 
   const q = `?path=${encodeURIComponent(pane.path!)}`
-  const fsBase = `/api/hosts/${pane.hostId}/${pane.sudo ? 'rootfs' : 'fs'}`
-  const url = `${fsBase}/file`
+  const url = $derived(`/api/hosts/${pane.hostId}/${pane.sudo ? 'rootfs' : 'fs'}/file`)
+  const mobile = $derived(viewport.mobile)
+  // Relative paths resolve against the SFTP user's home, which may change under sudo.
+  const canElevate = $derived(mobile && !pane.sudo && pane.path!.startsWith('/') &&
+    !ws.panes.some((p) => p.type === 'edit' && p.hostId === pane.hostId && p.path === pane.path && p.sudo))
 
   let host: HTMLDivElement
   let view = $state.raw<EditorView>()
@@ -37,6 +40,11 @@
   let saving = $state(false)
   let changed = $state(false)
   let pos = $state('')
+  let editing = $state(false)
+  let searching = $state(false)
+  let wrap = $state(false)
+  let canUndo = $state(false)
+  let canRedo = $state(false)
   let gone = false
 
   // CodeMirror loads on first use (its own chunks), each language only for a file that needs it.
@@ -44,8 +52,8 @@
     const [
       { EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, highlightSpecialChars, drawSelection },
       { EditorState, Compartment },
-      { defaultKeymap, history, historyKeymap, indentWithTab },
-      { searchKeymap, highlightSelectionMatches },
+      { defaultKeymap, history, historyKeymap, indentWithTab, undo, redo, undoDepth, redoDepth },
+      { searchKeymap, highlightSelectionMatches, openSearchPanel, closeSearchPanel, searchPanelOpen },
       { syntaxHighlighting, HighlightStyle, indentOnInput, bracketMatching, LanguageDescription },
       { languages },
       { tags: t },
@@ -60,6 +68,9 @@
     ])
     const lang = new Compartment()
     const dark = new Compartment()
+    const mode = new Compartment()
+    const wrapping = new Compartment()
+    const access = (enabled: boolean) => enabled ? [] : [EditorState.readOnly.of(true), EditorView.editable.of(false)]
     let support: Extension = []
     LanguageDescription.matchFilename(languages, pane.path!.split('/').pop()!)
       ?.load()
@@ -112,6 +123,7 @@
       highlightSelectionMatches(),
       keymap.of([...defaultKeymap, ...historyKeymap, ...searchKeymap, indentWithTab]),
       theme,
+      EditorView.contentAttributes.of({ autocapitalize: 'off', autocorrect: 'off' }),
       EditorView.updateListener.of(onupdate),
     ]
     return {
@@ -120,11 +132,18 @@
         const sep = doc.includes('\r\n') ? '\r\n' : doc.includes('\r') ? '\n' : ''
         return EditorState.create({
           doc,
-          extensions: [exts, lang.of(support), dark.of(EditorView.darkTheme.of(uiDark())), sep ? EditorState.lineSeparator.of(sep) : []],
+          extensions: [
+            exts, lang.of(support), dark.of(EditorView.darkTheme.of(uiDark())), sep ? EditorState.lineSeparator.of(sep) : [],
+            mode.of(access(!mobile)), wrapping.of(wrap ? EditorView.lineWrapping : []),
+          ],
         })
       },
       view: (state: State) => new EditorView({ state, parent: host }),
       dark: (d: boolean) => dark.reconfigure(EditorView.darkTheme.of(d)),
+      editable: (enabled: boolean) => mode.reconfigure(access(enabled)),
+      wrapping: (enabled: boolean) => wrapping.reconfigure(enabled ? EditorView.lineWrapping : []),
+      center: (anchor: number) => EditorView.scrollIntoView(anchor, { y: 'center' }),
+      undo, redo, undoDepth, redoDepth, openSearchPanel, closeSearchPanel, searchPanelOpen,
     }
   }
 
@@ -136,12 +155,33 @@
 
   function onupdate(u: ViewUpdate) {
     const doc = u.state.doc
-    if (u.docChanged) setChanged(!(clean && doc.length === clean.length && doc.eq(clean)))
+    if (u.docChanged) {
+      setChanged(!(clean && doc.length === clean.length && doc.eq(clean)))
+      canUndo = !!cm!.undoDepth(u.state)
+      canRedo = !!cm!.redoDepth(u.state)
+    }
+    searching = cm!.searchPanelOpen(u.state)
     if (u.docChanged || u.selectionSet) {
       const h = u.state.selection.main.head
       const l = doc.lineAt(h)
       pos = `${l.number}:${h - l.from + 1}`
     }
+  }
+
+  function setEditing(on: boolean) {
+    if (!view || !cm) return
+    editing = on
+    cm.closeSearchPanel(view)
+    if (!on) view.contentDOM.blur()
+    const enabled = !mobile || on
+    if (view.state.readOnly === enabled) view.dispatch({ effects: cm.editable(enabled) })
+    if (on) view.focus() // Keep focus in the Edit tap for iOS.
+  }
+
+  function insert(text: string) {
+    if (!view || view.state.readOnly) return
+    view.dispatch({ ...view.state.replaceSelection(text), userEvent: 'input.type', scrollIntoView: true })
+    view.focus()
   }
 
   // Raw text both ways, so not api(); errors go through the same handling (login, host key prompt).
@@ -167,6 +207,7 @@
       mtime = version
       const state = c.state(text)
       clean = state.doc
+      editing = searching = canUndo = canRedo = false
       if (view) view.setState(state)
       else view = c.view(state)
       setChanged(false)
@@ -183,18 +224,27 @@
   }
 
   async function save(force = false) {
-    if (!view || saving || (!changed && !force)) return
+    if (!view || loading || err || saving || (!changed && !force)) return
     saving = true
     const doc = view.state.doc
     try {
       const res = await req('PUT', force ? q : `${q}&mtime=${encodeURIComponent(mtime)}`, (bom ? '\ufeff' : '') + view.state.sliceDoc())
       mtime = (await res.json()).mtime
       touched(pane.hostId, [dirOf(pane.path!)])
+      if (gone) return
       clean = doc
       setChanged(!view.state.doc.eq(doc)) // typing during the save stays unsaved
     } catch (e) {
+      if (gone) return
+      if (canElevate && e instanceof ApiError && e.status === 403 && e.data.error === 'permission denied') {
+        if (await askOk('Save as root?', `Permission denied for ${hostName(pane.hostId)}:${pane.path}. Use sudo for this editor?`, 'Save as root', true) && canElevate && !gone) {
+          pane.sudo = true
+          saving = false
+          await save() // Check the original version again, even after a failed forced save.
+        }
+        return
+      }
       if (!(e instanceof ApiError && e.status === 409 && e.data.error === 'changed')) return fail(e)
-      saving = false
       const r = await ask({
         title: 'File changed on the server',
         message: `${pane.path} was changed or removed since you opened it.`,
@@ -204,6 +254,8 @@
           { label: 'Overwrite', value: 'overwrite', danger: true },
         ],
       })
+      if (gone) return
+      saving = false
       if (r?.button === 'overwrite') await save(true)
       else if (r?.button === 'reload') load()
     } finally {
@@ -212,7 +264,7 @@
   }
 
   function onkeydown(e: KeyboardEvent) {
-    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.code === 'KeyS') {
+    if (!e.isComposing && (e.ctrlKey || e.metaKey) && !e.altKey && e.code === 'KeyS') {
       e.preventDefault()
       save()
     }
@@ -240,29 +292,53 @@
 
   $effect(() => {
     const target = targets[pane.key]
-    if (!target || !view || loading || err || !visible) return
+    if (!target || !view || !cm || loading || err || !visible) return
+    if (mobile) setEditing(false)
     const doc = view.state.doc
     const line = doc.line(Math.max(1, Math.min(target.line, doc.lines)))
     const anchor = Math.min(line.to, line.from + Math.max(0, target.column - 1))
-    view.dispatch({ selection: { anchor }, scrollIntoView: true })
+    view.dispatch({ selection: { anchor }, effects: cm.center(anchor) })
     delete targets[pane.key]
   })
 
-  // On a phone the keyboard waits for a tap into the text, so opening a file shows all of it first.
   $effect(() => {
-    if (focused && visible && view && !(viewport.handheld && viewport.input === 'touch')) requestAnimationFrame(() => view?.focus())
+    if (!view) return
+    if (mobile) {
+      if (!visible || !focused || (!editing && !view.state.readOnly)) setEditing(false)
+    } else {
+      if (view.state.readOnly || editing) setEditing(false)
+      if (focused && visible) {
+        const frame = requestAnimationFrame(() => view?.focus())
+        return () => cancelAnimationFrame(frame)
+      }
+    }
+  })
+
+  $effect(() => {
+    if (mobile && visible && focused && view && searching) return watchBack(() => cm?.closeSearchPanel(view!))
+  })
+
+  $effect(() => {
+    if (!mobile || !visible || !editing || !view) return
+    void viewport.height
+    void viewport.width
+    if (view.hasFocus) view.dispatch({ scrollIntoView: true })
   })
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-<div class="editor" {onkeydown}>
+<div class="editor" class:mobile {onkeydown}>
   <div class="toolbar">
     {#if pane.sudo}<span class="root-badge" title="Editing as root, through sudo">root</span>{/if}
-    <span class="path" title={pane.path}>{pane.path}</span>
+    <span class="path" title={pane.path}>{#if mobile}<strong>{hostName(pane.hostId)}:</strong>{/if}{pane.path}</span>
     {#if changed}<span class="unsaved" role="img" aria-label="Unsaved changes" title="Unsaved changes"></span>{/if}
     <span class="status muted" aria-live="polite">{saving ? 'Saving…' : loading ? 'Loading…' : err ? '' : pos}</span>
-    <button class="icon" title="Reload from the server" aria-label="Reload" disabled={loading} onclick={reload}><Icon name="refresh-cw" /></button>
-    <button class="primary" title="Save (Ctrl+S)" disabled={!changed || saving || !!err} onclick={() => save()}>Save</button>
+    <button class="icon" title="Reload from the server" aria-label="Reload" disabled={loading || saving} onclick={reload}><Icon name="refresh-cw" /></button>
+    {#if mobile}
+      <button disabled={loading || !!err} onclick={() => setEditing(!editing)}>{editing ? 'Done' : 'Edit'}</button>
+    {:else}
+      <button class="primary" title="Save (Ctrl+S)" disabled={!changed || loading || saving || !!err} onclick={() => save()}>Save</button>
+    {/if}
   </div>
   {#if err}
     <div class="pad" role="alert">
@@ -271,11 +347,32 @@
         {#if err.status === 413 || err.status === 415}
           <button class="link" onclick={() => downloadFiles(pane.key, pane.hostId, !!pane.sudo, [pane.path!], false)}>Download it</button>
         {/if}
+        {#if canElevate && err.status === 403}
+          <button onclick={() => { pane.sudo = true; load() }}>Open as root</button>
+        {/if}
         <button class="link" onclick={load}>Try again</button>
       </p>
     </div>
   {/if}
-  <div class="cm" class:loading hidden={!!err} style:font-size="{prefs.fontSize}px" bind:this={host}></div>
+  <div class="cm" class:loading inert={loading} hidden={!!err} style:font-size="{mobile ? Math.max(16, prefs.fontSize) : prefs.fontSize}px" bind:this={host}></div>
+  {#if mobile && view && !loading && !err}
+    <div class="edit-tools">
+      <div class="actions">
+        <button class="primary" disabled={!changed || saving} onclick={() => save()}>Save</button>
+        <button onclick={() => cm!.openSearchPanel(view!)}>Find</button>
+        <button disabled={!editing || !canUndo} onmousedown={(e) => e.preventDefault()} onclick={() => cm!.undo(view!)}>Undo</button>
+        <button disabled={!editing || !canRedo} onmousedown={(e) => e.preventDefault()} onclick={() => cm!.redo(view!)}>Redo</button>
+        <button aria-pressed={wrap} onclick={() => { wrap = !wrap; view!.dispatch({ effects: cm!.wrapping(wrap) }) }}>Wrap</button>
+      </div>
+      {#if editing && !searching}
+        <div class="keys" role="group" aria-label="Programming punctuation">
+          {#each ['{', '}', '[', ']', '(', ')', ';', ':', '=', '/', '\\', '|', '"', "'", '`', '$', '#', '&', '<', '>', '_', '-'] as key}
+            <button onmousedown={(e) => e.preventDefault()} onclick={() => insert(key)}>{key}</button>
+          {/each}
+        </div>
+      {/if}
+    </div>
+  {/if}
 </div>
 
 <style>
@@ -287,4 +384,24 @@
   .cm { flex: 1; min-height: 0; }
   .cm[hidden] { display: none; }
   .cm.loading { opacity: 0.6; }
+  .mobile { container-type: size; }
+  .mobile .toolbar { flex: none; padding: 0 4px; }
+  .mobile .path { flex: 1; overflow-x: auto; text-overflow: clip; }
+  .mobile .status { flex: none; }
+  .mobile .pad { overflow: auto; overflow-wrap: anywhere; }
+  .mobile button { min-height: 44px; min-width: 44px; }
+  .edit-tools { flex: none; background: var(--bg2); }
+  .actions, .keys { display: flex; gap: 3px; overflow-x: auto; padding: 2px; }
+  .actions button { flex: 1; padding: 2px 4px; }
+  .actions button[aria-pressed=true] { color: var(--accent); border-color: currentColor; }
+  .keys button { flex: 1; font: 16px var(--mono); }
+  .mobile :global(.cm-panel.cm-search) { max-height: max(48px, 45cqh); overflow: auto; padding-right: 48px; }
+  .mobile :global(.cm-search :is(button, label, .cm-textfield)) { min-height: 44px; min-width: 44px; }
+  .mobile :global(.cm-search label) { display: inline-flex; align-items: center; }
+  .mobile :global(.cm-search .cm-textfield) { font-size: 16px; max-width: 100%; }
+  @container (max-height: 220px) {
+    .edit-tools { display: flex; }
+    .actions { flex: 1 0 auto; max-width: 75%; }
+    .actions:only-child { max-width: none; }
+  }
 </style>

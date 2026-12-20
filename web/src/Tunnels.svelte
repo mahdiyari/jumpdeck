@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import Modal from './Modal.svelte'
-  import { ui, api, fail, hostName } from './state.svelte'
+  import { poll, viewport } from './viewport.svelte'
+  import { ui, api, askOk, fail, hostName } from './state.svelte'
 
   type Tunnel = {
     id: number
@@ -32,11 +33,7 @@
   ))])
 
   const load = () => api<Tunnel[]>('GET', '/api/tunnels').then((r) => (list = r), fail)
-  onMount(() => {
-    load()
-    const iv = setInterval(load, 3000)
-    return () => clearInterval(iv)
-  })
+  onMount(() => poll(load, 3000))
 
   const blank = (): Form => ({ hostId: ui.hosts[0]?.id ?? 0, kind: 'L', bindAddr: '127.0.0.1', bindPort: null, destHost: '127.0.0.1', destPort: null, autostart: true })
 
@@ -58,8 +55,12 @@
     }
   }
 
-  function del(t: Tunnel) {
-    if (confirm(`Delete tunnel ${describe(t)}?`)) run(api('DELETE', `/api/tunnels/${t.id}`))
+  function focusEditor(node: HTMLElement) {
+    if (viewport.mobile) node.focus()
+  }
+
+  async function del(t: Tunnel) {
+    if (await askOk('Delete tunnel?', describe(t), 'Delete', true)) run(api('DELETE', `/api/tunnels/${t.id}`))
   }
 
   const describe = (t: Tunnel) =>
@@ -90,7 +91,7 @@
   {/if}
 {/snippet}
 
-<Modal title="Tunnels" {onclose} wide>
+<Modal title="Tunnels" {onclose} wide onback={viewport.mobile && form ? () => (form = null) : undefined}>
   <p class="note">L and D listen on the Jumpdeck server, not in your browser. R listens on the SSH host. “Listening” doesn’t verify the destination or publish a Docker port.</p>
   {#if !form}
     <details>
@@ -100,8 +101,8 @@
       {@render docker()}
     </details>
   {/if}
-  {#if list.length}
-    <table class="tunnels">
+  {#if list.length && !(form && viewport.mobile)}
+    <table class="tunnels" class:cards={viewport.mobile}>
       <tbody>
         {#each list as t (t.id)}
           <tr>
@@ -121,19 +122,19 @@
                 <button onclick={() => run(api('POST', `/api/tunnels/${t.id}/stop`))}>Stop</button>
               {/if}
               <button onclick={() => (form = { ...t })}>Edit</button>
-              <button onclick={() => del(t)}>Delete</button>
+              <button class="delete" onclick={() => del(t)}>Delete</button>
             </td>
           </tr>
         {/each}
       </tbody>
     </table>
-  {:else}
+  {:else if !list.length}
     <p class="muted">No tunnels.</p>
   {/if}
 
   {#if form}
     <form class="form boxed" onsubmit={save}>
-      <h3>{form.id ? 'Edit tunnel' : 'New tunnel'}</h3>
+      <h3 tabindex="-1" use:focusEditor>{form.id ? 'Edit tunnel' : 'New tunnel'}</h3>
       <label>
         Host
         <select bind:value={form.hostId} required>
@@ -155,7 +156,7 @@
       </div>
       <div class="row">
         <label class="grow">Bind address <input bind:value={form.bindAddr} required spellcheck="false" /></label>
-        <label class="narrow">Bind port <input type="number" bind:value={form.bindPort} min="1" max="65535" required /></label>
+        <label class="narrow">Bind port <input type="number" inputmode="numeric" bind:value={form.bindPort} min="1" max="65535" required /></label>
       </div>
       <label class="check">
         <input
@@ -171,7 +172,7 @@
       {#if form.kind !== 'D'}
         <div class="row">
           <label class="grow">Destination host <input bind:value={form.destHost} required spellcheck="false" /></label>
-          <label class="narrow">Destination port <input type="number" bind:value={form.destPort} min="1" max="65535" required /></label>
+          <label class="narrow">Destination port <input type="number" inputmode="numeric" bind:value={form.destPort} min="1" max="65535" required /></label>
         </div>
       {/if}
       <label class="check"><input type="checkbox" bind:checked={form.autostart} /> Start on first unlock after restart</label>
@@ -195,4 +196,13 @@
   p, pre { margin: 6px 0; }
   pre { background: var(--bg); padding: 8px; border-radius: 4px; user-select: all; white-space: pre-wrap; }
   td:not(.row-actions) { white-space: normal; overflow-wrap: anywhere; }
+  .cards, .cards tbody, .cards td { display: block; }
+  .cards tr { display: grid; gap: 6px; padding: 12px; margin-bottom: 12px; border: 1px solid var(--line); border-radius: 6px; }
+  .cards td { min-width: 0; padding: 0; border: 0; }
+  .cards td.row-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+  .cards .delete { margin-left: auto; color: var(--bad); }
+  :global(:root:is([data-compact], [data-touch-ui])) :is(.check, summary) { min-height: 44px; }
+  :global(:root[data-compact]) .form .row:not(.end) { flex-direction: column; align-items: stretch; }
+  :global(:root[data-compact] dialog) .form .row > .grow { flex-basis: auto; }
+  :global(:root[data-compact]) .narrow { width: auto; }
 </style>

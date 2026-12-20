@@ -1,16 +1,27 @@
 import type { ILink, ILinkProvider, Terminal } from '@xterm/xterm'
 
 // The remote file API resolves relative paths against home. Use the command's directory, not today's prompt.
-function resolve(path: string, cwd?: string) {
-  if (path.startsWith('~/')) return path.slice(2)
-  if (!path.startsWith('/') && !cwd?.startsWith('/')) return path
-  const full = path.startsWith('/') ? path : `${cwd}/${path}`
+export function resolve(path: string, cwd?: string) {
+  const home = path.startsWith('~/')
+  const absolute = !home && (path.startsWith('/') || cwd?.startsWith('/'))
+  const full = home ? path.slice(2) : absolute && !path.startsWith('/') ? `${cwd}/${path}` : path
   const parts: string[] = []
   for (const part of full.split('/')) {
-    if (part === '..') parts.pop()
-    else if (part && part !== '.') parts.push(part)
+    if (part === '..') {
+      if (parts.length && parts.at(-1) !== '..') parts.pop()
+      else if (!absolute) parts.push(part)
+    } else if (part && part !== '.') parts.push(part)
   }
-  return '/' + parts.join('/')
+  return (absolute ? '/' : '') + parts.join('/') || '.'
+}
+
+export function* fileReferences(value: string) {
+  const location = /(?:^|[\s'"`(\[<])(([^\s:'"`<>()[\],;]+):(\d{1,9})(?::(\d{1,9}))?)(?![\w/])/gu
+  for (const match of value.matchAll(location)) {
+    const [, text, file, line, col] = match
+    if (/^[\d.]+$/.test(file)) continue
+    yield { index: match.index + match[0].length - text.length, text, file, line: +line, column: Number(col) || 1 }
+  }
 }
 
 export function fileLinks(
@@ -50,11 +61,7 @@ export function fileLinks(
       }
 
       const links: ILink[] = []
-      const location = /(?:^|[\s'"`(\[<])(([^\s:'"`<>()[\],;]+):(\d{1,9})(?::(\d{1,9}))?)(?![\w/])/gu
-      for (const match of rows.join('').matchAll(location)) {
-        const [, text, file, line, col] = match
-        if (/^[\d.]+$/.test(file)) continue
-        const index = match.index + match[0].length - text.length
+      for (const { index, text, file, line, column } of fileReferences(rows.join(''))) {
         const start = position(index)
         const end = position(index + text.length - 1)
         if (y < start.y || y > end.y) continue
@@ -64,7 +71,7 @@ export function fileLinks(
           range: { start, end },
           ...hover,
           activate: (e) => {
-            if (!term.hasSelection() && term.buffer.active.type === 'normal' && term.modes.mouseTrackingMode === 'none') openFile(e, path, +line, Number(col) || 1)
+            if (!term.hasSelection() && term.buffer.active.type === 'normal' && term.modes.mouseTrackingMode === 'none') openFile(e, path, line, column)
           },
         })
       }

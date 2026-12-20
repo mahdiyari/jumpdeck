@@ -2,6 +2,7 @@
   import Modal from './Modal.svelte'
   import { api, fail, toast, type Credential, type Host } from './state.svelte'
   import { parseConfig, type ConfigHost } from './ssh-config'
+  import { viewport } from './viewport.svelte'
 
   let { onclose, onsaved }: { onclose: () => void; onsaved: () => void } = $props()
 
@@ -31,6 +32,16 @@
     } finally {
       busy = false
     }
+  }
+
+  function showStep(el: HTMLElement) {
+    if (viewport.mobile) el.focus()
+  }
+
+  function editConfig() {
+    rows = null
+    error = ''
+    warnings = []
   }
 
   async function review() {
@@ -162,16 +173,16 @@
   }
 </script>
 
-<Modal title="Import SSH hosts" wide onclose={() => { closed = true; onclose() }}>
+<Modal title="Import SSH hosts" wide onclose={() => { closed = true; onclose() }} onback={viewport.mobile && rows && !busy ? editConfig : undefined}>
   <div class="form wrap">
     {#if !rows}
-      <p>Choose your local <code>~/.ssh/config</code> or paste it below. Only reviewed host settings are sent to Jumpdeck. Referenced files are never opened and commands never run.</p>
+      <p tabindex="-1" use:showStep>Choose your local <code>~/.ssh/config</code> or paste it below. Only reviewed host settings are sent to Jumpdeck. Referenced files are never opened and commands never run.</p>
       <label>SSH config file <input type="file" disabled={busy} onchange={(e) => choose(e.currentTarget)} /></label>
       <label>Config text
-        <textarea rows="12" spellcheck="false" autocomplete="off" autocapitalize="off" bind:value={source} disabled={busy} placeholder={'Host example\n  HostName server.example.com\n  User alex'}></textarea>
+        <textarea rows="12" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" bind:value={source} disabled={busy} placeholder={'Host example\n  HostName server.example.com\n  User alex'}></textarea>
       </label>
     {:else}
-      <p>Review connection details. IdentityFile paths are hints only. No keys or passwords are imported. New hosts use Jumpdeck agent persistence and collect stats.</p>
+      <p tabindex="-1" use:showStep>Review connection details. IdentityFile paths are hints only. No keys or passwords are imported. New hosts use Jumpdeck agent persistence and collect stats.</p>
     {/if}
     {#each warnings as warning}<p class="warning">{warning}</p>{/each}
     {#if rows}
@@ -180,7 +191,7 @@
       {/if}
       {#if available.some((r) => !r.username)}
         <label>Default username for hosts without User
-          <input bind:value={username} autocomplete="off" spellcheck="false" disabled={busy} />
+          <input bind:value={username} autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" disabled={busy} />
         </label>
       {/if}
       <div class="row controls">
@@ -230,7 +241,7 @@
     {#if error}<p class="error" role="alert">{error}</p>{/if}
     <div class="row end">
       {#if rows}
-        <button disabled={busy} onclick={() => { rows = null; error = ''; warnings = [] }}>Edit config</button>
+        <button disabled={busy} onclick={editConfig}>Edit config</button>
         <button class="primary" disabled={busy || !selected.length || selected.length !== plan.ordered.length || (needsReview && !acknowledged)} onclick={save}>
           {busy ? 'Importing…' : `Import ${selected.length} selected`}
         </button>
@@ -253,8 +264,8 @@
   select { width: min(220px, 100%); }
   input, select, .grow { min-width: 0; }
   input[type='checkbox'] { flex-shrink: 0; }
-  @media (max-width: 580px) {
-    .entry { flex-direction: column; align-items: stretch; }
-    select { width: 100%; }
-  }
+  :global(:root[data-compact]) .entry { flex-direction: column; align-items: stretch; }
+  :global(:root[data-compact]) select { width: 100%; }
+  :global(:root[data-compact]) .review-list { max-height: none; }
+  :global(:root[data-compact]) textarea { max-height: max(88px, var(--usable-h) * 0.4); }
 </style>

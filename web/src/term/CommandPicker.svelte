@@ -1,20 +1,33 @@
+<script lang="ts" module>
+  export function commandError(command: string) {
+    if (command.length > 8192 || /[\x00-\x1f\x7f-\x9f]/.test(command)) {
+      return 'Use one line without control characters, up to 8192 characters.'
+    }
+  }
+</script>
+
 <script lang="ts">
   import { onMount, tick } from 'svelte'
   import Modal from '../Modal.svelte'
   import Icon from '../Icon.svelte'
   import { api, askOk, hostName, prefs, ui } from '../state.svelte'
   import { copyText } from '../util'
+  import { viewport } from '../viewport.svelte'
   import { forget, history, type Entry } from './history'
 
   type Snippet = { id: number; hostId: number; name: string; command: string }
   type Item = Entry | Snippet
-  let { hostId, initial, insert, onclose }: {
+  let { hostId, initial = '', embedded = false, composing = false, insert, onclose }: {
     hostId: number
-    initial: string
+    initial?: string
+    embedded?: boolean
+    composing?: boolean
     insert: (command: string) => string | undefined
     onclose: () => void
   } = $props()
 
+  const id = $props.id()
+  const destination = $derived(composing ? 'Insert into draft' : `Insert into ${hostName(hostId)}`)
   let snippets = $state.raw<Snippet[]>([])
   let entries = $state.raw<Entry[]>([])
   let draft = $state<Snippet>()
@@ -68,7 +81,11 @@
   })
 
   function focus(el: HTMLInputElement, i = 0) {
-    if (!i) tick().then(() => el.focus())
+    if (!i && (draft || filling || !viewport.handheld)) tick().then(() => el.focus())
+  }
+
+  function focusSearch() {
+    if (!viewport.handheld) search?.focus()
   }
 
   function select(i: number) {
@@ -111,7 +128,7 @@
         entries = entries.filter((e) => e !== item)
       }
       select(Math.max(0, Math.min(index, shown.length - 1)))
-      search.focus()
+      focusSearch()
     })
   }
 
@@ -121,7 +138,7 @@
       await forget()
       entries = []
       select(0)
-      search.focus()
+      focusSearch()
     })
   }
 
@@ -137,11 +154,7 @@
       error = ''
       return
     }
-    if (preview.length > 8192 || /[\x00-\x1f\x7f-\x9f]/.test(preview)) {
-      error = 'Use one line without control characters, up to 8192 characters.'
-      return
-    }
-    error = insert(preview) ?? ''
+    error = commandError(preview) ?? insert(preview) ?? ''
     if (!error) onclose()
   }
 
@@ -155,7 +168,16 @@
   }
 </script>
 
-<Modal title={draft ? draft.id ? 'Edit snippet' : 'New snippet' : filling?.name ?? 'History and snippets'} {onclose}>
+{#if embedded && !draft && !filling}
+  {@render picker()}
+{:else}
+  <Modal title={draft ? draft.id ? 'Edit snippet' : 'New snippet' : filling?.name ?? 'History and snippets'}
+    onclose={embedded ? back : onclose} onback={viewport.mobile && (draft || filling) ? back : undefined}>
+    {@render picker()}
+  </Modal>
+{/if}
+
+{#snippet picker()}
   {#if draft}
     <form class="form" autocomplete="off" onsubmit={(e) => { e.preventDefault(); save() }}>
       <label>Name<input use:focus bind:value={draft.name} placeholder="Service logs" maxlength="100" required /></label>
@@ -176,31 +198,31 @@
       <pre>{preview}</pre>
       <div class="row end">
         <button type="button" onclick={back}>Back</button>
-        <button class="primary">Insert into {hostName(hostId)}</button>
+        <button class="primary">{destination}</button>
       </div>
     </form>
   {:else}
     <div class="bar">
       <input class="grow" use:focus bind:this={search} bind:value={query} oninput={() => select(0)} onkeydown={keys}
         placeholder="Search commands and snippets" aria-label="Search commands and snippets" autocomplete="off" spellcheck="false"
-        role="combobox" aria-expanded="true" aria-controls="command-list" aria-activedescendant={current ? `entry-${index}` : undefined} />
+        role="combobox" aria-expanded="true" aria-controls={id} aria-activedescendant={current ? `${id}-${index}` : undefined} />
       <button onclick={() => edit('')}>+ New snippet</button>
     </div>
     <div class="bar filters">
       {#each ['All', 'History', 'Snippets'] as tab (tab)}
-        <button aria-pressed={kind === tab} onclick={() => { kind = tab; if (tab === 'Snippets') scope = 0; select(0); search.focus() }}>{tab}</button>
+        <button aria-pressed={kind === tab} onclick={() => { kind = tab; if (tab === 'Snippets') scope = 0; select(0); focusSearch() }}>{tab}</button>
       {/each}
       {#if kind !== 'Snippets'}
-        <select aria-label="History host" bind:value={scope} onchange={() => { select(0); search.focus() }}>
+        <select aria-label="History host" bind:value={scope} onchange={() => { select(0); focusSearch() }}>
           <option value={0}>All hosts</option>
           {#each ui.hosts as h (h.id)}<option value={h.id}>{h.name}</option>{/each}
         </select>
       {/if}
     </div>
     <!-- svelte-ignore a11y_click_events_have_key_events (the search field owns keyboard navigation) -->
-    <ul bind:this={list} role="listbox" id="command-list" aria-label="Commands" aria-busy={busy}>
+    <ul bind:this={list} role="listbox" {id} aria-label="Commands" aria-busy={busy}>
       {#each shown as item, i (i)}
-        <li id="entry-{i}" role="option" aria-selected={index === i} onclick={() => { select(i); search.focus() }} ondblclick={useCommand}>
+        <li id="{id}-{i}" role="option" aria-selected={index === i} onclick={() => { select(i); focusSearch() }} ondblclick={() => { if (!viewport.handheld) useCommand() }}>
           <Icon name={'name' in item ? 'star' : 'terminal'} size={14} />
           <span class="grow" class:mono={!('name' in item)}>{'name' in item ? item.name : item.command}</span>
           <span class="muted source">{item.hostId ? hostName(item.hostId) : 'All hosts'}</span>
@@ -225,7 +247,7 @@
         {:else}
           <button class="icon" onclick={() => edit(current.command)}><Icon name="star" size={14} />Save as snippet</button>
         {/if}
-        <button class="primary" disabled={busy} onclick={useCommand}>{'name' in current && current.command.search(placeholder) >= 0 ? 'Fill in…' : `Insert into ${hostName(hostId)}`}</button>
+        <button class="primary" disabled={busy} onclick={useCommand}>{'name' in current && current.command.search(placeholder) >= 0 ? 'Fill in…' : destination}</button>
       </div>
     {/if}
     {#if kind !== 'Snippets'}
@@ -237,7 +259,7 @@
     {/if}
   {/if}
   {#if error}<p class="error wrap" role="alert">{error}</p>{/if}
-</Modal>
+{/snippet}
 
 <style>
   .bar { display: flex; align-items: center; gap: 6px; }
@@ -259,4 +281,7 @@
   .actions .primary, .retention button:last-child { margin-left: auto; }
   .retention { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); font-size: 12px; }
   .error { margin-bottom: 0; }
+  :global([data-touch-ui]) li { min-height: 48px; }
+  :global([data-compact]) .filters { flex-wrap: wrap; }
+  :global([data-compact]) .primary { white-space: normal; }
 </style>

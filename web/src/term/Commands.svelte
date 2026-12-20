@@ -2,7 +2,11 @@
   import { onMount, tick, untrack } from 'svelte'
   import type { Terminal, IMarker } from '@xterm/xterm'
   import type { Pane } from '../workspace.svelte'
-  import { prefs, termStatus, toast } from '../state.svelte'
+  import { hostName, prefs, termStatus, toast } from '../state.svelte'
+  import { editAt } from '../Editor.svelte'
+  import Modal from '../Modal.svelte'
+  import Composer from '../mobile/Composer.svelte'
+  import OutputReader from '../mobile/OutputReader.svelte'
   import { copyText } from '../util'
   import Menu, { type MenuItem } from '../Menu.svelte'
   import Icon from '../Icon.svelte'
@@ -10,12 +14,13 @@
   import { remember } from './history'
   import CommandPicker from './CommandPicker.svelte'
 
-  let { term, pane, searching, onstart, onfinish, paste, insert }: {
+  let { term, pane, searching, onstart, onfinish, onfind, paste, insert }: {
     term: Terminal
     pane: Pane
     searching: boolean
     onstart: () => void
     onfinish: (code: number) => void
+    onfind: () => void
     paste: (text: string) => void
     insert: (command: string) => string | undefined
   } = $props()
@@ -32,6 +37,12 @@
   let previousPrompt: number | undefined
   let selected = false
   let picker = $state<string>()
+  let sheet = $state<'terminal' | 'history'>()
+  let recent = $state.raw<Command[]>([])
+  let failures = $state(false)
+  let reader = $state.raw<{ output: string; cwd?: string; command?: string; status?: string }>()
+  let composing = $state(false)
+  let draft = $state('')
   let marks = $state.raw<Mark[]>([])
   let pinned = $state.raw<{ cmd: Command; label: string }>()
   let chosen = $state.raw<Command>()
@@ -56,6 +67,7 @@
     started = undefined
     commands.forEach(dispose)
     commands.length = 0
+    if (recent.length) recent = []
     pop = chosen = undefined
     pinned = undefined
     marks = []
@@ -170,10 +182,16 @@
     const b = term.buffer.active
     let result = ''
     let x = from.x
+    let row = b.getLine(rows.start)!
+    const cell = rows.start < rows.end ? b.getNullCell() : undefined
     for (let y = rows.start; y <= rows.end; y++) {
-      const row = b.getLine(y)!
       if (y !== rows.start && !row.isWrapped) result += '\n'
-      result += row.translateToString(true, x, y === to.mark.line ? to.x : undefined)
+      const next = y < rows.end ? b.getLine(y + 1) : undefined
+      let width = y === to.mark.line ? to.x : term.cols
+      // A wide character that wrapped leaves one empty cell, not a space in the text.
+      if (cell && next?.isWrapped && next.getCell(0, cell)?.getWidth() === 2 && row.getCell(width - 1, cell)?.getCode() === 0 && cell.getWidth() === 1) width--
+      result += row.translateToString(!next?.isWrapped, x, width)
+      row = next!
       // A resize can wrap part of the prompt onto another row.
       x = Math.max(0, x - term.cols)
     }
@@ -184,9 +202,54 @@
     picker = ''
   }
 
+  export function hasDraft() {
+    return !!draft
+  }
+
+  function refreshList() {
+    recent = normal() ? commands.filter((c) => c.end && !c.prompt.isDisposed) : []
+  }
+
+  export function browse() {
+    failures = false
+    refreshList()
+    sheet = 'terminal'
+  }
+
+  function dismiss() {
+    sheet = picker = reader = pop = undefined
+    composing = false
+    recent = []
+  }
+
+  function close() {
+    dismiss()
+    tick().then(() => term.focus())
+  }
+
+  function openFile(path: string, line: number, column: number) {
+    dismiss()
+    term.clearSelection()
+    tick().then(() => editAt(pane.key, path, line, column))
+  }
+
+  export function readSelection() {
+    const selection = term.getSelectionPosition()
+    if (!normal() || !selection) return
+    reader = { output: term.getSelection(), cwd: cwdAt(selection.start.y) }
+  }
+
+  function readOutput(c: Command) {
+    const output = text(c, true)
+    if (!output) return toast('Output is no longer available in scrollback.')
+    reader = { output, cwd: c.cwd, command: text(c, false), status: status(c) }
+  }
+
   function insertCommand(command: string) {
     if (replay || !normal() || commands.at(-1)?.output) return 'Return to a shell prompt before inserting a command.'
-    return insert(command)
+    const error = insert(command)
+    if (!error && composing) close()
+    return error
   }
 
   function edit(c: Command) {
@@ -199,6 +262,7 @@
     // Never send Enter or a control key, including on shells without bracketed paste.
     const value = text(c, false).replace(/[\x00-\x1f\x7f-\x9f]+/g, ' ')
     if (value) {
+      if (sheet) close()
       term.scrollToBottom()
       term.focus()
       paste(value)
@@ -241,6 +305,14 @@
     return items
   }
 
+  function showActions(e: MouseEvent, cmd: Command) {
+    if (!normal() || cmd.prompt.isDisposed) return
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect()
+    const items: MenuItem[] = [{ label: 'Jump to command', hint: status(cmd), icon: 'terminal', run: () => jumpTo(cmd) }]
+    if (sheet) items.push({ label: 'Read output', icon: 'eye', disabled: !range(cmd.output, cmd.end), run: () => readOutput(cmd) })
+    pop = { x: r.right, y: r.top, items: [...items, ...actions(cmd)] }
+  }
+
   export function menu() {
     const c = chosen?.end && !chosen.prompt.isDisposed ? chosen : last()
     if (!normal() || !c) return []
@@ -270,7 +342,8 @@
   }
 
   function jumpTo(cmd: Command) {
-    if (cmd.prompt.isDisposed) return
+    if (!normal() || cmd.prompt.isDisposed) return
+    if (sheet) close()
     chosen = cmd
     term.scrollToLine(cmd.prompt.line)
     term.focus()
@@ -294,6 +367,7 @@
 
   function toggle(c: Command) {
     if (!normal() || c.prompt.isDisposed || !c.end || !canFold(c)) return
+    if (sheet) close()
     c.folded = !c.folded
     term.clearSelection()
     const y = term.buffer.active.viewportY
@@ -325,6 +399,7 @@
     previousPrompt = latest
     dirty = false
     while (commands[0]?.prompt.isDisposed) dispose(commands.shift()!)
+    if (sheet && (recent[0]?.prompt.isDisposed || recent.at(-1) !== (available ? last() : undefined))) refreshList()
     const compress = !searching && !selected
     pin(compress ? y : -1)
     if (!available || !commands.length || commands.at(-1)!.prompt.line < y) {
@@ -398,8 +473,42 @@
   })
 </script>
 
+{#if sheet}
+  <Modal title="Commands · {hostName(pane.hostId)}" onclose={close}>
+    <div class="command-tabs">
+      <button aria-pressed={sheet === 'terminal'} onclick={() => (sheet = 'terminal')}>Terminal</button>
+      <button aria-pressed={sheet === 'history'} onclick={() => (sheet = 'history')}>History and snippets</button>
+      <button class="primary" onclick={() => (composing = true)}>Compose</button>
+    </div>
+    {#if sheet === 'history'}
+      <CommandPicker embedded hostId={pane.hostId} insert={insertCommand} onclose={close} />
+    {:else if recent.length}
+      <div class="commands" {@attach (el) => { tick().then(() => (el.scrollTop = el.scrollHeight)) }}>
+        {#each recent as cmd (cmd.prompt.id)}
+          {#if !failures || cmd.code}
+            <button class:failed={!!cmd.code} aria-haspopup="menu" onclick={(e) => showActions(e, cmd)}>
+              <span>{text(cmd, false) || 'Command'}</span>
+              <small>{status(cmd)}</small>
+            </button>
+          {/if}
+        {/each}
+        {#if failures && !recent.some((c) => c.code)}<p class="muted">No failed commands in scrollback.</p>{/if}
+      </div>
+      <button class="filter" aria-pressed={failures} onclick={() => (failures = !failures)}>{failures ? 'Show all commands' : 'Show failures only'}</button>
+    {:else}
+      <p class="muted">No completed command marks in scrollback. Search the terminal or hold to select text.</p>
+      <button class="filter" onclick={() => { dismiss(); tick().then(onfind) }}><Icon name="search" /> Find in terminal</button>
+    {/if}
+  </Modal>
+{/if}
 {#if picker !== undefined}
-  <CommandPicker hostId={pane.hostId} initial={picker} insert={insertCommand} onclose={() => { picker = undefined; tick().then(() => term.focus()) }} />
+  <CommandPicker hostId={pane.hostId} initial={picker} insert={insertCommand} onclose={close} />
+{/if}
+{#if composing}
+  <Composer hostId={pane.hostId} bind:value={draft} insert={insertCommand} onclose={() => (composing = false)} />
+{/if}
+{#if reader}
+  <OutputReader {...reader} onfile={openFile} onclose={() => (reader = undefined)} />
 {/if}
 
 <div class="gutter" bind:this={gutter}>
@@ -425,10 +534,7 @@
         aria-label="Command actions, {describe(cmd)}"
         aria-haspopup="menu"
         onpointerdown={(e) => e.preventDefault()}
-        onclick={(e) => {
-          const r = e.currentTarget.getBoundingClientRect()
-          pop = { x: r.right, y: r.top, items: [{ label: 'Jump to command', hint: status(cmd), icon: 'terminal', run: () => jumpTo(cmd) }, ...actions(cmd)] }
-        }}
+        onclick={(e) => showActions(e, cmd)}
       ><span><Icon name="ellipsis" size={14} />{status(cmd)}</span></button>
       <div class="quick">
         <button disabled={!range(cmd.input, cmd.output)} onclick={() => copy(cmd, false)}>Copy command</button>
@@ -462,6 +568,17 @@
 {/if}
 
 <style>
+  .command-tabs { display: flex; gap: 4px; margin-bottom: 8px; }
+  .command-tabs button { flex: 1 1 auto; min-width: 0; padding: 4px; }
+  .command-tabs button:not(.primary):not([aria-pressed='true']) { background: none; border-color: transparent; }
+  .command-tabs button[aria-pressed='true'], .filter { color: var(--accent); }
+  .commands { overflow: auto; max-height: calc(var(--usable-h) * .58); }
+  .commands button { display: block; width: 100%; padding: 10px 6px; border: none; border-bottom: 1px solid var(--line); text-align: left; background: none; }
+  .commands button:active { background: var(--hover); }
+  .commands span { display: block; font: 14px/1.4 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .commands small { color: var(--ok); font-size: 12px; }
+  .commands .failed small { color: var(--bad); }
+  .filter { margin-top: 8px; width: 100%; }
   .gutter { position: absolute; left: 0; z-index: 8; }
   .announcement { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .pinned { position: absolute; left: 100%; width: var(--screen); display: flex; align-items: center; gap: 6px; padding: 0 6px; border: 0; border-radius: 0; background: var(--bg3); color: var(--accent); box-shadow: 0 2px 4px var(--shadow); }

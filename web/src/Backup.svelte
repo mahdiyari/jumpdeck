@@ -2,6 +2,7 @@
   import { askOk, handleError, ui } from './state.svelte'
   import { dirty, flushWorkspace } from './workspace.svelte'
   import { transferState } from './transfers.svelte'
+  import { viewport } from './viewport.svelte'
 
   let { busy = $bindable(false) }: { busy: boolean } = $props()
   let current = $state('')
@@ -64,18 +65,20 @@
 </script>
 
 <form class="form" onsubmit={submit} aria-busy={busy}>
-  <div class="row">
-    <label class="check"><input type="radio" value="backup" bind:group={operation} disabled={busy} /> Back up</label>
-    <label class="check"><input type="radio" value="restore" bind:group={operation} disabled={busy} /> Restore</label>
+  <div class="row" role="radiogroup" aria-label="Backup operation" onchange={() => { error = downloaded = password = ''; files = undefined }}>
+    <label class="check"><input type="radio" name="operation" value="backup" bind:group={operation} disabled={busy} /> Back up</label>
+    <label class="check"><input type="radio" name="operation" value="restore" bind:group={operation} disabled={busy} /> Restore</label>
   </div>
   {#if operation === 'backup'}
     <p>The download is encrypted with your current Jumpdeck password. Keep that password and your authenticator, even if you change them later.</p>
   {:else}
     <p class="warning">Only restore a backup you trust. Your current data will be replaced, not merged. Back up first. You’ll need the login and authenticator from the time of the backup.</p>
-    <label>Backup file <input type="file" accept=".jumpdeck" required disabled={busy} bind:files /></label>
-    <label>Password at backup time <input type="password" required autocomplete="off" disabled={busy} bind:value={password} /></label>
+    <!-- Mobile pickers can hide files with an unknown extension when accept is set. -->
+    <label>Backup file (.jumpdeck) <input type="file" accept={viewport.handheld ? undefined : '.jumpdeck'} required disabled={busy} bind:files /></label>
+    {#if files?.[0]}<p class="muted" role="status">{files[0].name}</p>{/if}
+    <label>Password at backup time <input type="password" required autocomplete="off" enterkeyhint="next" disabled={busy} bind:value={password} /></label>
   {/if}
-  <label>Current Jumpdeck password <input type="password" required autocomplete="current-password" disabled={busy} bind:value={current} /></label>
+  <label>Current Jumpdeck password <input type="password" required autocomplete="current-password" enterkeyhint="done" disabled={busy} bind:value={current} /></label>
   {#if error}<p class="error" role="alert">{error}</p>{/if}
   {#if downloaded && operation === 'backup'}<p role="status">Download started: {downloaded}</p>{/if}
   <div class="row end">
@@ -92,4 +95,5 @@
   p { margin: 0; overflow-wrap: anywhere; }
   input { min-width: 0; }
   .danger { color: var(--bad); }
+  :global(:root[data-compact]) .row > :is(label, button) { flex: 1; justify-content: center; }
 </style>

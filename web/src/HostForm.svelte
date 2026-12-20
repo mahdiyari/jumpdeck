@@ -86,14 +86,14 @@
 </script>
 
 <Modal title={host ? `Edit ${host.name}` : 'Add host'} {onclose}>
-  <form class="form" onsubmit={save} oninput={clearTest} onchange={clearTest}>
+  <form class="form" onsubmit={save} oninput={clearTest} onchange={clearTest} autocapitalize="off" autocorrect="off">
     <label>Name <input bind:value={f.name} required /></label>
-    <div class="row">
-      <label class="grow">Hostname <input bind:value={f.hostname} required spellcheck="false" /></label>
-      <label class="narrow">Port <input type="number" bind:this={portInput} bind:value={f.port} min="1" max="65535" required /></label>
+    <div class="row fields">
+      <label class="grow">Hostname <input bind:value={f.hostname} inputmode="url" required spellcheck="false" autocomplete="off" /></label>
+      <label class="narrow">Port <input type="number" inputmode="numeric" bind:this={portInput} bind:value={f.port} min="1" max="65535" required /></label>
     </div>
     <label>Username <input bind:value={f.username} required spellcheck="false" autocomplete="off" /></label>
-    <div class="row">
+    <div class="row fields">
       <label>
         Auth
         <select bind:value={f.auth}>
@@ -119,7 +119,7 @@
         {#each ui.hosts.filter((h) => h.id !== host?.id) as h (h.id)}<option value={h.id}>{h.name}</option>{/each}
       </select>
     </label>
-    <div class="row" style:align-items="center">
+    <div class="row fields test">
       <button type="button" disabled={busy} onclick={testing ? clearTest : testConnection}>
         {testing ? 'Stop test' : 'Test connection'}
       </button>
@@ -162,3 +162,10 @@
     </div>
   </form>
 </Modal>
+
+<style>
+  .test { align-items: center; }
+  :global(:root:is([data-compact], [data-touch])) .fields { display: grid; grid-template-columns: minmax(0, 1fr); }
+  :global(:root:is([data-compact], [data-touch])) .narrow { width: auto; }
+  select { min-width: 0; }
+</style>

@@ -7,12 +7,13 @@
   import { viewport } from '../viewport.svelte'
 
   type CopyItem = { label: string; text: () => string }
-  let { term, viewing, fontSize, position, hold, keys, font, zoom, find, more, copyAt }: {
+  let { term, viewing, fontSize, position, tapFile, hold, keys, font, zoom, find, more, copyAt }: {
     term: Terminal
     viewing: boolean
     fontSize: number
     /** Called as a tap starts: a function that moves the shell cursor to a cell, if that's safe now. */
     position: () => ((cell: number) => void) | undefined
+    tapFile: (cell: number, touch: Touch) => boolean
     /** Pause output while a finger shapes the selection. */
     hold: (on: boolean) => void
     /** Input for a full-screen application (scrolling without mouse reporting). */
@@ -278,7 +279,7 @@
       kind = ''
       const a = samples[0], b = samples[samples.length - 1]
       const v = b.t > a.t && e.timeStamp - b.t < 50 ? (a.y - b.y) / (b.t - a.t) : 0
-      if (lined && local() && Math.abs(v) > FLICK) momentum(v / (rect().height / term.rows))
+      if (!viewport.reducedMotion && lined && local() && Math.abs(v) > FLICK) momentum(v / (rect().height / term.rows))
       return cancel(e)
     }
     if (kind === 'tap') {
@@ -289,7 +290,9 @@
         return cancel(e)
       }
       const t = e.changedTouches[0]
-      if (place && cellAt(t.clientX, t.clientY) === start) place(start)
+      if (cellAt(t.clientX, t.clientY) !== start) return
+      if (local() && tapFile(start, t)) return cancel(e)
+      place?.(start)
     }
   }
 

@@ -99,6 +99,13 @@
   let resume: { id: string; offset: number } | undefined // how far this terminal has its session's output
   let heard = 0 // when the socket last delivered anything
   let probing: ReturnType<typeof setTimeout> | undefined
+  let ping = 0
+  let checking = $state(false)
+  let writer = $state(false)
+  const queued: Uint8Array<ArrayBuffer>[] = []
+  let queuedGroup: string[] | null = null
+  let pasteMode: boolean | undefined
+  let unsent = $state(0)
 
   const pred = new Predictor()
   let overlay: HTMLDivElement
@@ -145,7 +152,9 @@
     st().ready = connected && !viewing
     st().connection = connection
     busyNotice = false
-    if (!connected) {
+    if (connected) writer = !viewing
+    else {
+      interrupt()
       keys?.reset()
       pred.reset()
       drawPred()
@@ -211,6 +220,8 @@
 
   function restart() {
     if (disposed) return
+    discardInput()
+    writer = false
     pane.cwd = st().cwd ?? pane.cwd
     pane.sessionId = undefined
     resume = undefined
@@ -255,19 +266,62 @@
     })
   }
 
-  // A socket can look open long after its network is gone (sleep, Wi-Fi change): ask, and reconnect if no answer.
-  function probe(wait: number) {
-    if (!connected() || probing) return
-    const asked = performance.now()
-    send({ type: 'ping' })
+  // Only a matching pong on the original socket may release held keys. A reconnect, another
+  // suspension or a failed check leaves them for an explicit decision, never an automatic retry.
+  function interrupt() {
+    clearTimeout(probing)
+    probing = undefined
+    checking = false
+    unsent = queued.length
+  }
+
+  function discardInput() {
+    unsent = queued.length = 0
+    pasteMode = undefined
+    queuedGroup = null
+  }
+
+  function probe(wait: number, show = true) {
+    if (!connected()) return
+    if (show) checking = true
+    if (probing) return
+    send({ type: 'ping', t: ++ping })
     probing = setTimeout(() => {
-      probing = undefined
-      if (heard < asked && connected()) connect()
+      interrupt()
+      if (connected()) connect()
     }, wait)
   }
 
+  function releaseInput() {
+    if (!ready() || document.hidden || ui.view !== 'main' || queuedGroup !== peers ||
+        (pasteMode !== undefined && pasteMode !== term.modes.bracketedPasteMode)) return interrupt()
+    for (const bytes of queued) sendBytes(bytes)
+    discardInput()
+  }
+
+  function sendInput(bytes: Uint8Array<ArrayBuffer>) {
+    if (!unsent && ready() && !probing && !document.hidden && Date.now() - heard <= 5000) return sendBytes(bytes)
+    if (!queued.length) queuedGroup = peers
+    if (pasting) pasteMode = term.modes.bracketedPasteMode
+    queued.push(bytes)
+    if (unsent || !ready() || document.hidden || queuedGroup !== peers) unsent = queued.length
+    else probe(3000)
+  }
+
+  function sendHeld() {
+    if (!ready() || !unsent || peers) return
+    if (pasteMode !== undefined && pasteMode !== term.modes.bracketedPasteMode) {
+      return toast('Paste mode changed. Discard and paste again to review the text.')
+    }
+    queuedGroup = null
+    unsent = 0
+    probe(3000)
+  }
+
   function wake() {
-    if (document.hidden || disposed) return
+    if (disposed || ended) return
+    interrupt()
+    if (document.hidden) return
     if (connected()) probe(3000)
     else if (st().connection === 'Offline') connect()
   }
@@ -275,8 +329,6 @@
   function connect(takeover = false) {
     if (disposed) return
     clearTimeout(timer)
-    clearTimeout(probing)
-    probing = undefined
     const old = ws
     ws = null
     old?.close()
@@ -293,10 +345,16 @@
     sock.binaryType = 'arraybuffer'
     sock.onmessage = (e) => {
       if (sock !== ws || disposed || ended) return
-      heard = performance.now()
+      heard = Date.now()
       if (typeof e.data === 'string') {
         const m = JSON.parse(e.data)
-        if (m.type === 'step') {
+        if (m.type === 'pong') {
+          if (!probing || m.t !== ping) return
+          clearTimeout(probing)
+          probing = undefined
+          checking = false
+          if (queued.length && !unsent) releaseInput()
+        } else if (m.type === 'step') {
           notice = { msg: m.message, action: 'Detach', run: () => detachPane(pane.key) }
         } else if (m.type === 'resize' && viewing) {
           term.resize(m.cols, m.rows)
@@ -342,7 +400,7 @@
           status('Ended')
           ui.sessions = ui.sessions.filter((s) => s.id !== pane.sessionId)
           pane.sessionId = undefined
-          if (!m.detached && m.code === 0 && performance.now() - born > 3000) return detachPane(pane.key)
+          if (!unsent && !m.detached && m.code === 0 && performance.now() - born > 3000) return detachPane(pane.key)
           term.write(`\r\n\x1b[2m[session ended${m.code ? `, exit code ${m.code}` : ''}]\x1b[0m\r\n`)
           notice = { msg: 'Session ended', action: 'Restart', run: restart }
         }
@@ -388,6 +446,10 @@
       hintTakeover()
       return false
     }
+    if (unsent) {
+      toast('Send or discard the unsent keys first')
+      return false
+    }
     if (ready() && (!peers || peers.every((k) => terms.get(k)?.ready()))) return true
     if (!busyNotice) toast('Input not sent: terminal not connected')
     busyNotice = true
@@ -396,18 +458,24 @@
 
   function input(d: string) {
     const typed = !pasting && !report.test(d)
-    if (typed ? !canSend() : !ready()) return
+    if (!typed && !pasting) {
+      if (ready()) sendBytes(enc.encode(d))
+      return
+    }
     if (typed) {
+      if (!peers && writer && !ended && (!ready() || unsent)) {
+        sendInput(enc.encode(keys ? keys.modify(d) : d))
+        return
+      }
+      if (!canSend()) return
       lastTyped = performance.now()
       if (keys) d = keys.modify(d)
-      if (prefs.predictiveEcho !== 'off' && d.length === 1 && pred.preds.length < 128) pred.input(d, screen(), performance.now())
+      if (!probing && Date.now() - heard <= 5000 && prefs.predictiveEcho !== 'off' && d.length === 1 && pred.preds.length < 128) pred.input(d, screen(), performance.now())
       else pred.reset()
       drawPred()
     }
     const b = enc.encode(d)
-    sendBytes(b)
-    // Typing after a quiet spell (back from sleep, say): make sure the keys are going somewhere.
-    if (typed && performance.now() - heard > 5000) probe(3000)
+    sendInput(b)
     if (typed && peers) for (const k of peers) if (k !== pane.key) terms.get(k)!.send(b)
   }
 
@@ -479,6 +547,7 @@
 
   function insert(command: string) {
     if (viewing) return 'Take over before inserting a command.'
+    if (unsent) return 'Send or discard the unsent keys first.'
     if (!ready() || !visible) return 'Reconnect this terminal before inserting a command.'
     if (peers) return 'Stop broadcasting before inserting a command.'
     term.scrollToBottom()
@@ -553,7 +622,7 @@
     screenReaderMode: prefs.screenReaderMode,
     theme,
     cursorStyle: prefs.cursorStyle,
-    cursorBlink: prefs.cursorBlink,
+    cursorBlink: prefs.cursorBlink && !viewport.reducedMotion,
     scrollback: prefs.scrollback,
   })
 
@@ -568,7 +637,22 @@
 
   function appInput(data: string) {
     if (viewing) hintTakeover()
-    else if (data && ready()) sendBytes(enc.encode(data))
+    else if (data && ready() && !unsent) sendInput(enc.encode(data))
+  }
+
+  // xterm's mouse hit testing uses unscaled cells even when a viewer fits a desktop grid with CSS zoom.
+  let files: ReturnType<typeof fileLinks>
+  function tapFile(cell: number, touch: Touch) {
+    const y = Math.floor(cell / term.cols) + 1, x = cell % term.cols + 1
+    let hit = false
+    files.provideLinks(y, (links) => {
+      const file = links?.find(({ range: { start, end } }) =>
+        (y > start.y || x >= start.x) && (y < end.y || x <= end.x))
+      if (!file) return
+      hit = true
+      file.activate(new MouseEvent('click', { clientX: touch.clientX, clientY: touch.clientY }), file.text)
+    })
+    return hit
   }
 
   // Links open on Ctrl+click (⌘+click on macOS) or a tap after the key row's Ctrl; a plain tap shows the target first.
@@ -589,6 +673,8 @@
   function context(x: number, y: number) {
     menu = { x, y, items: [
       { label: 'Copy', hint: hint('copy'), disabled: !term.hasSelection(), run: () => copyText(term.getSelection()) },
+      ...(viewport.mobile && term.hasSelection() && term.buffer.active.type === 'normal'
+        ? [{ label: 'Read selection', run: () => commands.readSelection() }] : []),
       { label: 'Paste', hint: hint('paste'), disabled: !ready(), run: clipboard },
       { label: 'Keyboard selection', hint: hint('copyMode'), run: () => find.selectMode() },
       { label: 'Find…', hint: hint('find'), run: () => find.open() },
@@ -652,8 +738,9 @@
     fit = new FitAddon()
     term.loadAddon(fit)
     term.loadAddon(new WebLinksAddon(openUrl, link))
-    term.registerLinkProvider(fileLinks(term, (y) => commands?.cwdAt(y),
-      (e, path, line, column) => follow(e, line ? `${path}:${line}` : path, () => editAt(pane.key, path, line, column), true), link))
+    files = fileLinks(term, (y) => commands?.cwdAt(y),
+      (e, path, line, column) => follow(e, line ? `${path}:${line}` : path, () => editAt(pane.key, path, line, column), true), link)
+    term.registerLinkProvider(files)
     term.loadAddon(new UnicodeGraphemesAddon())
     // OSC 52 may set the local clipboard but never read it: reads answer ''.
     term.loadAddon(new ClipboardAddon(undefined, { readText: () => '', writeText: (_, t) => void (!viewing && !replaying && t && copyText(t)) }))
@@ -667,6 +754,7 @@
     })
     term.open(el)
     const field = term.textarea!
+    field.autocomplete = 'off' // xterm sets autocorrect/autocapitalize/spellcheck off itself
     field.addEventListener('focus', () => (typing = field.inputMode !== 'none'))
     field.addEventListener('blur', () => {
       typing = false
@@ -761,10 +849,12 @@
     }
     document.addEventListener('visibilitychange', onVisibility)
     window.addEventListener('online', wake)
-    const beat = setInterval(() => performance.now() - heard > 10000 && probe(5000), 10000)
+    window.addEventListener('offline', wake)
+    const beat = setInterval(() => !document.hidden && Date.now() - heard > 10000 && probe(5000, false), 10000)
 
+    const keyId = pane.key
     terms.set(pane.key, {
-      term, ready, send: sendBytes, paste: pasteHere, restart: restartLive,
+      term, ready: () => ready() && !unsent, send: sendInput, paste: pasteHere, restart: restartLive,
       actions: () => context(0, 0),
       lastRange: () => commands?.lastRange(), find: (options) => find.open(options), history: () => commands.history(),
     })
@@ -791,18 +881,24 @@
       clearTimeout(probing)
       clearInterval(beat)
       window.removeEventListener('online', wake)
+      window.removeEventListener('offline', wake)
       window.removeEventListener('pointerup', release)
       window.removeEventListener('pointercancel', release)
       window.removeEventListener('blur', release)
       document.removeEventListener('visibilitychange', onVisibility)
       document.fonts.removeEventListener('loadingdone', onFonts)
-      terms.delete(pane.key)
+      terms.delete(keyId)
+      delete termStatus[keyId]
       ro.disconnect()
       clearTimeout(fitTimer)
       ws?.close()
       glOff()
       term.dispose()
     }
+  })
+
+  $effect(() => {
+    if (mounted && termStatus[pane.key]) termStatus[pane.key].keep = !!unsent || !!commands?.hasDraft()
   })
 
   $effect(() => {
@@ -822,7 +918,9 @@
   $effect(() => {
     if (visible) {
       untrack(seen)
-      untrack(glOn)
+      // CSS zoom changes the WebGL drawing buffer but not xterm's atlas coordinates.
+      // The DOM renderer scales with the reader's grid without blanking a wide session.
+      untrack(viewing ? glOff : glOn)
       requestAnimationFrame(fitNow)
     }
   })
@@ -876,9 +974,9 @@
   <div class="term" class:viewing bind:this={el} role="region" aria-label="Terminal on {paneLabel(pane)}, {viewing ? 'view only' : 'drop files to upload'}" ondragover={dragover} ondrop={drop}></div>
   {#if mounted}
     <Commands bind:this={commands} {term} {pane} {searching} onstart={() => { pred.reset(); drawPred(); cmdStart = performance.now(); cmdTitle = '' }}
-      onfinish={finished} {paste} {insert} />
+      onfinish={finished} onfind={() => find.open()} {paste} {insert} />
     <Find bind:this={find} bind:showing={searching} {term} {pane} lastRange={() => commands.lastRange()} {visible} {focused} />
-    <TerminalTouch {term} {viewing} {fontSize} position={positioner} keys={appInput} zoom={zoomView}
+    <TerminalTouch {term} {viewing} {fontSize} {tapFile} position={positioner} keys={appInput} zoom={zoomView}
       hold={(on) => { selecting = on; flow() }}
       font={(size) => (fontDelta = Math.max(8, Math.min(32, size)) - prefs.fontSize)}
       find={(query) => find.open({ query, regex: false, exact: false, word: false })}
@@ -900,15 +998,21 @@
       </form>
     </Modal>
   {/if}
-  {#if notice || uploads.length}
+  {#if notice || checking || unsent || uploads.length}
     <div class="term-notice" role="status">
+      {#if checking}Checking connection…{/if}
+      {#if unsent}
+        <span>{unsent} {unsent === 1 ? 'key' : 'keys'} not sent</span>
+        <button disabled={!termStatus[pane.key]?.ready || !!peers} onclick={sendHeld}>Send</button>
+        <button onclick={discardInput}>Discard</button>
+      {/if}
       {#each uploads as t (t)}
         <span>{t.frac === 1 ? 'Finishing…' : t.step}{t.frac !== undefined ? ` ${Math.round(t.frac * 100)}%` : ''}</span>
         <button aria-label="Cancel upload of {t.label}" onclick={t.cancel}>Cancel</button>
       {/each}
       {#if notice}
         {notice.msg}
-        <button onclick={notice.run}>{notice.action}</button>
+        <button disabled={!!unsent && !pane.sessionId} onclick={notice.run}>{notice.action}</button>
       {/if}
     </div>
   {/if}
@@ -917,12 +1021,12 @@
       <div class="quick" role="toolbar" aria-label="Terminal shortcuts">
         <button onclick={onpanes}>Panes</button>
         <button onclick={() => find.open()}>Find</button>
-        <button onclick={() => commands.history()}>Commands</button>
+        <button onclick={() => commands.browse()}>Commands</button>
         {#if viewing}
           <button class="primary" disabled={!!notice} onclick={() => connect(true)}>Take over</button>
         {:else}
           <button disabled={!termStatus[pane.key]?.ready} onclick={clipboard}>Paste</button>
-          <button class="primary" disabled={!termStatus[pane.key]?.ready} onclick={typeHere}>Type</button>
+          <button class="primary" disabled={!writer || !pane.sessionId} onclick={typeHere}>Type</button>
         {/if}
       </div>
     {:else if viewing && !notice && !viewport.mobile}
@@ -952,6 +1056,7 @@
   .quick button:active { background: var(--hover); }
   .accessories { flex: none; }
   .mobile:has(:global(.selection)) .accessories { display: none; }
+  .mobile .term-notice button { min-height: 44px; min-width: 44px; }
   .sync::after { content: ''; position: absolute; inset: 0; box-shadow: inset 0 0 0 2px var(--orange); pointer-events: none; z-index: 9; }
   .term-notice { bottom: calc(var(--keys-height, 0px) + 6px); max-height: calc(100% - var(--keys-height, 0px) - 12px); overflow: auto; }
   /* xterm.css paints the viewport black, which shows as a dark fringe at fractional edges of light themes */

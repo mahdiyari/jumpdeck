@@ -4,7 +4,8 @@
 </script>
 
 <script lang="ts">
-  import { onMount } from 'svelte'
+  import { onMount, tick } from 'svelte'
+  import { viewport } from './viewport.svelte'
   import Modal from './Modal.svelte'
   import Backup from './Backup.svelte'
   import { ui, api, askOk, fail, toast, prefs, defaultPrefs, systemFont, themes, termTheme, type Credential, type TermPrefs } from './state.svelte'
@@ -29,8 +30,19 @@
     { id: 'backup', label: 'Backup & restore', icon: 'download' },
   ]
   let section = $state(lastSection)
+  let opened = $state(!viewport.mobile)
+  const index = $derived(viewport.mobile && !opened)
+  let settings: HTMLDivElement
   let backupBusy = $state(false)
   $effect(() => void (lastSection = section))
+
+  async function navigate(id?: string) {
+    if (id) section = id
+    opened = !!id
+    if (!viewport.mobile) return
+    await tick()
+    settings.querySelector<HTMLButtonElement>(id ? '.back' : `nav button[value="${section}"]`)?.focus()
+  }
 
   let totp = $state(ui.totp)
   let creds = $state<Credential[]>([])
@@ -162,13 +174,13 @@
   }
 
   async function delCred(c: Credential) {
-    if (!confirm(`Delete credential "${c.name}"?`)) return
+    if (!await askOk('Delete credential?', c.name, 'Delete', true)) return
     await api('DELETE', `/api/credentials/${c.id}`).catch(fail)
     loadCreds()
   }
 
   async function delKnown(k: Known) {
-    if (!confirm(`Forget the host key of ${k.host}:${k.port}? The next connection will ask you to trust it again.`)) return
+    if (!await askOk(`Forget the host key of ${k.host}:${k.port}?`, 'The next connection will ask you to trust it again.', 'Forget', true)) return
     await api('DELETE', `/api/known_hosts?host=${encodeURIComponent(k.host)}&port=${k.port}`).catch(fail)
     loadKnown()
   }
@@ -183,20 +195,28 @@
 {/snippet}
 
 {#snippet toggle(checked: boolean, label: string, set: (on: boolean) => void)}
-  <input type="checkbox" role="switch" class="switch" aria-label={label} {checked} onchange={(e) => set(e.currentTarget.checked)} />
+  <label class="toggle">
+    <input type="checkbox" role="switch" class="switch" aria-label={label} {checked} onchange={(e) => set(e.currentTarget.checked)} />
+  </label>
 {/snippet}
 
-<Modal title="Settings" {onclose} full locked={backupBusy}>
-  <div class="settings">
-    <nav aria-label="Settings sections">
-      {#each sections as s (s.id)}
-        <button class:on={section === s.id} disabled={backupBusy} aria-current={section === s.id ? 'page' : undefined} onclick={() => (section = s.id)}>
-          <Icon name={s.icon} />{s.label}
-        </button>
-      {/each}
-    </nav>
+<Modal title="Settings" {onclose} full locked={backupBusy} onback={viewport.mobile && opened ? () => navigate() : undefined}>
+  <div class="settings" class:pages={viewport.mobile} bind:this={settings}>
+    {#if !viewport.mobile || index}
+      <nav aria-label="Settings sections">
+        {#each sections as s (s.id)}
+          <button value={s.id} class:on={!index && section === s.id} disabled={backupBusy} aria-current={!index && section === s.id ? 'page' : undefined} onclick={() => navigate(s.id)}>
+            <Icon name={s.icon} />{s.label}
+          </button>
+        {/each}
+      </nav>
+    {/if}
 
+    {#if !index}
     <div class="content">
+      {#if viewport.mobile}
+        <button class="back" disabled={backupBusy} onclick={() => navigate()}>← Back to settings</button>
+      {/if}
       {#if section === 'appearance'}
         <div class="head"><h3>Appearance</h3><p class="muted">How Jumpdeck and its terminals look. Changes apply right away and are saved in this browser.</p></div>
 
@@ -356,6 +376,7 @@
               <input
                 class="short"
                 type="number"
+                inputmode="numeric"
                 min="1000"
                 max="100000"
                 step="1000"
@@ -374,7 +395,7 @@
               {#if notifyPerm === 'denied'}<span class="warn-text">Notifications are blocked for this site; allow them in the browser's site settings.</span>{/if}
             </div>
             <div class="ctl">
-              <button onclick={testNotify} disabled={notifyPerm === 'denied'} title={notifyPerm === 'denied' ? 'Notifications are blocked for this site' : undefined}>Test</button>
+              <button aria-label="Test notification" onclick={testNotify} disabled={notifyPerm === 'denied'} title={notifyPerm === 'denied' ? 'Notifications are blocked for this site' : undefined}>Test</button>
               {@render toggle(prefs.notifyLongCommands, 'Notify when long commands finish', setNotify)}
             </div>
           </div>
@@ -385,7 +406,7 @@
               <span class="muted">A short chime when a long command finishes in a tab you're not looking at; lower when it failed.</span>
             </div>
             <div class="ctl">
-              <button onclick={() => chime()}>Test</button>
+              <button aria-label="Test sound" onclick={() => chime()}>Test</button>
               {@render toggle(prefs.notifySound, 'Play a sound when long commands finish', (on) => (prefs.notifySound = on))}
             </div>
           </div>
@@ -485,11 +506,12 @@
         <div class="head"><h3>Security</h3><p class="muted">Your Jumpdeck password also unlocks the stored keys and passwords.</p></div>
 
         <h4>Password</h4>
-        <form class="box form-group" onsubmit={changePassword}>
-          <label>Current password <input type="password" bind:value={pw.old} required autocomplete="current-password" /></label>
+        <form class="box form-group" method="post" onsubmit={changePassword}>
+          <input hidden name="username" autocomplete="username" value="Jumpdeck" />
+          <label>Current password <input type="password" name="password" bind:value={pw.old} required autocomplete="current-password" /></label>
           <div class="two">
-            <label>New password <input type="password" bind:value={pw.new} required minlength="8" autocomplete="new-password" /></label>
-            <label>Confirm new password <input type="password" bind:value={pw.confirm} required autocomplete="new-password" /></label>
+            <label>New password <input type="password" name="new-password" bind:value={pw.new} required minlength="8" autocomplete="new-password" /></label>
+            <label>Confirm new password <input type="password" name="confirm-password" bind:value={pw.confirm} required autocomplete="new-password" /></label>
           </div>
           <div class="actions"><button class="primary">Change password</button></div>
         </form>
@@ -514,8 +536,8 @@
                 <dd><code class="wrap">{totpSetup.uri}</code> <button type="button" class="icon" aria-label="Copy URI" onclick={() => copyText(totpSetup!.uri)}><Icon name="copy" /></button></dd>
               </dl>
               <div class="inline">
-                <label class="grow">Code <input bind:value={totpCode} inputmode="numeric" autocomplete="one-time-code" pattern={'[0-9]{6}'} maxlength="6" required /></label>
-                <button type="button" onclick={() => (totpSetup = null)}>Cancel</button>
+                <label class="grow">Authenticator code <input bind:value={totpCode} inputmode="numeric" autocomplete="one-time-code" pattern={'[0-9]{6}'} maxlength="6" enterkeyhint="done" required /></label>
+                <button type="button" onclick={() => { totpSetup = null; totpCode = '' }}>Cancel</button>
                 <button class="primary">Turn on</button>
               </div>
             </form>
@@ -555,7 +577,7 @@
             {#if cf.kind === 'key'}
               <label>
                 Private key (PEM){cf.id ? ', leave empty to keep' : ''}
-                <textarea bind:value={cf.secret} rows="6" required={!cf.id} spellcheck="false" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
+                <textarea bind:value={cf.secret} rows="6" required={!cf.id} spellcheck="false" autocapitalize="off" autocorrect="off" autocomplete="off" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
               </label>
               <label>Passphrase (only for encrypted keys) <input type="password" bind:value={cf.passphrase} autocomplete="off" /></label>
             {:else}
@@ -587,8 +609,11 @@
                     <span class="muted">Password</span>
                   {/if}
                 </div>
-                <button onclick={() => (cf = { id: c.id, name: c.name, kind: c.kind, secret: '', passphrase: '' })}>Edit</button>
-                <button class="danger" onclick={() => delCred(c)}>Delete</button>
+                <button aria-label="Edit {c.name}" onclick={() => {
+                  cf = { id: c.id, name: c.name, kind: c.kind, secret: '', passphrase: '' }
+                  if (viewport.mobile) tick().then(() => settings.querySelector('form')?.scrollIntoView())
+                }}>Edit</button>
+                <button class="danger" aria-label="Delete {c.name}" onclick={() => delCred(c)}>Delete</button>
               </li>
             {/each}
           </ul>
@@ -609,7 +634,7 @@
                   <span class="muted"><span class="mono">{k.keyType}</span> · trusted {new Date(k.firstSeen * 1000).toLocaleDateString()}</span>
                   <code class="fp" title={k.fingerprint}>{k.fingerprint}</code>
                 </div>
-                <button class="danger" onclick={() => delKnown(k)}>Forget</button>
+                <button class="danger" aria-label="Forget {k.host}:{k.port}" onclick={() => delKnown(k)}>Forget</button>
               </li>
             {/each}
           </ul>
@@ -618,6 +643,7 @@
         {/if}
       {/if}
     </div>
+    {/if}
   </div>
 </Modal>
 
@@ -673,7 +699,6 @@
   .cursor.underline { box-shadow: inset 0 -2px var(--c); }
   .cursor.blink { animation: blink 1s step-end infinite; }
   @keyframes blink { 50% { opacity: 0; } }
-  @media (prefers-reduced-motion: reduce) { .cursor.blink { animation: none; } }
 
   .themes { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; }
   .theme { display: flex; flex-direction: column; gap: 6px; padding: 6px; border: 1px solid var(--line); border-radius: 8px; cursor: pointer; color: var(--muted); }
@@ -708,11 +733,29 @@
   .blank { padding: 28px; text-align: center; border: 1px dashed var(--line); border-radius: 8px; margin: 0; }
   input[type='search'] { width: 200px; }
 
+  .pages { grid-template-columns: minmax(0, 1fr); }
+  .pages nav { border: 0; }
+  .pages nav button { flex: none; min-height: 48px; color: var(--fg); font-size: 15px; }
+  .pages nav button::after { content: '›'; margin-left: auto; color: var(--muted); }
+  .back { margin-bottom: 12px; color: var(--accent); }
+  @container (min-height: 320px) {
+    .back { position: sticky; top: 0; z-index: 1; }
+    .pages .content { scroll-padding-top: 52px; }
+  }
+  .toggle { display: grid; place-items: center; cursor: pointer; }
+  .pages .toggle, .pages .seg label { min-width: 44px; min-height: 44px; }
+  .pages .seg label { display: grid; place-items: center; }
+  .pages :is(.pub code, .fp) { white-space: normal; overflow-wrap: anywhere; }
+  .pages .pub { flex-direction: column; align-items: flex-start; }
   @container (max-width: 760px) {
-    .settings { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
-    nav { flex-direction: row; overflow-x: auto; border-right: 0; border-bottom: 1px solid var(--line); padding: 6px; }
+    .settings:not(.pages) { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+    .settings:not(.pages) nav { flex-direction: row; overflow-x: auto; border-right: 0; border-bottom: 1px solid var(--line); padding: 6px; }
     nav button { flex: none; }
     nav button.on { box-shadow: inset 0 -2px var(--accent); }
+    .list li { flex-wrap: wrap; }
+    .list .info { flex-basis: calc(100% - 44px); }
+    .inline .grow { flex-basis: 100%; }
+    .form-group :is(label, input, select) { min-width: 0; }
     .content { padding: 16px; }
     .item { flex-direction: column; align-items: stretch; gap: 8px; }
     .ctl, .inline, .actions, .head.with-action { flex-wrap: wrap; }

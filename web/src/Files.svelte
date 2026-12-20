@@ -31,10 +31,15 @@
   let loading = $state(false)
   let err = $state('')
   const selected = new SvelteSet<string>()
-  // Back clears a multi-selection. A single highlighted row is just the cursor: a watcher for it would sit above the
-  // action sheet that a long press opens on it, so Back would clear the row instead of closing the sheet.
+  let selecting = $state(false)
+  let details = $state<Entry | null>(null)
+  function clearSelection() {
+    selecting = false
+    selected.clear()
+  }
   $effect(() => {
-    if (visible && selected.size > 1) return watchBack(() => selected.clear())
+    if (selecting && !viewport.mobile) selecting = false
+    if (visible && (selecting || selected.size > 1)) return watchBack(clearSelection)
   })
   let cursor = $state('') // the row the keyboard is on
   let anchor = '' // where a Shift range starts
@@ -67,7 +72,7 @@
   })
   const chosen = $derived(shown.filter((e) => selected.has(e.name)))
   const hiddenCount = $derived(entries.length - shown.length)
-  const cut = $derived(clip.move && clip.hostId === pane.hostId ? new Set(clip.paths) : new Set<string>())
+  const cut = $derived(clip.move && clip.hostId === pane.hostId && clip.root === !!pane.sudo ? new Set(clip.paths) : new Set<string>())
 
   function toggleRoot() {
     pane.sudo = !pane.sudo || undefined
@@ -91,7 +96,9 @@
     try {
       const r = await api<{ path: string; entries: Entry[] }>('GET', `${base}?path=${encodeURIComponent(p)}`)
       if (r.path !== path) {
-        selected.clear()
+        clearSelection()
+        menu = null
+        details = null
         cursor = anchor = ''
         grid?.parentElement?.scrollTo(0, 0)
       }
@@ -153,6 +160,11 @@
   // A dialog opened from the menu can't hand focus back (the menu is gone by then): the list takes it.
   const refocus = <T,>(v: T) => (grid?.focus(), v)
 
+  async function editPath() {
+    const p = refocus(await askText('Path', path, 'Go'))
+    if (p) load(p)
+  }
+
   async function mkdir() {
     const n = refocus(await askText('New folder', '', 'Create'))
     if (!n) return
@@ -206,11 +218,13 @@
     clip.root = !!pane.sudo
     clip.paths = list.map((e) => abs(e.name))
     clip.move = move
-    toast(`${move ? 'Cut' : 'Copied'} ${list.length === 1 ? list[0].name : `${list.length} items`}: paste in any Files pane`)
+    if (viewport.mobile) clearSelection()
+    else toast(`${move ? 'Cut' : 'Copied'} ${list.length === 1 ? list[0].name : `${list.length} items`}: paste in any Files pane`)
   }
 
+  const canPaste = $derived(clip.paths.length > 0 && (!viewport.mobile || (!!path && !loading && !err)))
   function paste(dir = path) {
-    pasteFiles(pane.key, clip.hostId, clip.root, clip.paths, clip.move, pane.hostId, !!pane.sudo, dir)
+    if (canPaste) pasteFiles(pane.key, clip.hostId, clip.root, clip.paths, clip.move, pane.hostId, !!pane.sudo, dir)
   }
 
   // Dragging rows (mouse or pen) onto a folder row, a crumb or any Files pane: a move within one host, a copy to
@@ -219,8 +233,34 @@
   let press: { x: number; y: number; e: Entry } | null = null
   let swallowClick = false
 
+  let hold: { timer: number; x: number; y: number } | undefined
+  let held = false
+  function cancelHold() {
+    if (!hold) return
+    clearTimeout(hold.timer)
+    hold = undefined
+  }
+  onMount(() => cancelHold)
+
   function rowDown(e: Entry, ev: PointerEvent) {
-    if (ev.button !== 0 || ev.pointerType === 'touch' || ev.shiftKey || ev.ctrlKey || ev.metaKey) return
+    cancelHold()
+    held = false
+    if (ev.button !== 0 || ev.shiftKey || ev.ctrlKey || ev.metaKey) return
+    if (ev.pointerType === 'touch') {
+      if (!viewport.mobile || !ev.isPrimary) return
+      const row = ev.currentTarget as HTMLElement
+      const timer = window.setTimeout(() => {
+        hold = undefined
+        if (!visible || !row.isConnected) return
+        held = true
+        if (!selecting) selected.clear()
+        selecting = true
+        selected.add(e.name)
+        cursor = anchor = e.name
+      }, 450)
+      hold = { timer, x: ev.clientX, y: ev.clientY }
+      return
+    }
     press = { x: ev.clientX, y: ev.clientY, e }
     addEventListener('pointermove', dragMove)
     addEventListener('pointerup', dragEnd)
@@ -289,13 +329,14 @@
   }
 
   function rowMenu(e: Entry, x: number, y: number) {
-    if (!selected.has(e.name)) pick(e.name)
+    if (!selecting && !selected.has(e.name)) pick(e.name)
     cursor = e.name
     const list = targets(e)
     const one = list.length === 1
     const items: MenuItem[] = [
       { label: e.isDir ? 'Open' : 'Edit', icon: e.isDir ? 'folder' : 'pencil', hint: 'Enter', disabled: !one, run: () => open(e) },
     ]
+    if (viewport.mobile && one) items.push({ label: 'Details', run: () => (details = e) })
     if (e.isDir) items.push({ label: 'Open terminal here', icon: 'terminal', disabled: !one, run: () => onterminal(abs(e.name)) })
     items.push(
       { label: one ? 'Download' : `Download ${list.length} as zip`, icon: 'download', run: () => download(list) },
@@ -303,7 +344,7 @@
       { label: 'Cut', icon: 'scissors', hint: 'Ctrl+X', run: () => toClip(list, true) },
       { label: 'Copy', icon: 'copy', hint: 'Ctrl+C', run: () => toClip(list, false) },
     )
-    if (e.isDir && one) items.push({ label: 'Paste into folder', icon: 'clipboard-paste', disabled: !clip.paths.length, run: () => paste(abs(e.name)) })
+    if (e.isDir && one) items.push({ label: 'Paste into folder', icon: 'clipboard-paste', disabled: !canPaste, run: () => paste(abs(e.name)) })
     items.push(
       '-',
       { label: 'Rename…', icon: 'pencil', hint: 'F2', disabled: !one, run: () => rename(e) },
@@ -324,7 +365,7 @@
         { label: 'New folder…', icon: 'folder-plus', run: mkdir },
         { label: 'New file…', icon: 'file-plus', run: newFile },
         { label: 'Upload…', icon: 'upload', run: () => picker.click() },
-        { label: 'Paste', icon: 'clipboard-paste', hint: 'Ctrl+V', disabled: !clip.paths.length, run: () => paste() },
+        { label: 'Paste', icon: 'clipboard-paste', hint: 'Ctrl+V', disabled: !canPaste, run: () => paste() },
         '-',
         { label: 'Open terminal here', icon: 'terminal', run: () => onterminal(path) },
         { label: 'Copy path', icon: 'copy', run: () => copyText(path) },
@@ -332,22 +373,30 @@
         { label: 'Refresh', icon: 'refresh-cw', run: () => load(path) },
       ],
     }
+    if (viewport.mobile) {
+      if (linked || linkable) menu.items.push({ label: 'Follow the terminal', checked: !!linked, run: () => (pane.link = linked ? undefined : linkable) })
+      menu.items.push({ label: 'Work as root (sudo)', checked: !!pane.sudo, run: toggleRoot }, '-')
+      for (const k of ['name', 'size', 'mtime'] as const) {
+        const label = { name: 'Name', size: 'Size', mtime: 'Modified' }[k]
+        const current = ariaSort(k)
+        menu.items.push({ label: `Sort by ${label}${current ? (pane.desc ? ' ↓' : ' ↑') : ''}`, checked: !!current, run: () => sortBy(k) })
+      }
+    }
   }
 
   function click(e: Entry, ev: MouseEvent) {
-    if (swallowClick) return
+    if (swallowClick || held) return
     grid.focus()
     if (ev.shiftKey && anchor) {
       const [a, b] = [shown.findIndex((x) => x.name === anchor), shown.findIndex((x) => x.name === e.name)].sort((x, y) => x - y)
       if (!(ev.ctrlKey || ev.metaKey)) selected.clear()
       for (const x of shown.slice(a, b + 1)) selected.add(x.name)
       cursor = e.name
-    } else if (ev.ctrlKey || ev.metaKey) {
+    } else if (selecting || ev.ctrlKey || ev.metaKey) {
       if (selected.has(e.name)) selected.delete(e.name)
       else selected.add(e.name)
       cursor = anchor = e.name
     } else if (viewport.input === 'touch') {
-      // A tap opens, as in any phone file manager; a long press or ⋯ has the actions.
       pick(e.name)
       open(e)
     } else pick(e.name)
@@ -384,8 +433,8 @@
     else if (k === 'Backspace') load(parent())
     else if (k === 'Delete') del(targets(cur))
     else if (k === 'F2' && cur) rename(cur)
-    else if (k === ' ' && cur && mod) selected.has(cur.name) ? selected.delete(cur.name) : selected.add(cur.name)
-    else if (k === 'Escape') selected.clear()
+    else if (k === ' ' && cur && (mod || selecting)) selected.has(cur.name) ? selected.delete(cur.name) : selected.add(cur.name)
+    else if (k === 'Escape') clearSelection()
     else if (mod && k === 'a') shown.forEach((x) => selected.add(x.name))
     else if (mod && k === 'c') toClip(targets(cur), false)
     else if (mod && k === 'x') toClip(targets(cur), true)
@@ -433,8 +482,22 @@
   const flip = (b: number) => chmodFor && (chmodFor.mode ^= b)
 </script>
 
-<div class="files">
+<div class="files" class:mobile={viewport.mobile}>
   <div class="toolbar" class:root={pane.sudo}>
+    {#if viewport.mobile}
+      {#if selecting}
+        <button onclick={clearSelection}>Done</button>
+        <span class="grow" role="status">{chosen.length} selected</span>
+        <button onclick={() => shown.forEach((e) => selected.add(e.name))}>Select all</button>
+        <button disabled={!chosen.length} onclick={() => rowMenu(chosen[0], 0, 0)}>Actions</button>
+      {:else}
+        <button class="icon" aria-label="Parent folder" disabled={!path || path === '/'} onclick={() => load(parent())}><Icon name="arrow-up" /></button>
+        {#if pane.sudo}<span class="root-badge">root</span>{/if}
+        <button class="link path" aria-label="Edit path: {path}" onclick={editPath}><bdi>{path || '/'}</bdi></button>
+        <button onclick={() => { selected.clear(); selecting = true }}>Select</button>
+        <button class="icon" aria-label="Folder actions" onclick={() => bgMenu(0, 0)}><Icon name="ellipsis" /></button>
+      {/if}
+    {:else}
     <button class="icon" title="Parent folder (Backspace)" aria-label="Parent folder" disabled={path === '/'} onclick={() => load(parent())}><Icon name="arrow-up" /></button>
     <button class="icon" title="Refresh" aria-label="Refresh" onclick={() => load(path)}><Icon name="refresh-cw" /></button>
     {#if pane.sudo}<span class="root-badge" title="Working as root, through sudo">root</span>{/if}
@@ -464,6 +527,7 @@
     {/if}
     <button class="icon" class:on={pane.sudo} title={pane.sudo ? 'Working as root (sudo): click to go back to your user' : 'Work as root, through sudo'} aria-label="Work as root" aria-pressed={!!pane.sudo} onclick={toggleRoot}><Icon name="shield" /></button>
     <button class="icon" class:on={!pane.hideDot} title="Show hidden files" aria-label="Show hidden files" aria-pressed={!pane.hideDot} onclick={() => (pane.hideDot = !pane.hideDot)}><Icon name="eye" /></button>
+    {/if}
     <input type="file" multiple hidden bind:this={picker} onchange={() => (send(asUploads(picker.files ?? [])), (picker.value = ''))} />
   </div>
 
@@ -494,7 +558,7 @@
     ondragleave={(e) => !e.currentTarget.contains(e.relatedTarget as Node) && (dragging = false)}
     ondrop={(e) => drop(e)}
     oncontextmenu={(e) => (e.preventDefault(), bgMenu(e.clientX, e.clientY))}
-    onclick={(e) => e.target === e.currentTarget && selected.clear()}
+    onclick={(e) => e.target === e.currentTarget && clearSelection()}
   >
     <table
       bind:this={grid}
@@ -505,6 +569,7 @@
       tabindex="0"
       onkeydown={keydown}
     >
+      {#if !viewport.mobile}
       <thead>
         <tr>
           <th aria-sort={ariaSort('name')}><button class="sort" onclick={() => sortBy('name')}>Name</button></th>
@@ -515,7 +580,12 @@
           <th><span class="sr">Actions</span></th>
         </tr>
       </thead>
-      <tbody>
+      {/if}
+      <tbody
+        onpointermove={(ev) => hold && Math.hypot(ev.clientX - hold.x, ev.clientY - hold.y) >= 8 && cancelHold()}
+        onpointerup={cancelHold}
+        onpointercancel={cancelHold}
+      >
         {#each shown as e (e.name)}
           <tr
             id={rowId(e.name)}
@@ -526,24 +596,43 @@
             data-drop={e.isDir ? dropKey(abs(e.name)) : undefined}
             onpointerdown={(ev) => rowDown(e, ev)}
             onclick={(ev) => click(e, ev)}
-            ondblclick={() => open(e)}
-            oncontextmenu={(ev) => (ev.preventDefault(), ev.stopPropagation(), rowMenu(e, ev.clientX, ev.clientY))}
+            ondblclick={() => !selecting && viewport.input !== 'touch' && open(e)}
+            oncontextmenu={(ev) => {
+              ev.preventDefault()
+              ev.stopPropagation()
+              if (!viewport.mobile || viewport.input !== 'touch') rowMenu(e, ev.clientX, ev.clientY)
+            }}
             ondragover={e.isDir ? (ev) => hasFiles(ev) && (ev.preventDefault(), (dragging = true), (dropRow = e.name)) : undefined}
             ondragleave={e.isDir ? () => dropRow === e.name && (dropRow = '') : undefined}
             ondrop={e.isDir ? (ev) => drop(ev, abs(e.name)) : undefined}
           >
             <td class="name" class:dir={e.isDir} title={e.isLink ? `${e.name} → ${e.target ?? '?'}` : e.name}>
-              <div><Icon name={e.isDir ? 'folder' : 'file'} size={14} /><span class="n">{e.name}</span>{#if e.isLink}<span class="muted link-to">→ {e.target}</span>{/if}</div>
+              {#if viewport.mobile}
+                <div>
+                  {#if selecting}<span class="mark">{#if selected.has(e.name)}<Icon name="check" size={16} />{/if}</span>{/if}
+                  <Icon name={e.isDir ? 'folder' : 'file'} size={18} />
+                  <div class="summary">
+                    <div class="n">{e.name}</div>
+                    <div class="muted">{e.isDir ? 'Folder' : fmtBytes(e.size)} · {dateFmt.format(e.mtime * 1000)}{e.isLink ? ' · Link' : ''}</div>
+                  </div>
+                </div>
+              {:else}
+                <div><Icon name={e.isDir ? 'folder' : 'file'} size={14} /><span class="n">{e.name}</span>{#if e.isLink}<span class="muted link-to">→ {e.target}</span>{/if}</div>
+              {/if}
             </td>
+            {#if !viewport.mobile}
             <td class="num">{e.isDir ? '' : fmtBytes(e.size)}</td>
             <td class="mono perm" title={e.mode}>{e.perm}</td>
             <td class="owner" title="owner {e.owner}, group {e.group}">{e.owner === e.group ? e.owner : `${e.owner}:${e.group}`}</td>
             <td>{dateFmt.format(e.mtime * 1000)}</td>
-            <td class="row-actions">
+            {/if}
+            <td class="row-actions" class:always={viewport.mobile}>
               <button
                 class="icon"
                 tabindex="-1"
                 title="Actions"
+                onpointerdown={(ev) => ev.stopPropagation()}
+                ondblclick={(ev) => ev.stopPropagation()}
                 aria-label="Actions for {e.name}"
                 onclick={(ev) => {
                   ev.stopPropagation()
@@ -554,12 +643,19 @@
             </td>
           </tr>
         {:else}
-          {#if !loading && !err}<tr><td colspan="6" class="muted">{hiddenCount ? `Only hidden files here (${hiddenCount}).` : 'Empty folder. Drop files here to upload.'}</td></tr>{/if}
+          {#if !loading && !err}<tr><td colspan={viewport.mobile ? 2 : 6} class="muted">{hiddenCount ? `Only hidden files here (${hiddenCount}).` : viewport.mobile ? 'Empty folder.' : 'Empty folder. Drop files here to upload.'}</td></tr>{/if}
         {/each}
       </tbody>
     </table>
   </div>
 
+  {#if viewport.mobile && clip.paths.length}
+    <footer class="paste">
+      <span role="status">{clip.paths.length} {clip.move ? 'cut' : 'copied'} from <bdi>{hostName(clip.hostId)}</bdi>{clip.root ? ' (root)' : ''}</span>
+      <button disabled={!canPaste} class="primary" onclick={() => paste()}>Paste here</button>
+      <button onclick={() => (clip.paths = [])}>Cancel</button>
+    </footer>
+  {:else}
   <footer class="status muted">
     <span>{shown.length} {shown.length === 1 ? 'item' : 'items'}{hiddenCount ? `, ${hiddenCount} hidden` : ''}</span>
     {#if chosen.length}
@@ -569,6 +665,7 @@
       <span class="clip">· {clip.paths.length} {clip.move ? 'cut' : 'copied'}{clip.hostId === pane.hostId ? '' : ` on ${hostName(clip.hostId)}`}</span>
     {/if}
   </footer>
+  {/if}
 </div>
 
 {#if dnd.on && dnd.owner === pane.key}
@@ -579,6 +676,20 @@
 
 {#if menu}
   <Menu {...menu} onclose={() => (menu = null)} />
+{/if}
+
+{#if details}
+  <Modal title="Details" onclose={() => ((details = null), grid.focus())}>
+    <dl class="kv">
+      <dt>Name</dt><dd>{details.name}</dd>
+      {#if details.isLink}<dt>Link target</dt><dd>{details.target ?? '?'}</dd>{/if}
+      {#if !details.isDir}<dt>Size</dt><dd>{fmtBytes(details.size)}</dd>{/if}
+      <dt>Modified</dt><dd>{dateFmt.format(details.mtime * 1000)}</dd>
+      <dt>Permissions</dt><dd class="mono">{details.perm} ({details.mode})</dd>
+      <dt>Owner</dt><dd>{details.owner}</dd>
+      <dt>Group</dt><dd>{details.group}</dd>
+    </dl>
+  </Modal>
 {/if}
 
 {#if chmodFor}
@@ -658,7 +769,19 @@
   .link-to { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 12px; }
   .row-actions .icon { padding: 0 4px; }
   :global([data-touch-ui]) tbody td { height: 44px; }
-  :global([data-touch-ui]) .row-actions .icon { min-width: 44px; min-height: 40px; }
+  :global([data-touch-ui]) .row-actions .icon, .mobile button { min-width: 44px; min-height: 44px; }
+  .mobile .toolbar { flex-wrap: nowrap; padding: 2px 4px; }
+  .mobile .path { flex: 1; direction: rtl; text-align: left; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-family: var(--mono); }
+  .mobile .tasks { max-height: 25%; overflow: auto; }
+  .mobile tbody { -webkit-touch-callout: none; }
+  .mobile td.name { height: 56px; }
+  .mobile .row-actions { padding: 0 4px; }
+  .summary { min-width: 0; }
+  .summary .muted { margin-top: 2px; font-size: 12px; white-space: normal; }
+  .mark { flex: none; width: 18px; height: 18px; border: 1px solid var(--muted); border-radius: 4px; color: var(--accent); }
+  .paste { display: flex; align-items: center; gap: 6px; padding: 4px 8px; border-top: 1px solid var(--line); background: var(--bg2); }
+  .paste span { flex: 1; min-width: 0; overflow-wrap: anywhere; max-height: 4.5em; overflow: auto; }
+  .paste button { flex: none; }
   .status { display: flex; gap: 6px; padding: 2px 10px; border-top: 1px solid var(--line); font-size: 12px; background: var(--bg2); white-space: nowrap; overflow: hidden; }
   .perms { width: auto; margin-bottom: 8px; }
   .perms td, .perms th { text-align: center; border: 0; position: static; background: none; }

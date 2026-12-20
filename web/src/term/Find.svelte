@@ -17,6 +17,7 @@
   let options = $state<FindOptions>({ query: '', regex: false, exact: false, word: false })
   let scope = $state('pane')
   const all = $derived(scope === 'all')
+  const unloaded = $derived(all && showing ? ws.panes.filter((p) => p.type === 'term' && !termStatus[p.key]) : [])
   let results = $state.raw<Result[]>([])
   let current = $state(0)
   let busy = $state(false)
@@ -90,7 +91,7 @@
     }
     const summary = all
     const last = scope === 'last'
-    const targets = summary ? ws.panes.filter((p) => p.type === 'term').sort((a, b) => a.hostId - b.hostId).flatMap((p) => {
+    const targets = summary ? ws.panes.filter((p) => p.type === 'term' && termStatus[p.key]).sort((a, b) => a.hostId - b.hostId).flatMap((p) => {
       const t = terms.get(p.key)
       return t ? [{ key: p.key, term: t.term }] : []
     }) : [{ key: pane.key, term }]
@@ -345,6 +346,18 @@
       {/if}
     </div>
     {#if error}<span class="error" role="status">{error}</span>{/if}
+    {#if unloaded.length}
+      <details>
+        <summary>{unloaded.length} not loaded · open to search</summary>
+        {#each unloaded as p (p.key)}
+          <button onclick={() => {
+            showing = false
+            focusPane(p.key)
+            tick().then(() => terms.get(p.key)?.find({ ...options }))
+          }}>{paneName(p)}</button>
+        {/each}
+      </details>
+    {/if}
     {#if groups.length}
       <div class="results" bind:this={list}>
         {#each groups as { pane: p, result }, i (p.key)}
@@ -394,6 +407,15 @@
   :global([data-touch-ui]) .touch-move { display: flex; gap: 2px; }
   .touch-move button { min-width: 44px; min-height: 44px; }
   .touch-move [aria-pressed=true] { background: var(--primary); color: var(--on-primary); }
+  details button { display: block; width: 100%; text-align: left; overflow-wrap: anywhere; }
+  summary { cursor: pointer; color: var(--muted); }
+  :global([data-touch-ui]) :is(.term-search button, select, input, summary) { min-height: 44px; min-width: 44px; }
+  :global([data-touch-ui]) summary { padding: 12px 4px; }
+  :global([data-touch-ui]) .controls :is(input, select) { min-width: 0; }
+  :global([data-touch-ui]) .controls { flex-wrap: wrap; }
+  :global([data-touch-ui]) .controls span { max-width: 30%; overflow-wrap: anywhere; white-space: normal; }
+  :global([data-touch-ui]) .controls input { flex-basis: 72px; }
+  :global([data-touch-ui]) .controls select { flex-basis: 112px; }
   .results { overflow-y: auto; }
   .results h3 { margin: 6px 4px 2px; font-size: 11px; }
   .results button { display: grid; grid-template-columns: 1fr auto; width: 100%; text-align: left; border: 0; background: none; }

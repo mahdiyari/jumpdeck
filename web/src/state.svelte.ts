@@ -56,6 +56,7 @@ export type HostKey = {
 export type TermStatus = {
   ready?: boolean
   viewOnly?: boolean
+  keep?: boolean // a viewer with a local draft or unsent input must stay mounted
   kind?: Session['kind']
   latency?: number
   connection?: string

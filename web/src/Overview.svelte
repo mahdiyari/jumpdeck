@@ -27,6 +27,7 @@
     {@const bad = problems(h, m)}
     <button class="card" class:alert={bad.length > 0} onclick={() => stats(h)} title="Open stats for {h.name}">
       <div class="top">
+        <span class="sr">Open stats for</span>
         <span class="dot {dot(h)}"></span>
         <strong class="name">{h.name}</strong>
         {#if last}<Spark values={m.samples.map((x) => x.cpu)} />{/if}
@@ -58,7 +59,7 @@
 </div>
 
 <style>
-  .overview { overflow: auto; padding: 16px; background: var(--bg); display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 12px; align-content: start; }
+  .overview { overflow: auto; padding: 16px; background: var(--bg); display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 250px), 1fr)); gap: 12px; align-content: start; }
   /* A button sizes to its content, not its grid cell: width 100% holds it to the cell so long text gets an ellipsis. */
   .card { width: 100%; min-width: 0; display: flex; flex-direction: column; gap: 6px; padding: 12px 14px; text-align: left; white-space: normal; background: var(--bg2); border: 1px solid var(--line); border-radius: 8px; }
   .card:hover:not(:disabled) { background: var(--bg2); border-color: var(--muted); }
@@ -72,4 +73,5 @@
   .meter { display: inline-block; vertical-align: middle; width: 60px; height: 6px; margin-right: 6px; border-radius: 3px; background: var(--bg3); overflow: hidden; }
   .meter > span { display: block; height: 100%; max-width: 100%; background: var(--accent); }
   .problem { font-size: 12px; color: var(--bad); }
+  :global(:root:is([data-compact], [data-touch])) .card :is(.name, .sub, dd, .problem) { white-space: normal; overflow-wrap: anywhere; }
 </style>

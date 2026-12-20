@@ -146,7 +146,10 @@ export function splitPane(at: string, dir?: Split['dir'], type: Pane['type'] = '
 export function editFile(from: string, path: string) {
   const f = paneOf(from)
   const sudo = !!f?.sudo
-  const p = ws.panes.find((x) => x.type === 'edit' && x.hostId === f?.hostId && x.path === path && !!x.sudo === sudo)
+  const sameFile = (x: Pane) => x.type === 'edit' && x.hostId === f?.hostId && x.path === path
+  // A terminal link can return to a file already elevated in the editor. Files keeps its explicit privilege.
+  const p = ws.panes.find((x) => sameFile(x) && !!x.sudo === sudo)
+    ?? (viewport.mobile && f?.type === 'term' && path.startsWith('/') ? ws.panes.find(sameFile) : undefined)
   const s = p && spaceOf(p.key)
   if (!p || !s) return splitPane(from, undefined, 'edit', { path, sudo: sudo || undefined })
   focusPane(p.key)

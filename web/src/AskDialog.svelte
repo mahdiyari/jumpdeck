@@ -14,7 +14,7 @@
   }
 
   function enter(e: KeyboardEvent) {
-    if (e.key !== 'Enter') return
+    if (e.key !== 'Enter' || e.isComposing) return
     e.preventDefault()
     form.querySelector<HTMLButtonElement>('button.primary, button.danger')?.click()
   }
@@ -35,7 +35,7 @@
   {/if}
   {#if q.input !== undefined}
     <!-- svelte-ignore a11y_autofocus (the dialog's only field, opened by the user's own action) -->
-    <input class="ask-input" type={q.secret ? 'password' : 'text'} bind:value aria-label={q.title} spellcheck="false" autocomplete="off" autofocus use:select onkeydown={enter} />
+    <input class="ask-input" type={q.secret ? 'password' : 'text'} bind:value aria-label={q.title} spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" enterkeyhint="done" autofocus use:select onkeydown={enter} />
   {/if}
   <form method="dialog" class="row end" bind:this={form}>
     {#each q.buttons as b (b.value)}
@@ -49,5 +49,6 @@
   .ask-list { margin: 0 0 8px; padding-left: 18px; max-height: calc(var(--usable-h) * 0.4); overflow: auto; }
   .ask-list li { white-space: pre-wrap; overflow-wrap: anywhere; }
   .ask-input { width: 100%; margin-bottom: 8px; }
-  button.danger { background: var(--bad); border-color: var(--bad); color: #fff; }
+  button.danger { background: var(--bad); border-color: var(--bad); color: var(--on-color); }
+  :global(:root[data-compact]) form button { flex: 1 1 110px; }
 </style>

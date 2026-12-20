@@ -1,6 +1,7 @@
 <script lang="ts">
   import Chart from './Chart.svelte'
-  import { api, fail, toast, type HostMetrics, type Sample } from './state.svelte'
+  import { poll, viewport } from './viewport.svelte'
+  import { api, askOk, fail, toast, type HostMetrics, type Sample } from './state.svelte'
   import type { Pane } from './workspace.svelte'
   import { fmtBytes, fmtUptime } from './util'
 
@@ -25,9 +26,7 @@
     if (!visible) return
     const id = pane.hostId
     const load = () => api<HostMetrics>('GET', `/api/hosts/${id}/metrics`).then((r) => (m = r), fail)
-    load()
-    const iv = setInterval(load, 10000)
-    return () => clearInterval(iv)
+    return poll(load, 10000)
   })
 
   $effect(() => {
@@ -37,29 +36,33 @@
       hist = null // another range's rows would show under this one's axis
       histFor = `${id} ${range}`
     }
-    const load = () => api<Sample[]>('GET', `/api/hosts/${id}/metrics/history?range=${range}`).then((r) => (hist = r), fail)
-    load()
-    const iv = setInterval(load, 60000)
-    return () => clearInterval(iv)
+    const key = histFor
+    return poll(() => api<Sample[]>('GET', `/api/hosts/${id}/metrics/history?range=${range}`).then((r) => {
+      if (histFor === key) hist = r
+    }, fail), 60000)
   })
 
-  // Each read takes a second on the host (it samples CPU use), so the next starts 5 s after the last one ended.
+  // Sampling CPU takes a second on the host. Never overlap reads, even when returning to the app.
   $effect(() => {
     if (!visible || !procsOpen) return
     const id = pane.hostId
     let stopped = false
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const load = async () => {
+    let busy = false
+    const stop = poll(async () => {
+      if (busy) return
+      busy = true
       try {
-        procs = await api<Process[]>('GET', `/api/hosts/${id}/processes`)
+        const rows = await api<Process[]>('GET', `/api/hosts/${id}/processes`)
+        if (stopped) return
+        procs = rows
         procErr = ''
       } catch (e) {
-        procErr = (e as Error).message
+        if (!stopped) procErr = (e as Error).message
+      } finally {
+        busy = false
       }
-      if (!stopped) timer = setTimeout(load, 5000)
-    }
-    load()
-    return () => ((stopped = true), clearTimeout(timer))
+    }, 6000)
+    return () => ((stopped = true), stop())
   })
 
   // The last hour: live samples, after the minute averages from before they start (Jumpdeck restarted meanwhile).
@@ -85,6 +88,7 @@
   const last = $derived(m?.samples.at(-1))
   const share = (part: number, whole: number) => (whole ? (part / whole) * 100 : 0)
   const sorted = $derived(procs && (byMem ? procs.toSorted((a, b) => b.mem - a.mem) : procs))
+  const shown = $derived(allProcs ? sorted : sorted?.slice(0, 20))
   const pct = (v: number) => `${Math.round(v)}%`
   const rate = (v: number) => `${fmtBytes(v)}/s`
   const num = (v: number) => String(+v.toFixed(2))
@@ -92,7 +96,8 @@
 
   async function signal(p: Process, force: boolean) {
     const what = `${p.name} (PID ${p.pid})`
-    if (!confirm(force ? `Kill ${what} now? It gets no chance to clean up.` : `Ask ${what} to end?`)) return
+    if (!await askOk(force ? `Kill ${what} now?` : `Ask ${what} to end?`,
+      force ? 'It gets no chance to clean up.' : 'Send the process a termination request.', force ? 'Kill' : 'End', true)) return
     try {
       await api('POST', `/api/hosts/${pane.hostId}/processes/${p.pid}/signal`, { force })
       toast(`${force ? 'Killed' : 'Asked to end:'} ${what}`)
@@ -102,7 +107,7 @@
   }
 </script>
 
-<div class="stats">
+<div class="stats" class:mobile={viewport.mobile}>
   {#if !m}
     <p class="muted">Loading…</p>
   {:else if m.status === 'unsupported'}
@@ -221,7 +226,7 @@
 
       <section class="box proc">
         <h3>proc</h3>
-        <button class="link corner" onclick={() => (procsOpen = !procsOpen)}>{procsOpen ? 'Hide' : 'Show'}</button>
+        <button class="link corner" aria-expanded={procsOpen} onclick={() => (procsOpen = !procsOpen)}>{procsOpen ? 'Hide' : 'Show'}<span class="sr"> processes</span></button>
         {#if !procsOpen}
           <p class="muted">Hidden. Showing processes reads them on the host every few seconds.</p>
         {:else if procErr}
@@ -229,6 +234,24 @@
         {:else if !sorted}
           <p class="muted">Loading…</p>
         {:else}
+          {#if viewport.mobile}
+            <div class="row">
+              Sort by
+              <button aria-pressed={!byMem} class:primary={!byMem} onclick={() => (byMem = false)}>CPU</button>
+              <button aria-pressed={byMem} class:primary={byMem} onclick={() => (byMem = true)}>Memory</button>
+            </div>
+            {#each shown ?? [] as p (p.pid)}
+              <details>
+                <summary>{p.name} · PID {p.pid} · {p.cpu.toFixed(1)}% CPU · {fmtBytes(p.mem)}</summary>
+                <div>User: {p.user}{#if memTotal} · Memory: {share(p.mem, memTotal).toFixed(1)}%{/if}</div>
+                <code>{p.cmd || `[${p.name}]`}</code>
+                <div class="row end">
+                  <button onclick={() => signal(p, false)}>End (TERM)</button>
+                  <button class="kill" onclick={() => signal(p, true)}>Kill (KILL)</button>
+                </div>
+              </details>
+            {/each}
+          {:else}
           <table class="procs">
             <thead>
               <tr>
@@ -241,7 +264,7 @@
               </tr>
             </thead>
             <tbody>
-              {#each allProcs ? sorted : sorted.slice(0, 20) as p (p.pid)}
+              {#each shown ?? [] as p (p.pid)}
                 <tr>
                   <td class="num">{p.pid}</td>
                   <td>{p.user}</td>
@@ -256,6 +279,7 @@
               {/each}
             </tbody>
           </table>
+          {/if}
           {#if sorted.length > 20}
             <button class="link more" onclick={() => (allProcs = !allProcs)}>{allProcs ? 'Show top 20' : `Show all ${sorted.length}`}</button>
           {/if}
@@ -321,4 +345,15 @@
     .procs :is(th, td):nth-child(2), .procs .gauge { display: none; }
   }
   .more { margin-top: 6px; }
+  .mobile { padding-top: 28px; overflow-wrap: anywhere; }
+  .mobile .box { flex-basis: 100%; }
+  .mobile .cpu, .mobile .proc { padding-top: 28px; }
+  .mobile .seg label, .mobile button { min-width: 44px; min-height: 44px; display: inline-grid; place-content: center; }
+  .mobile .rows :is(dt, dd) { white-space: normal; }
+  .mobile .rows dt { max-width: 10ch; }
+  .mobile .meter, .mobile .row { flex-wrap: wrap; align-items: center; }
+  details { border-top: 1px solid var(--line); margin-top: 4px; }
+  summary { cursor: pointer; min-height: 44px; padding: 12px 0; }
+  code { display: block; margin: 8px 0; white-space: pre-wrap; }
+  .kill { color: var(--bad); }
 </style>

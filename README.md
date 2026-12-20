@@ -37,6 +37,14 @@ Open a terminal that’s active in another window to follow its live output in *
 
 When closing a pane, **Detach** leaves the shell running under **Detached sessions** in the sidebar. Plain shells expire 30 minutes after the last window detaches. **End session** stops the shell and its jobs for every window, even when chosen from a viewer.
 
+## Working from a phone
+
+Tap the title to switch panes or swipe across it to cycle through a workspace. Restored terminals open **View only**. **Take over** moves control to the phone; **Type** opens the keyboard. After a connection check fails, review the count of unsent keys and choose **Send** or **Discard**. Nothing already sent is retried.
+
+**Commands** shows recent shell commands, failures, history and snippets. Use **Read output** to wrap and search a wide session without resizing it, or **Compose** to edit a draft locally before inserting it. Without command marks, use **Find** or long-press to select text. Search across terminals lists unloaded sessions separately.
+
+Tap a `path:line` reference to open the editor. Choose **Edit** to type, **Save** to write the file, then use Android Back to return to the terminal. In Files, long-press or tap **Select** to copy or cut several items, then choose **Paste here** in the destination folder.
+
 ## Terminal shortcuts
 
 Press **Ctrl+Alt+W** to send **Ctrl+W** without closing the browser tab (for example, to search in nano). Change it in **Settings → Shortcuts → Send Ctrl+W**.

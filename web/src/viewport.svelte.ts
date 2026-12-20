@@ -1,12 +1,14 @@
 // Touch-first: a coarse pointer, or no hovering pointer at all (Firefox on Android can report its touchscreen as fine).
 const coarse = matchMedia('(pointer: coarse), (hover: none) and (any-hover: none)')
 const standalone = matchMedia('(display-mode: standalone)')
+const reduced = matchMedia('(prefers-reduced-motion: reduce)')
 
 // mobile: the single-pane shell (narrow window or touch-first device).
 // handheld: a touch-first device (phone, tablet without trackpad): soft keyboard, view-only restore,
 // navigation kept local. A narrow desktop window or a touchscreen laptop with a mouse is not handheld.
 export const viewport = $state({
   width: innerWidth, height: innerHeight, left: 0, top: 0, occluded: 0,
+  reducedMotion: reduced.matches,
   compact: false, mobile: false, handheld: coarse.matches, touchUI: coarse.matches, input: coarse.matches ? 'touch' : 'mouse', standalone: false,
 })
 
@@ -86,6 +88,23 @@ export function watchBack(close: () => void) {
   }
 }
 
+// Resume with fresh data, not the remainder of a background timer.
+export function poll(refresh: () => void, ms: number) {
+  let timer: number | undefined
+  function update() {
+    clearInterval(timer)
+    if (document.hidden) return
+    refresh()
+    timer = window.setInterval(refresh, ms)
+  }
+  update()
+  document.addEventListener('visibilitychange', update)
+  return () => {
+    clearInterval(timer)
+    document.removeEventListener('visibilitychange', update)
+  }
+}
+
 export function trackViewport() {
   const root = document.documentElement
   const visual = window.visualViewport
@@ -129,6 +148,7 @@ export function trackViewport() {
     tallest = Math.max(tallest, innerHeight)
     viewport.occluded = tallest - height > 150 ? tallest - height : Math.max(0, innerHeight - height)
     viewport.handheld = coarse.matches
+    viewport.reducedMotion = reduced.matches
     viewport.standalone = standalone.matches || ('standalone' in navigator && navigator.standalone === true)
     // Width stays stable as the keyboard opens. A phone (screen's short side under 600 px, Android's tablet line)
     // stays compact in either orientation, even when landscape is wider than 1000 px.
@@ -159,7 +179,7 @@ export function trackViewport() {
   window.addEventListener('resize', schedule, options)
   visual?.addEventListener('resize', schedule, options)
   visual?.addEventListener('scroll', schedule, options)
-  for (const query of [coarse, standalone]) query.addEventListener('change', schedule, options)
+  for (const query of [coarse, standalone, reduced]) query.addEventListener('change', schedule, options)
   measure()
   return () => {
     events.abort()
