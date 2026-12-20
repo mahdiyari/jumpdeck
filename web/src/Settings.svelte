@@ -8,6 +8,7 @@
   import { viewport } from './viewport.svelte'
   import Modal from './Modal.svelte'
   import Backup from './Backup.svelte'
+  import CredentialForm from './CredentialForm.svelte'
   import { ui, api, askOk, fail, toast, prefs, defaultPrefs, systemFont, themes, termTheme, type Credential, type TermPrefs } from './state.svelte'
   import { chime, copyText, fontStack } from './util'
   import { fonts, selectedFont, terminalFont } from './fonts.svelte'
@@ -15,7 +16,6 @@
   import Icon, { type IconName } from './Icon.svelte'
 
   type Known = { host: string; port: number; keyType: string; fingerprint: string; firstSeen: number }
-  type CredForm = { id?: number; name: string; kind: 'key' | 'password'; secret: string; passphrase: string }
   type ThemeKey = TermPrefs['theme']
 
   let { onclose }: { onclose: () => void } = $props()
@@ -52,7 +52,7 @@
   let totpSetup = $state<{ secret: string; uri: string } | null>(null)
   let totpCode = $state('')
   let totpPw = $state('')
-  let cf = $state<CredForm | null>(null)
+  let cf = $state<{ cred?: Credential } | null>(null) // the credential form: editing cred, else adding
   let notifyPerm = $state(typeof Notification === 'undefined' ? 'denied' : Notification.permission)
   let recording = $state<Action | null>(null)
   let keyError = $state('')
@@ -152,22 +152,6 @@
       totp = ui.totp = false
       totpPw = ''
       toast('Two-factor authentication disabled')
-    } catch (e) {
-      fail(e)
-    }
-  }
-
-  async function saveCred(e: SubmitEvent) {
-    e.preventDefault()
-    const { id, name, kind, secret, passphrase } = cf!
-    if (id && secret && ui.hosts.some((h) => h.credentialId === id) &&
-        !await askOk('Replace credential?', 'This disconnects hosts using this credential and any connections through them. Plain shells end.', 'Save and disconnect', true)) return
-    const pass = kind === 'key' && passphrase ? { passphrase } : {}
-    try {
-      if (id) await api('PUT', `/api/credentials/${id}`, { name, secret, ...pass })
-      else await api('POST', '/api/credentials', { name, kind, secret, ...pass })
-      cf = null
-      loadCreds()
     } catch (e) {
       fail(e)
     }
@@ -558,39 +542,14 @@
       {:else if section === 'credentials'}
         <div class="head with-action">
           <div><h3>Credentials</h3><p class="muted">Private keys and passwords hosts log in with. Stored encrypted.</p></div>
-          {#if !cf}<button class="primary" onclick={() => (cf = { name: '', kind: 'key', secret: '', passphrase: '' })}>+ Add credential</button>{/if}
+          {#if !cf}<button class="primary" onclick={() => (cf = {})}>+ Add credential</button>{/if}
         </div>
 
         {#if cf}
-          <form class="box form-group" onsubmit={saveCred}>
-            <h4 class="in">{cf.id ? `Edit ${cf.name}` : 'New credential'}</h4>
-            <div class="two">
-              <label>Name <input bind:value={cf.name} required /></label>
-              <label>
-                Kind
-                <select bind:value={cf.kind} disabled={!!cf.id}>
-                  <option value="key">Private key</option>
-                  <option value="password">Password</option>
-                </select>
-              </label>
-            </div>
-            {#if cf.kind === 'key'}
-              <label>
-                Private key (PEM){cf.id ? ', leave empty to keep' : ''}
-                <textarea bind:value={cf.secret} rows="6" required={!cf.id} spellcheck="false" autocapitalize="off" autocorrect="off" autocomplete="off" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
-              </label>
-              <label>Passphrase (only for encrypted keys) <input type="password" bind:value={cf.passphrase} autocomplete="off" /></label>
-            {:else}
-              <label>
-                Password{cf.id ? ', leave empty to keep' : ''}
-                <input type="password" bind:value={cf.secret} required={!cf.id} autocomplete="off" />
-              </label>
-            {/if}
-            <div class="actions">
-              <button type="button" onclick={() => (cf = null)}>Cancel</button>
-              <button class="primary">Save</button>
-            </div>
-          </form>
+          <div class="box form-group">
+            <h4 class="in">{cf.cred ? `Edit ${cf.cred.name}` : 'New credential'}</h4>
+            {#key cf}<CredentialForm cred={cf.cred} onclose={() => (cf = null)} onsaved={() => { cf = null; loadCreds() }} />{/key}
+          </div>
         {/if}
 
         {#if creds.length}
@@ -610,7 +569,7 @@
                   {/if}
                 </div>
                 <button aria-label="Edit {c.name}" onclick={() => {
-                  cf = { id: c.id, name: c.name, kind: c.kind, secret: '', passphrase: '' }
+                  cf = { cred: c }
                   if (viewport.mobile) tick().then(() => settings.querySelector('form')?.scrollIntoView())
                 }}>Edit</button>
                 <button class="danger" aria-label="Delete {c.name}" onclick={() => delCred(c)}>Delete</button>

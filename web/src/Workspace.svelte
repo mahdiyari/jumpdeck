@@ -253,13 +253,7 @@
     return m && { username: m[1] ?? '', hostname: m[2].replace(/^\[|\]$/g, ''), port: Number(m[3] ?? 22) }
   }
 
-  function quickConnect(text = '') {
-    const uses = new Map<number, number>()
-    for (const h of ui.hosts) if (h.credentialId !== null) uses.set(h.credentialId, (uses.get(h.credentialId) ?? 0) + 1)
-    const credentialId = [...uses].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null // the credential most hosts use
-    const from = { ...(address(text) ?? {}), auth: credentialId === null ? 'agent' as const : 'credential' as const, credentialId, metricsEnabled: false }
-    modal = { kind: 'host', host: null, from, quick: true }
-  }
+  const quickConnect = (text = '') => (modal = { kind: 'host', host: null, from: { ...address(text), metricsEnabled: false }, quick: true })
 
   function hostSaved(h: Host, quick?: boolean) {
     if (quick) {

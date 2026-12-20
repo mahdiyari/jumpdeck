@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte'
   import Modal from './Modal.svelte'
+  import CredentialForm from './CredentialForm.svelte'
   import { ui, api, askOk, fail, prefs, type Credential, type Host } from './state.svelte'
   import { ws } from './workspace.svelte'
 
@@ -9,14 +10,21 @@
     host: Host | null; from?: Partial<Host>; quick?: boolean; title?: string; onclose: () => void; onsaved: (h: Host) => void
   } = $props()
 
+  // New hosts log in with the credential most hosts use.
+  function usualCredential() {
+    const uses = new Map<number, number>()
+    for (const h of ui.hosts) if (h.credentialId !== null) uses.set(h.credentialId, (uses.get(h.credentialId) ?? 0) + 1)
+    return [...uses].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null
+  }
+
   const init = (h = host ?? from) => ({
     name: h?.name ?? '',
     color: h?.id ? prefs.hostColors[h.id] ?? '' : '',
     hostname: h?.hostname ?? '',
     port: h?.port ?? 22,
     username: h?.username ?? '',
-    auth: h?.auth ?? 'agent',
-    credentialId: h?.credentialId ?? null,
+    auth: h?.auth ?? 'credential',
+    credentialId: h?.auth ? h.credentialId ?? null : usualCredential(),
     jumpHostId: h?.jumpHostId ?? null,
     group: h?.group ?? '',
     tags: h?.tags?.join(', ') ?? '',
@@ -28,9 +36,13 @@
   let busy = $state(false)
   let testing = $state<AbortController>()
   let result = $state<{ ok: boolean; text: string }>()
+  let addingCred = $state(false)
   let portInput: HTMLInputElement
 
-  onMount(() => void api<Credential[]>('GET', '/api/credentials').then((c) => (creds = c), fail))
+  onMount(() => void api<Credential[]>('GET', '/api/credentials').then((c) => {
+    creds = c
+    if (f.auth === 'credential' && f.credentialId === null && c.length === 1) f.credentialId = c[0].id
+  }, fail))
   onDestroy(() => testing?.abort())
 
   function hostBody() {
@@ -115,9 +127,9 @@
             {#each creds as c (c.id)}<option value={c.id}>{c.name} ({c.kind})</option>{/each}
           </select>
         </label>
+        <button type="button" onclick={() => (addingCred = true)}>New credential…</button>
       {/if}
     </div>
-    {#if f.auth === 'credential' && !creds.length}<p class="muted">No credentials yet. Add one in Settings.</p>{/if}
     <label>
       Jump host
       <select bind:value={f.jumpHostId}>
@@ -125,14 +137,6 @@
         {#each ui.hosts.filter((h) => h.id !== host?.id && !ws.quick.includes(h.id)) as h (h.id)}<option value={h.id}>{h.name}</option>{/each}
       </select>
     </label>
-    <div class="row fields test">
-      <button type="button" disabled={busy} onclick={testing ? clearTest : testConnection}>
-        {testing ? 'Stop test' : 'Test connection'}
-      </button>
-      <span role="status" class="grow wrap" class:error={result && !result.ok} style:color={result?.ok ? 'var(--ok)' : undefined}>
-        {testing ? 'Testing SSH login…' : result?.text}
-      </span>
-    </div>
     {#if !quick}
     <label>Group <input bind:value={f.group} list="jd-groups" /></label>
     <datalist id="jd-groups">
@@ -164,15 +168,32 @@
       {/if}
     </p>
     {#if !quick}<label class="check"><input type="checkbox" bind:checked={f.metricsEnabled} /> Collect stats (CPU, memory, disk)</label>{/if}
+    <span role="status" class="wrap" class:error={result && !result.ok} style:color={result?.ok ? 'var(--ok)' : undefined}>
+      {testing ? 'Testing SSH login…' : result?.text}
+    </span>
     <div class="row end">
+      <button type="button" class="test" disabled={busy} onclick={testing ? clearTest : testConnection}>
+        {testing ? 'Stop test' : 'Test connection'}
+      </button>
       <button type="button" onclick={onclose}>Cancel</button>
       <button class="primary" disabled={busy || !!testing}>{quick ? 'Connect' : 'Save'}</button>
     </div>
   </form>
 </Modal>
 
+{#if addingCred}
+  <Modal title="New credential" onclose={() => (addingCred = false)}>
+    <CredentialForm onclose={() => (addingCred = false)} onsaved={(c) => {
+      creds = [...creds, c]
+      f.credentialId = c.id
+      clearTest()
+      addingCred = false
+    }} />
+  </Modal>
+{/if}
+
 <style>
-  .test { align-items: center; }
+  .test { margin-right: auto; }
   :global(:root:is([data-compact], [data-touch])) .fields { display: grid; grid-template-columns: minmax(0, 1fr); }
   :global(:root:is([data-compact], [data-touch])) .narrow { width: auto; }
   select { min-width: 0; }
