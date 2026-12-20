@@ -308,6 +308,15 @@
     else probe(3000)
   }
 
+  // The held keys as they would type, so Send/Discard isn't a guess: the last 40 characters, control keys as symbols.
+  function heldText(_count: number) {
+    const keys: Record<string, string> = { '\r': '⏎', '\t': '⇥', '\x7f': '⌫', '\x1b': '⎋', '\x1b[200~': '', '\x1b[201~': '', '\x1b[A': '↑', '\x1b[B': '↓', '\x1b[C': '→', '\x1b[D': '←', '\x1bOA': '↑', '\x1bOB': '↓', '\x1bOC': '→', '\x1bOD': '←' }
+    const dec = new TextDecoder()
+    const s = queued.map((b) => dec.decode(b)).join('')
+      .replace(/\x1b(\[[0-9;]*[A-Za-z~]|O.)?|[\x00-\x1f\x7f]/g, (k) => keys[k] ?? (k.length === 1 ? '^' + String.fromCharCode(k.charCodeAt(0) + 64) : '⎋'))
+    return s.length > 40 ? '…' + s.slice(-40) : s
+  }
+
   function sendHeld() {
     if (!ready() || !unsent || peers) return
     if (pasteMode !== undefined && pasteMode !== term.modes.bracketedPasteMode) {
@@ -1006,7 +1015,7 @@
     <div class="term-notice" role="status">
       {#if checking}Checking connection…{/if}
       {#if unsent}
-        <span>{unsent} {unsent === 1 ? 'key' : 'keys'} not sent</span>
+        <span>Not sent: <code class="held">{heldText(unsent)}</code></span>
         <button disabled={!termStatus[pane.key]?.ready || !!peers} onclick={sendHeld}>Send</button>
         <button onclick={discardInput}>Discard</button>
       {/if}
@@ -1065,6 +1074,7 @@
   .accessories { flex: none; }
   .mobile:has(:global(.selection)) .accessories { display: none; }
   .mobile .term-notice button { min-height: 44px; min-width: 44px; }
+  .held { white-space: pre-wrap; }
   .sync::after { content: ''; position: absolute; inset: 0; box-shadow: inset 0 0 0 2px var(--orange); pointer-events: none; z-index: 9; }
   .term-notice { bottom: calc(var(--keys-height, 0px) + 6px); max-height: calc(100% - var(--keys-height, 0px) - 12px); overflow: auto; }
   /* xterm.css paints the viewport black, which shows as a dark fringe at fractional edges of light themes */
