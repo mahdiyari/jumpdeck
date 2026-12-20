@@ -423,7 +423,7 @@
   .results code, .results span { overflow: hidden; text-overflow: ellipsis; }
   .results code { grid-column: 1 / -1; }
   .count { color: var(--fg); }
-  .bottom { position: absolute; right: 16px; bottom: calc(var(--keys-height, 0px) + 10px); z-index: 10; display: flex; align-items: center; gap: 4px; border-radius: 16px; box-shadow: 0 2px 6px var(--shadow); }
+  .bottom { position: absolute; right: 16px; bottom: calc(var(--keys-height, 0px) + 10px); z-index: 10; display: flex; align-items: center; gap: 4px; border-radius: 4px; box-shadow: 0 2px 6px var(--shadow); }
   .below ~ .bottom { bottom: auto; top: 10px; }
   :global([data-touch-ui]) .bottom { min-height: 44px; min-width: 44px; padding-inline: 12px; justify-content: center; }
   :global(.term-matches) { position: absolute; inset: 0; z-index: 6; width: 100%; height: 100%; image-rendering: pixelated; pointer-events: none; }

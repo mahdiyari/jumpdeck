@@ -971,7 +971,11 @@
 </script>
 
 <div class="term-wrap" class:sync={!!peers} class:mobile={viewport.mobile} style:background={theme.background} style:--pred-bg={theme.background} style:--pred-fg={theme.foreground} style:--keys-height="{keyHeight}px">
-  <div class="term" class:viewing bind:this={el} role="region" aria-label="Terminal on {paneLabel(pane)}, {viewing ? 'view only' : 'drop files to upload'}" ondragover={dragover} ondrop={drop}></div>
+  <div class="term" class:viewing bind:this={el} role="region" aria-label="Terminal on {paneLabel(pane)}, {viewing ? 'view only' : 'drop files to upload'}" ondragover={dragover} ondrop={drop}>
+    {#if viewing && viewport.mobile}
+      <div class="drawn"><p>Shown at the size of the window typing into it.<br>Take over to fit this screen.</p></div>
+    {/if}
+  </div>
   {#if mounted}
     <Commands bind:this={commands} {term} {pane} {searching} onstart={() => { pred.reset(); drawPred(); cmdStart = performance.now(); cmdTitle = '' }}
       onfinish={finished} onfind={() => find.open()} {paste} {insert} />
@@ -1046,8 +1050,12 @@
   /* Touch gestures are the terminal's own (scroll, select, pinch); browser zoom stays available elsewhere. */
   .term :global(.xterm-screen) { touch-action: none; -webkit-touch-callout: none; }
   .form textarea { width: 100%; font: 14px/1.4 var(--mono); resize: vertical; }
-  .term.viewing { overflow: auto; }
-  .viewing :global(.xterm) { width: max-content; }
+  .term.viewing { overflow: auto; display: flex; flex-direction: column; }
+  .viewing :global(.xterm) { flex: none; width: max-content; }
+  /* Fills the space under a writer's grid shorter than the pane (xterm's element comes after it in the DOM); hidden when there's no room. */
+  .drawn { order: 1; flex: 1 1 0; min-height: 0; overflow: hidden; container-type: size; display: grid; place-items: center; }
+  .drawn p { margin: 0; padding: 12px 24px; text-align: center; font-size: 13px; color: color-mix(in srgb, var(--pred-fg) 55%, transparent); }
+  @container (max-height: 72px) { .drawn p { display: none; } }
   .viewer { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 3px 8px; border-top: 1px solid var(--line); background: var(--bg3); color: var(--muted); }
   .viewer button { flex: none; padding: 3px 8px; }
   .quick { flex: none; display: flex; justify-content: center; padding: 4px; background: var(--bg2); border-top: 1px solid var(--line); overflow-x: auto; }

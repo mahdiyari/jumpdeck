@@ -107,7 +107,7 @@
   button { min-width: 44px; min-height: 44px; }
   button:not(.primary) { background: none; border: 0; text-align: left; }
   .cards { padding-top: 0; }
-  .cards section { padding: 0 4px 4px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); margin: 0 0 12px; }
+  .cards section { padding: 0 4px 4px; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); margin: 0 0 12px; }
   section.active { border-color: var(--accent); }
   .heading, .title, .entry, .line { display: flex; align-items: center; }
   .title, .entry { min-width: 0; flex: 1; gap: 8px; font-size: 14px; }

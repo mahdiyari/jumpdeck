@@ -35,7 +35,8 @@ setup)
 start)
   if ! adb get-state >/dev/null 2>&1; then
     mkdir -p home
-    setsid nohup "$ANDROID_HOME/emulator/emulator" -avd "$AVD" -port 5554 -no-audio -no-boot-anim -no-metrics \
+    # -no-snapshot: restoring a saved snapshot crashes this emulator right after loading (gfxstream GL errors).
+    setsid nohup "$ANDROID_HOME/emulator/emulator" -avd "$AVD" -port 5554 -no-audio -no-boot-anim -no-metrics -no-snapshot \
       -gpu swangle_indirect $([ -n "${WINDOW:-}" ] || echo -no-window) >home/emulator.log 2>&1 &
   fi
   timeout 300 "$ANDROID_HOME/platform-tools/adb" wait-for-device shell \
@@ -65,7 +66,7 @@ shot)
   ;;
 adb) adb "${@:2}" ;;
 devtools) adb forward tcp:"${2:-9222}" localabstract:chrome_devtools_remote >/dev/null && echo "http://localhost:${2:-9222}/json" ;;
-# The emulator saves its snapshot and exits up to ~30 s later; return once it is gone.
-stop) adb emu kill && timeout 60 "$ANDROID_HOME/platform-tools/adb" wait-for-disconnect ;;
+# Return once the emulator is gone; kill it when adb can't reach it (hung or half-booted).
+stop) { adb emu kill && timeout 60 "$ANDROID_HOME/platform-tools/adb" wait-for-disconnect; } || pkill -f "emulator.*-avd $AVD" || true ;;
 *) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac

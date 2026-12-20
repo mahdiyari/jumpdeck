@@ -67,7 +67,7 @@
   --left: calc(var(--view-x, 0px) + env(safe-area-inset-left, 0px));
   --top: calc(var(--view-y, 0px) + env(safe-area-inset-top, 0px));
   --usable-w: calc(var(--view-w, 100dvw) - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
-  --usable-h: calc(var(--view-h, 100dvh) - env(safe-area-inset-top, 0px) - max(0px, env(safe-area-inset-bottom, 0px) - var(--occluded, 0px)));
+  --usable-h: calc(var(--view-h, 100dvh) - env(safe-area-inset-top, 0px) - max(0px, env(safe-area-inset-bottom, 0px) - var(--occluded, 0px) - var(--below, 0px)));
   --right: calc(100% - var(--left) - var(--usable-w));
   --bottom: calc(100% - var(--top) - var(--usable-h));
   --screen: var(--top) var(--right) var(--bottom) var(--left);
@@ -339,7 +339,7 @@ dialog.actions .body { padding: 4px; }
   margin-bottom: 0;
   width: min(620px, var(--usable-w));
   max-height: var(--usable-h);
-  border-radius: 12px 12px 0 0;
+  border-radius: 4px 4px 0 0;
 }
 :root[data-compact] dialog.wide { width: var(--usable-w); }
 :root[data-compact] dialog.full { width: var(--usable-w); height: var(--usable-h); border-radius: 0; }

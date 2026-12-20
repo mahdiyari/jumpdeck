@@ -162,6 +162,9 @@ export function trackViewport() {
     root.style.setProperty('--view-w', `${width}px`)
     root.style.setProperty('--view-h', `${height}px`)
     root.style.setProperty('--occluded', `${viewport.occluded}px`)
+    // Firefox reports the gesture bar's inset even though its page ends above the bar: subtract the space below it.
+    const below = 'mozInnerScreenY' in window && typeof window.mozInnerScreenY === 'number' ? Math.max(0, screen.height - window.mozInnerScreenY - innerHeight) : 0
+    root.style.setProperty('--below', `${below}px`)
 
     const field = document.activeElement
     if (resized && viewport.handheld && field?.matches('input, select, textarea:not(.xterm-helper-textarea)')) {

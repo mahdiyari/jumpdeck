@@ -533,7 +533,7 @@
   .handle::after { content: ''; position: absolute; left: 14px; top: 0; width: 16px; height: 16px; border-radius: 0 50% 50% 50%; background: var(--accent); }
   .handle.end::after { border-radius: 50% 0 50% 50%; }
   .bar { left: 8px; right: 8px; margin: 0 auto; width: max-content; max-width: calc(100% - 16px); display: flex; overflow-x: auto; scrollbar-width: none;
-    background: var(--bg2); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 4px 14px var(--shadow); }
+    background: var(--bg2); border: 1px solid var(--line); border-radius: 4px; box-shadow: 0 4px 14px var(--shadow); }
   .bar button { flex: none; min-height: 44px; min-width: 44px; padding: 0 12px; background: none; border: 0; border-radius: 0; font-size: 14px; }
   .bar button + button { border-left: 1px solid var(--line); }
   .bar button:active { background: var(--hover); }
