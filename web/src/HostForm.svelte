@@ -2,12 +2,16 @@
   import { onDestroy, onMount } from 'svelte'
   import Modal from './Modal.svelte'
   import { ui, api, askOk, fail, prefs, type Credential, type Host } from './state.svelte'
+  import { ws } from './workspace.svelte'
 
-  let { host, onclose, onsaved }: { host: Host | null; onclose: () => void; onsaved: () => void } = $props()
+  // from prefills a new host (duplicate, quick connect); quick: a Quick connect host, named by its address.
+  let { host, from, quick = false, title, onclose, onsaved }: {
+    host: Host | null; from?: Partial<Host>; quick?: boolean; title?: string; onclose: () => void; onsaved: (h: Host) => void
+  } = $props()
 
-  const init = (h = host) => ({
+  const init = (h = host ?? from) => ({
     name: h?.name ?? '',
-    color: h ? prefs.hostColors[h.id] ?? '' : '',
+    color: h?.id ? prefs.hostColors[h.id] ?? '' : '',
     hostname: h?.hostname ?? '',
     port: h?.port ?? 22,
     username: h?.username ?? '',
@@ -15,7 +19,7 @@
     credentialId: h?.credentialId ?? null,
     jumpHostId: h?.jumpHostId ?? null,
     group: h?.group ?? '',
-    tags: h?.tags.join(', ') ?? '',
+    tags: h?.tags?.join(', ') ?? '',
     metricsEnabled: h?.metricsEnabled ?? true,
     persist: h?.persist ?? 'agent',
   })
@@ -33,6 +37,7 @@
     const { color, ...fields } = f
     return {
       ...fields,
+      name: quick ? `${f.username.trim()}@${f.hostname.trim()}${f.port !== 22 ? `:${f.port}` : ''}` : fields.name,
       credentialId: f.auth === 'credential' ? f.credentialId : null,
       tags: f.tags.split(',').map((s) => s.trim()).filter(Boolean),
       sort: host?.sort ?? 0,
@@ -72,10 +77,10 @@
     }
     busy = true
     try {
-      const { id } = await api<Host>(host ? 'PUT' : 'POST', host ? `/api/hosts/${host.id}` : '/api/hosts', body)
-      if (color) prefs.hostColors[id] = color
-      else delete prefs.hostColors[id]
-      onsaved()
+      const saved = await api<Host>(host ? 'PUT' : 'POST', host ? `/api/hosts/${host.id}` : '/api/hosts', body)
+      if (color) prefs.hostColors[saved.id] = color
+      else delete prefs.hostColors[saved.id]
+      onsaved(saved)
       onclose()
     } catch (e) {
       fail(e)
@@ -85,9 +90,10 @@
   }
 </script>
 
-<Modal title={host ? `Edit ${host.name}` : 'Add host'} {onclose}>
+<Modal title={quick ? 'Quick connect' : title ?? (host ? `Edit ${host.name}` : 'Add host')} {onclose}>
   <form class="form" onsubmit={save} oninput={clearTest} onchange={clearTest} autocapitalize="off" autocorrect="off">
-    <label>Name <input bind:value={f.name} required /></label>
+    {#if quick}<p class="muted">Not added to your hosts. Forgotten when its last pane closes; Save keeps it.</p>
+    {:else}<label>Name <input bind:value={f.name} required /></label>{/if}
     <div class="row fields">
       <label class="grow">Hostname <input bind:value={f.hostname} inputmode="url" required spellcheck="false" autocomplete="off" /></label>
       <label class="narrow">Port <input type="number" inputmode="numeric" bind:this={portInput} bind:value={f.port} min="1" max="65535" required /></label>
@@ -116,7 +122,7 @@
       Jump host
       <select bind:value={f.jumpHostId}>
         <option value={null}>None</option>
-        {#each ui.hosts.filter((h) => h.id !== host?.id) as h (h.id)}<option value={h.id}>{h.name}</option>{/each}
+        {#each ui.hosts.filter((h) => h.id !== host?.id && !ws.quick.includes(h.id)) as h (h.id)}<option value={h.id}>{h.name}</option>{/each}
       </select>
     </label>
     <div class="row fields test">
@@ -127,6 +133,7 @@
         {testing ? 'Testing SSH login…' : result?.text}
       </span>
     </div>
+    {#if !quick}
     <label>Group <input bind:value={f.group} list="jd-groups" /></label>
     <datalist id="jd-groups">
       {#each [...new Set(ui.hosts.map((h) => h.group).filter(Boolean))] as g (g)}<option value={g}></option>{/each}
@@ -136,6 +143,7 @@
       <label class="check"><input type="checkbox" checked={!!f.color} onchange={(e) => (f.color = e.currentTarget.checked ? '#e3564e' : '')} /> Mark host with color (this browser)</label>
       {#if f.color}<input type="color" aria-label="Host color" bind:value={f.color} />{/if}
     </div>
+    {/if}
     <label>
       Keep terminals alive
       <select bind:value={f.persist} aria-describedby="persist-hint">
@@ -155,10 +163,10 @@
         Plain shell: survives page reloads (for 30 minutes), but ends when Jumpdeck restarts or the connection drops.
       {/if}
     </p>
-    <label class="check"><input type="checkbox" bind:checked={f.metricsEnabled} /> Collect stats (CPU, memory, disk)</label>
+    {#if !quick}<label class="check"><input type="checkbox" bind:checked={f.metricsEnabled} /> Collect stats (CPU, memory, disk)</label>{/if}
     <div class="row end">
       <button type="button" onclick={onclose}>Cancel</button>
-      <button class="primary" disabled={busy || !!testing}>Save</button>
+      <button class="primary" disabled={busy || !!testing}>{quick ? 'Connect' : 'Save'}</button>
     </div>
   </form>
 </Modal>

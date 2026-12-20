@@ -12,7 +12,7 @@
   import { leaves, rects, resize, equalize, equalizeAll, neighbor, nudge, swap, presets, presetNames, type Divider, type Dir, type Rect } from './layout'
   import {
     ws, view, load, paneOf, spaceOf, paneLabel, paneName, spaceName, open, splitPane, closePane, closeSpace, breakOut, moveTo, dirty, swapPanes,
-    applyPreset, cyclePreset, canDrop, drop, dropOnTab, dropOnStrip, saveTemplate, openTemplate, pruneTemplates, discard, detachPane, reopen, focusPane,
+    applyPreset, cyclePreset, canDrop, drop, dropOnTab, dropOnStrip, saveTemplate, openTemplate, pruneTemplates, discard, detachPane, reopen, focusPane, release, forgetUnused,
     type Pane, type Space, type Template, type DragItem, type Zone,
   } from './workspace.svelte'
   import Terminal from './Terminal.svelte'
@@ -44,7 +44,7 @@
   let renaming = $state<string | null>(null) // workspace or pane key
   let menu = $state<{ x: number; y: number; label: string; items: MenuItem[] } | null>(null)
   let modal = $state<
-    null | { kind: 'host'; host: Host | null } | { kind: 'tunnels' | 'settings' | 'import' | 'transfers' }
+    null | { kind: 'host'; host: Host | null; from?: Partial<Host>; quick?: boolean } | { kind: 'tunnels' | 'settings' | 'import' | 'transfers' }
   >(null)
   let palette = $state(false)
   let arranging = $state(false)
@@ -78,6 +78,7 @@
         await load()
         initialized = true
       }
+      forgetUnused()
       checkAlerts(h, m)
     } catch (e) {
       if (initialized) fail(e)
@@ -223,14 +224,17 @@
   let search = $state('')
   const groups = $derived.by(() => {
     const query = search.trim().toLowerCase().split(/\s+/)
-    const m = new Map<string | null, Host[]>()
+    // Keys: undefined = Quick connect, null = Favorites, else the group name.
+    const m = new Map<string | null | undefined, Host[]>()
     const favorites: Host[] = []
+    const quick: Host[] = []
     for (const h of ui.hosts) {
       if (query[0]) {
         const text = `${h.name} ${h.username}@${h.hostname}:${h.port} ${h.group} ${h.tags.join(' ')}`.toLowerCase()
         if (!query.every((t) => text.includes(t))) continue
       }
-      if (h.favorite) favorites.push(h)
+      if (ws.quick.includes(h.id)) quick.push(h)
+      else if (h.favorite) favorites.push(h)
       else {
         const group = m.get(h.group)
         if (group) group.push(h)
@@ -239,8 +243,35 @@
     }
     const result = [...m]
     if (favorites.length) result.unshift([null, favorites])
+    if (quick.length) result.unshift([undefined, quick])
     return result
   })
+
+  // user@host:port, user@[v6]:port or a bare host, as typed into the host search.
+  function address(s: string) {
+    const m = /^(?:([^@\s]+)@)?(\[[0-9a-fA-F:.]+\]|[^\s:@[\]]+)(?::(\d{1,5}))?$/.exec(s.trim())
+    return m && { username: m[1] ?? '', hostname: m[2].replace(/^\[|\]$/g, ''), port: Number(m[3] ?? 22) }
+  }
+
+  function quickConnect(text = '') {
+    const uses = new Map<number, number>()
+    for (const h of ui.hosts) if (h.credentialId !== null) uses.set(h.credentialId, (uses.get(h.credentialId) ?? 0) + 1)
+    const credentialId = [...uses].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null // the credential most hosts use
+    const from = { ...(address(text) ?? {}), auth: credentialId === null ? 'agent' as const : 'credential' as const, credentialId, metricsEnabled: false }
+    modal = { kind: 'host', host: null, from, quick: true }
+  }
+
+  function hostSaved(h: Host, quick?: boolean) {
+    if (quick) {
+      ws.quick = [...ws.quick, h.id]
+      ui.hosts = [...ui.hosts, h] // open() needs it listed
+      search = ''
+      open('term', h.id)
+    } else {
+      ws.quick = ws.quick.filter((id) => id !== h.id) // saving a quick-connect host keeps it
+    }
+    refresh()
+  }
 
   let starring = $state<number[]>([])
   async function favorite(h: Host) {
@@ -407,15 +438,17 @@
     if (ws.active) document.getElementById(`tab-${ws.active}`)?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
   })
 
-  function hostMenu(h: Host) {
-    menu = { x: 0, y: 0, label: `${h.name} actions`, items: [
+  function hostMenu(h: Host, x = 0, y = 0) {
+    const quick = ws.quick.includes(h.id)
+    menu = { x, y, label: `${h.name} actions`, items: [
       { label: 'Terminal', icon: 'terminal', run: () => open('term', h.id) },
       { label: 'Files', icon: 'folder', run: () => open('files', h.id) },
       { label: 'Stats', icon: 'activity', run: () => open('stats', h.id) },
       ...(focus ? [{ label: 'Add terminal to current workspace', run: () => focus && splitPane(focus, undefined, 'term', { hostId: h.id }) }] : []),
       '-',
       { label: h.favorite ? 'Remove from favorites' : 'Add to favorites', icon: 'star', disabled: starring.includes(h.id), run: () => favorite(h) },
-      { label: 'Edit host', icon: 'pencil', run: () => (modal = { kind: 'host', host: h }) },
+      { label: quick ? 'Save host…' : 'Edit host', icon: 'pencil', run: () => (modal = { kind: 'host', host: h }) },
+      { label: 'Duplicate…', icon: 'copy', run: () => (modal = { kind: 'host', host: null, from: { ...h, name: `${h.name} (copy)` } }) },
       '-',
       { label: 'Delete host…', icon: 'trash-2', danger: true, run: () => delHost(h) },
     ] }
@@ -571,6 +604,7 @@
     for (const d of detached) add(`Reattach: ${hostName(d.hostId)} · ${d.title}`, () => open('term', d.hostId, { sessionId: d.id }))
     add('All hosts overview', () => open('overview', 0))
     add('Add host', () => (modal = { kind: 'host', host: null }))
+    add('Quick connect…', () => quickConnect())
     add('Import SSH config', () => (modal = { kind: 'import' }))
     add('Transfers', () => (modal = { kind: 'transfers' }))
     add('Tunnels', () => (modal = { kind: 'tunnels' }))
@@ -709,6 +743,7 @@
   async function killSession(s: Session) {
     if (!await askOk(`End session on ${hostName(s.hostId)}?`, 'This stops the shell and its jobs.', 'End session', true)) return
     await api('DELETE', `/api/sessions/${s.id}`).catch(fail)
+    release(s.hostId)
     refresh()
   }
 
@@ -797,15 +832,20 @@
     {/if}
     <div class="host-filter">
       <input class="host-search" type="search" placeholder={mobile ? 'Search hosts, tags, groups' : 'Search hosts'} aria-label="Search hosts" title="Search by name, address, user, group or tag"
-        bind:value={search} onkeydown={(e) => { if (e.key === 'Escape' && search) { e.preventDefault(); search = '' } }} />
+        bind:value={search} onkeydown={(e) => {
+          if (e.key === 'Escape' && search) { e.preventDefault(); search = '' }
+          else if (e.key === 'Enter' && !groups.length && address(search)) quickConnect(search)
+        }} />
       {#if mobile}<button class="primary" aria-label="Add host" onclick={() => (modal = { kind: 'host', host: null })}>+ Add</button>{/if}
     </div>
     <nav class="hosts" aria-label="Hosts">
       {#each groups as [g, hs] (g)}
-        {#if g === null}<div class="group">Favorites</div>
-        {:else if g || groups[0][0] === null}<div class="group">{g || 'Ungrouped'}</div>{/if}
+        {#if g === undefined}<div class="group" title="Not in your hosts: forgotten when the last pane closes">Quick connect</div>
+        {:else if g === null}<div class="group">Favorites</div>
+        {:else if g || groups[0][0] !== ''}<div class="group">{g || 'Ungrouped'}</div>{/if}
         {#each hs as h (h.id)}
-          <div class="host" role="presentation" onpointerdown={(e) => dragStart(e, { kind: 'host', id: h.id }, h.name)}>
+          <div class="host" role="presentation" onpointerdown={(e) => dragStart(e, { kind: 'host', id: h.id }, h.name)}
+            oncontextmenu={(e) => { if (!mobile) { e.preventDefault(); hostMenu(h, e.clientX, e.clientY) } }}>
             {#if mobile}
               <button class="host-main" onclick={() => open('term', h.id)}>
                 <span class="dot {dot(h)}" role="img" aria-label="{h.state}, reach {h.reach}"></span>
@@ -835,7 +875,7 @@
                   onpointerdown={(e) => (e.stopPropagation(), dragStart(e, { kind: 'host', id: h.id, type }, `${title}: ${h.name}`))}><Icon name={ic} /></button
                 >
               {/each}
-              <button class="icon" title="Edit" aria-label="Edit {h.name}" onclick={() => (modal = { kind: 'host', host: h })}><Icon name="pencil" /></button>
+              <button class="icon" title={ws.quick.includes(h.id) ? 'Save host' : 'Edit'} aria-label="{ws.quick.includes(h.id) ? 'Save' : 'Edit'} {h.name}" onclick={() => (modal = { kind: 'host', host: h })}><Icon name="pencil" /></button>
               <button class="icon danger" title="Delete" aria-label="Delete {h.name}" onclick={() => delHost(h)}><Icon name="trash-2" /></button>
             </span>
             {/if}
@@ -843,6 +883,7 @@
         {/each}
       {:else}
         <p class="muted pad">{ui.hosts.length ? 'No matching hosts.' : 'No hosts yet.'}</p>
+        {#if address(search)}<button class="primary quick-connect" onclick={() => quickConnect(search)}>Connect to {search.trim()}</button>{/if}
       {/each}
     </nav>
     {#if !mobile && ws.templates.length}
@@ -1185,7 +1226,9 @@
 {/if}
 
 {#if modal?.kind === 'host'}
-  <HostForm host={modal.host} onclose={() => (modal = null)} onsaved={refresh} />
+  {@const { host, from, quick } = modal}
+  <HostForm {host} {from} {quick} title={host && ws.quick.includes(host.id) ? `Save ${host.name}` : undefined}
+    onclose={() => (modal = null)} onsaved={(h) => hostSaved(h, quick)} />
 {:else if modal?.kind === 'import'}
   <ImportHosts onclose={() => (modal = null)} onsaved={refresh} />
 {:else if modal?.kind === 'transfers'}
