@@ -7,6 +7,7 @@
 <script lang="ts">
   import { onMount, untrack, tick } from 'svelte'
   import { SvelteSet } from 'svelte/reactivity'
+  import { watchBack, viewport } from './viewport.svelte'
   import { api, fail, toast, askOk, askText, dropped, asUploads, fsChanged, touched, dirOf, termStatus, hostName } from './state.svelte'
   import { clip, downloadFiles, pasteFiles, transferState, uploadFiles } from './transfers.svelte'
   import { editFile, paneOf, spaceOf, type Pane } from './workspace.svelte'
@@ -30,13 +31,18 @@
   let loading = $state(false)
   let err = $state('')
   const selected = new SvelteSet<string>()
+  // Back clears a multi-selection. A single highlighted row is just the cursor: a watcher for it would sit above the
+  // action sheet that a long press opens on it, so Back would clear the row instead of closing the sheet.
+  $effect(() => {
+    if (visible && selected.size > 1) return watchBack(() => selected.clear())
+  })
   let cursor = $state('') // the row the keyboard is on
   let anchor = '' // where a Shift range starts
   let dragging = $state(false)
   let dropRow = $state('') // a folder row under a drag of files from the computer
   let actions = $state<{ id: number; label: string }[]>([])
   const tasks = $derived<Task[]>([...actions, ...transferState.running.filter((t) => t.pane === pane.key)])
-  let menu = $state<{ x: number; y: number; items: MenuItem[] } | null>(null)
+  let menu = $state<{ x: number; y: number; items: MenuItem[]; label: string } | null>(null)
   let chmodFor = $state<{ entries: Entry[]; mode: number } | null>(null)
   let picker: HTMLInputElement
   let grid: HTMLTableElement
@@ -101,6 +107,11 @@
     }
   }
   onMount(() => void load(pane.cwd ?? ''))
+  // Moved from outside (Back on a phone): show that folder.
+  $effect(() => {
+    const cwd = pane.cwd
+    if (cwd) untrack(() => path && cwd !== path && load(cwd))
+  })
 
   $effect(() => {
     void fsChanged.n
@@ -299,15 +310,16 @@
       { label: 'Permissions…', icon: 'lock', run: () => chmod(list) },
       { label: one ? 'Copy path' : 'Copy paths', icon: 'copy', run: () => copyText(list.map((x) => abs(x.name)).join('\n')) },
       '-',
-      { label: one ? 'Delete…' : `Delete ${list.length} items…`, icon: 'trash-2', hint: 'Del', run: () => del(list) },
+      { label: one ? 'Delete…' : `Delete ${list.length} items…`, icon: 'trash-2', hint: 'Del', danger: true, run: () => del(list) },
     )
-    menu = { x, y, items }
+    menu = { x, y, items, label: one ? e.name : `${list.length} items` }
   }
 
   function bgMenu(x: number, y: number) {
     menu = {
       x,
       y,
+      label: path,
       items: [
         { label: 'New folder…', icon: 'folder-plus', run: mkdir },
         { label: 'New file…', icon: 'file-plus', run: newFile },
@@ -334,6 +346,10 @@
       if (selected.has(e.name)) selected.delete(e.name)
       else selected.add(e.name)
       cursor = anchor = e.name
+    } else if (viewport.input === 'touch') {
+      // A tap opens, as in any phone file manager; a long press or ⋯ has the actions.
+      pick(e.name)
+      open(e)
     } else pick(e.name)
   }
 
@@ -562,7 +578,7 @@
 {/if}
 
 {#if menu}
-  <Menu x={menu.x} y={menu.y} items={menu.items} label="File actions" onclose={() => (menu = null)} />
+  <Menu {...menu} onclose={() => (menu = null)} />
 {/if}
 
 {#if chmodFor}
@@ -641,6 +657,8 @@
   td.name :global(.i-file) { color: var(--muted); }
   .link-to { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 12px; }
   .row-actions .icon { padding: 0 4px; }
+  :global([data-touch-ui]) tbody td { height: 44px; }
+  :global([data-touch-ui]) .row-actions .icon { min-width: 44px; min-height: 40px; }
   .status { display: flex; gap: 6px; padding: 2px 10px; border-top: 1px solid var(--line); font-size: 12px; background: var(--bg2); white-space: nowrap; overflow: hidden; }
   .perms { width: auto; margin-bottom: 8px; }
   .perms td, .perms th { text-align: center; border: 0; position: static; background: none; }
@@ -653,5 +671,9 @@
   }
   @container (max-width: 520px) {
     .perm { display: none; }
+    /* the path on a row of its own, the buttons spread out below it */
+    .crumbs { display: none; }
+    .path-form { order: -1; flex-basis: 100%; }
+    .toolbar { justify-content: space-between; }
   }
 </style>

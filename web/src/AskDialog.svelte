@@ -46,7 +46,7 @@
 
 <style>
   .ask-msg { margin: 0 0 8px; overflow-wrap: anywhere; }
-  .ask-list { margin: 0 0 8px; padding-left: 18px; max-height: 40vh; overflow: auto; }
+  .ask-list { margin: 0 0 8px; padding-left: 18px; max-height: calc(var(--usable-h) * 0.4); overflow: auto; }
   .ask-list li { white-space: pre-wrap; overflow-wrap: anywhere; }
   .ask-input { width: 100%; margin-bottom: 8px; }
   button.danger { background: var(--bad); border-color: var(--bad); color: #fff; }

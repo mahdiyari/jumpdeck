@@ -316,5 +316,9 @@
   .procs th .link { color: var(--muted); font-weight: 500; padding: 0; }
   .procs th .link.on { color: var(--fg); }
   .procs .row-actions { white-space: nowrap; }
+  /* A phone's width: the command keeps room, the user column and CPU meters go. */
+  @container (width < 520px) {
+    .procs :is(th, td):nth-child(2), .procs .gauge { display: none; }
+  }
   .more { margin-top: 6px; }
 </style>

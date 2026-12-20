@@ -7,6 +7,7 @@ export const terms = new Map<string, {
   ready: () => boolean
   send: (bytes: Uint8Array<ArrayBuffer>) => void
   paste: (text: string) => void
+  actions: () => void
   lastRange: () => { start: number; end: number } | undefined
   find: (options?: FindOptions) => void
   history: () => void

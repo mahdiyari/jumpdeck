@@ -19,6 +19,10 @@
   import type { LigaturesAddon } from '@xterm/addon-ligatures'
   import '@xterm/xterm/css/xterm.css'
   import { api, dropped, fail, toast, hostName, ui, termStatus, prefs, termTheme, askOk, type Session } from './state.svelte'
+  import { viewport } from './viewport.svelte'
+  import TerminalKeys from './mobile/TerminalKeys.svelte'
+  import TerminalTouch from './mobile/TerminalTouch.svelte'
+  import Modal from './Modal.svelte'
   import { transferState, uploadFiles } from './transfers.svelte'
   import { closePane, detachPane, endSession, focusPane, paneLabel, paneOf, splitPane, type Pane } from './workspace.svelte'
   import { editAt } from './Editor.svelte'
@@ -37,7 +41,8 @@
     visible,
     focused,
     peers,
-  }: { pane: Pane; visible: boolean; focused: boolean; peers: string[] | null } = $props()
+    onpanes,
+  }: { pane: Pane; visible: boolean; focused: boolean; peers: string[] | null; onpanes: () => void } = $props()
 
   const HIGH = 512 * 1024
   const LOW = 128 * 1024
@@ -48,16 +53,21 @@
 
   let el: HTMLDivElement
   let mounted = $state(false)
+  let typing = $state(false)
   let find = $state.raw<Find>()!
   let searching = $state(false)
   let commands = $state.raw<Commands>()!
-  let menu = $state<{ x: number; y: number; items: MenuItem[] } | null>(null)
+  let menu = $state<{ x: number; y: number; items: MenuItem[]; label?: string } | null>(null)
+  let pasteField = $state(false)
+  let pasteText = $state('')
+  let viewScale = $state(1) // pinch zoom of a view-only terminal, on top of fitting the writer's grid
   let fontDelta = $state(0)
   const fontSize = $derived(Math.max(8, Math.min(32, prefs.fontSize + fontDelta)))
   let notice = $state<null | { msg: string; action: string; run: () => void }>(null)
   const uploads = $derived(transferState.running.filter((t) => t.pane === pane.key))
-  let ctrl = $state(false)
-  let alt = $state(false)
+  let keys = $state.raw<TerminalKeys>()
+  let keyHeight = $state(0)
+  let lastTyped = -Infinity
   const theme = $derived(termTheme())
 
   let term = $state.raw<Terminal>()!
@@ -104,16 +114,30 @@
     for (let i = 0; i < b.length; i += 64 * 1024) ws!.send(b.length <= 65536 ? b : b.subarray(i, i + 65536))
   }
 
+  function hideKeyboard() {
+    typing = false
+    if (viewport.handheld) term.textarea!.inputMode = 'none'
+    term.blur()
+  }
+
+  // Changing inputmode on an already focused field needn't bring up the OS keyboard.
+  function typeHere() {
+    term.blur()
+    term.textarea!.inputMode = 'text'
+    term.focus()
+  }
+
   function setView(view: boolean) {
     viewing = view
     st().viewOnly = view
     term.options.disableStdin = view
     if (!view) {
       term.element!.style.zoom = ''
+      viewScale = 1
       clearTimeout(viewHintTimer)
       showViewHint = false
     }
-    ctrl = alt = false
+    if (view && viewport.handheld && typing) hideKeyboard()
   }
 
   function status(connection: string, connected = false) {
@@ -122,6 +146,7 @@
     st().connection = connection
     busyNotice = false
     if (!connected) {
+      keys?.reset()
       pred.reset()
       drawPred()
     }
@@ -142,7 +167,17 @@
     if (!viewing) return fit.fit()
     // Keep the writer's grid intact, including its bottom row in a smaller pane.
     const screen = overlay.parentElement!
-    term.element!.style.zoom = String(Math.min(1, (el.clientWidth - 6) / screen.offsetWidth, (el.clientHeight - 4) / screen.offsetHeight))
+    term.element!.style.zoom = String(viewScale * Math.min(1, (el.clientWidth - 6) / screen.offsetWidth, (el.clientHeight - 4) / screen.offsetHeight))
+  }
+
+  // Keep the pinch point still while a view-only terminal zooms.
+  function zoomView(scale: number, x: number, y: number) {
+    const before = viewScale
+    viewScale = Math.max(1, Math.min(4, viewScale * scale))
+    const r = el.getBoundingClientRect(), k = viewScale / before
+    fitNow()
+    el.scrollLeft = (el.scrollLeft + x - r.left) * k - (x - r.left)
+    el.scrollTop = (el.scrollTop + y - r.top) * k - (y - r.top)
   }
 
   async function start() {
@@ -363,12 +398,8 @@
     const typed = !pasting && !report.test(d)
     if (typed ? !canSend() : !ready()) return
     if (typed) {
-      if (ctrl && d.length === 1) {
-        const c = d.toUpperCase().charCodeAt(0)
-        if (c >= 63 && c < 96) d = String.fromCharCode(c === 63 ? 127 : c - 64)
-      }
-      if (alt) d = '\x1b' + d
-      ctrl = alt = false
+      lastTyped = performance.now()
+      if (keys) d = keys.modify(d)
       if (prefs.predictiveEcho !== 'off' && d.length === 1 && pred.preds.length < 128) pred.input(d, screen(), performance.now())
       else pred.reset()
       drawPred()
@@ -476,21 +507,31 @@
     term.focus()
   }
 
+  // Without clipboard access (plain HTTP, refused permission), a field takes the system's own paste.
   function clipboard() {
     if (viewing) return hintTakeover()
-    if (!navigator.clipboard?.readText) return toast('Use the browser paste shortcut or Shift + right click')
+    if (!navigator.clipboard?.readText) return void (pasteField = true)
     const generation = gen, group = peers
     navigator.clipboard.readText().then((text) => {
       if (!disposed && visible && generation === gen && group === peers) return paste(text)
-    }, fail)
+    }, () => (pasteField = true))
+  }
+
+  function pasteFromField(e: SubmitEvent) {
+    e.preventDefault()
+    const text = pasteText
+    pasteField = false
+    pasteText = ''
+    paste(text)
   }
 
   function finished(code: number) {
     const dur = cmdStart && performance.now() - cmdStart
     cmdStart = 0
-    if (dur < LONG || (visible && !document.hidden)) return
+    if (visible && !document.hidden) return
     const ok = code === 0
-    st().done = { ok }
+    if (!ok || dur >= LONG) st().done = { ok }
+    if (dur < LONG) return
     if (prefs.notifySound) chime(ok)
     if (prefs.notifyLongCommands && document.hidden && window.Notification?.permission === 'granted') {
       const n = new Notification(hostName(pane.hostId), { body: `${cmdTitle || st().title || 'Command'}: ${ok ? 'done' : `exit ${code}`}` })
@@ -516,80 +557,34 @@
     scrollback: prefs.scrollback,
   })
 
-  // Use the terminal's grid, not browser text selection (the WebGL surface is a canvas).
-  function touchSelection() {
-    const screen = overlay.parentElement!
-    let anchor = -1, y = 0, moved = false
-    let hold: number | undefined
-    function cell(t: Touch) {
-      const r = screen.getBoundingClientRect()
-      const col = Math.max(0, Math.min(term.cols - 1, Math.floor((t.clientX - r.left) * term.cols / r.width)))
-      const row = Math.max(0, Math.min(term.rows - 1, Math.floor((t.clientY - r.top) * term.rows / r.height)))
-      return (term.buffer.active.viewportY + row) * term.cols + col
+  // A tap may move the shell's cursor only while typing at a settled prompt, in this same connection.
+  function positioner() {
+    if (!typing || peers || !ready() || keys?.modified() || pending || pred.preds.length || performance.now() - lastTyped <= Math.max(80, rtt)) return
+    const g = gen
+    return (cell: number) => {
+      if (g === gen && typing && ready() && !peers && !pending && !keys?.modified()) commands.positionInput(cell)
     }
-    function stop() {
-      clearTimeout(hold)
-      if (anchor >= 0) {
-        anchor = -1
-        selecting = false
-        flow()
-      }
-    }
-    screen.addEventListener('touchstart', (e) => {
-      stop()
-      if (e.touches.length !== 1 || term.modes.mouseTrackingMode !== 'none') return
-      const t = e.touches[0]
-      y = t.clientY
-      moved = false
-      hold = window.setTimeout(() => {
-        anchor = cell(t)
-        selecting = true
-        flow()
-        term.select(anchor % term.cols, Math.floor(anchor / term.cols), 1)
-      }, 450)
-    }, { passive: true })
-    screen.addEventListener('touchmove', (e) => {
-      if (e.touches.length !== 1 || term.modes.mouseTrackingMode !== 'none') return
-      const t = e.touches[0]
-      if (anchor >= 0) {
-        const end = cell(t), start = Math.min(anchor, end)
-        term.select(start % term.cols, Math.floor(start / term.cols), Math.abs(anchor - end) + 1)
-      } else {
-        if (Math.abs(y - t.clientY) < 5 && !moved) return
-        clearTimeout(hold)
-        moved = true
-        const height = screen.clientHeight / term.rows
-        const lines = Math.trunc((y - t.clientY) / height)
-        if (lines) term.scrollLines(lines)
-        y -= lines * height
-      }
-      if (e.cancelable) e.preventDefault()
-      e.stopPropagation()
-    }, { passive: false, capture: true })
-    screen.addEventListener('touchend', (e) => {
-      if (anchor >= 0) {
-        if (e.cancelable) e.preventDefault()
-        const t = e.changedTouches[0]
-        if (prefs.copyOnSelect) copyText(term.getSelection())
-        else context(t.clientX, t.clientY)
-      }
-      stop()
-    })
-    screen.addEventListener('touchcancel', stop)
-    return stop
   }
 
-  // Links open on Ctrl+click (⌘+click on macOS) or a tap after the key row's Ctrl: a plain click only focuses.
-  function follow(e: MouseEvent) {
-    if (!(mac ? e.metaKey : e.ctrlKey) && !ctrl) return false
-    ctrl = false
-    return true
+  function appInput(data: string) {
+    if (viewing) hintTakeover()
+    else if (data && ready()) sendBytes(enc.encode(data))
+  }
+
+  // Links open on Ctrl+click (⌘+click on macOS) or a tap after the key row's Ctrl; a plain tap shows the target first.
+  function follow(e: MouseEvent, target: string, open: () => void, file = false) {
+    if ((mac ? e.metaKey : e.ctrlKey) || keys?.control()) return open()
+    if (viewport.input !== 'touch') return
+    menu = { x: e.clientX, y: e.clientY, label: target, items: [
+      { label: file ? 'Open in editor' : 'Open link', icon: file ? 'pencil' : 'square-arrow-out-up-right', run: open },
+      { label: file ? 'Copy path' : 'Copy link', icon: 'copy', run: () => copyText(target) },
+    ] }
   }
   function tip(text = '') {
     el.title = text ? `${text}\n${mac ? '⌘' : 'Ctrl'}+click to open` : ''
   }
   const link = { hover: (_: MouseEvent, text: string) => tip(text), leave: () => tip() }
-  const openUrl = (e: MouseEvent, uri: string) => follow(e) && window.open(uri, '_blank', 'noopener')
+  const openUrl = (e: MouseEvent, uri: string) => follow(e, uri, () => window.open(uri, '_blank', 'noopener'))
 
   function context(x: number, y: number) {
     menu = { x, y, items: [
@@ -598,6 +593,13 @@
       { label: 'Keyboard selection', hint: hint('copyMode'), run: () => find.selectMode() },
       { label: 'Find…', hint: hint('find'), run: () => find.open() },
       { label: 'History and snippets…', icon: 'star', hint: hint('history'), run: commands.history },
+      ...(viewport.mobile ? [
+        { label: 'Previous prompt', run: () => commands.jump(-1) },
+        { label: 'Next prompt', run: () => commands.jump(1) },
+        { label: 'Larger text', disabled: fontSize >= 32, run: () => fontDelta++ },
+        { label: 'Smaller text', disabled: fontSize <= 8, run: () => fontDelta-- },
+        { label: 'Reset text size', run: () => (fontDelta = 0) },
+      ] : []),
       ...commands.menu(),
       '-',
       // Server copies go too, so a reload does not bring the text back. Full-screen apps have no scrollback.
@@ -632,7 +634,7 @@
     else if (action === 'copyMode') find.selectMode()
     else if (action === 'prevPrompt' || action === 'nextPrompt') commands.jump(action === 'prevPrompt' ? -1 : 1)
     else if (action === 'prevFailed' || action === 'nextFailed') commands.jump(action === 'prevFailed' ? -1 : 1, true)
-    else if (action === 'sendCtrlW' || (e.key === 'Backspace' && (e.ctrlKey || ctrl) && !e.shiftKey && !e.altKey && !alt && !e.metaKey && term.buffer.active.type === 'normal')) {
+    else if (action === 'sendCtrlW' || (e.key === 'Backspace' && e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && term.buffer.active.type === 'normal')) {
       // xterm sends Ctrl+H (one character). Let the shell erase a word with Ctrl+W.
       if (viewing) hintTakeover()
       else term.input('\x17')
@@ -650,7 +652,8 @@
     fit = new FitAddon()
     term.loadAddon(fit)
     term.loadAddon(new WebLinksAddon(openUrl, link))
-    term.registerLinkProvider(fileLinks(term, (y) => commands?.cwdAt(y), (e, path, line, column) => follow(e) && editAt(pane.key, path, line, column), link))
+    term.registerLinkProvider(fileLinks(term, (y) => commands?.cwdAt(y),
+      (e, path, line, column) => follow(e, line ? `${path}:${line}` : path, () => editAt(pane.key, path, line, column), true), link))
     term.loadAddon(new UnicodeGraphemesAddon())
     // OSC 52 may set the local clipboard but never read it: reads answer ''.
     term.loadAddon(new ClipboardAddon(undefined, { readText: () => '', writeText: (_, t) => void (!viewing && !replaying && t && copyText(t)) }))
@@ -663,6 +666,12 @@
       return true
     })
     term.open(el)
+    const field = term.textarea!
+    field.addEventListener('focus', () => (typing = field.inputMode !== 'none'))
+    field.addEventListener('blur', () => {
+      typing = false
+      if (viewport.handheld) field.inputMode = 'none'
+    })
     // The icon font downloads on the first icon drawn, which was cached with a fallback glyph: redraw once it's in.
     const onFonts = (e: FontFaceSetLoadEvent) => {
       if (!e.fontfaces.some((f) => f.family.replace(/"/g, '') === NERD_SYMBOLS)) return
@@ -673,7 +682,6 @@
     overlay = document.createElement('div')
     overlay.className = 'pred'
     term.element!.querySelector('.xterm-screen')!.append(overlay)
-    const stopTouch = touchSelection()
 
     term.parser.registerOscHandler(7, (d) => {
       try {
@@ -715,10 +723,12 @@
       paste(e.clipboardData.getData('text/plain'))
     }, true)
     el.addEventListener('contextmenu', (e) => {
-      if (e.shiftKey || term.modes.mouseTrackingMode !== 'none') return
+      // A long press selects text (TerminalTouch); neither the browser nor xterm gets it.
+      const touch = viewport.input === 'touch'
+      if (!touch && (e.shiftKey || term.modes.mouseTrackingMode !== 'none')) return
       e.preventDefault()
       e.stopPropagation()
-      if ('pointerType' in e && e.pointerType === 'touch') return
+      if (touch) return
       if (!viewing && prefs.rightClickPaste && navigator.clipboard) clipboard()
       else context(e.clientX, e.clientY)
     }, true)
@@ -755,17 +765,26 @@
 
     terms.set(pane.key, {
       term, ready, send: sendBytes, paste: pasteHere, restart: restartLive,
+      actions: () => context(0, 0),
       lastRange: () => commands?.lastRange(), find: (options) => find.open(options), history: () => commands.history(),
     })
-    const ro = new ResizeObserver(fitNow)
+    // Each intermediate writer fit resizes the remote PTY during a keyboard animation.
+    let fitTimer: ReturnType<typeof setTimeout> | undefined
+    const ro = new ResizeObserver(() => {
+      clearTimeout(fitTimer)
+      if (!visible) return
+      if (viewport.handheld && !viewing) fitTimer = setTimeout(fitNow, 100)
+      else fitNow()
+    })
     ro.observe(el)
     ro.observe(overlay.parentElement!)
     mounted = true
+    // Even a momentarily disconnected desktop writer must not be replaced by a phone.
+    if (viewport.handheld && pane.sessionId) setView(true)
     start()
 
     return () => {
       disposed = true
-      stopTouch()
       clearTimeout(timer)
       clearTimeout(predTimer)
       clearTimeout(viewHintTimer)
@@ -779,6 +798,7 @@
       document.fonts.removeEventListener('loadingdone', onFonts)
       terms.delete(pane.key)
       ro.disconnect()
+      clearTimeout(fitTimer)
       ws?.close()
       glOff()
       term.dispose()
@@ -807,10 +827,30 @@
     }
   })
 
+  // xterm may focus itself on a tap or when a dialog closes. Only Type requests a soft keyboard.
+  $effect(() => {
+    if (!mounted) return
+    if (viewport.handheld && typing && (!focused || !visible)) hideKeyboard()
+    term.textarea!.inputMode = viewport.handheld && !typing ? 'none' : 'text'
+  })
+
+  // Android hides the keyboard (its own key, Back) without blurring the field: show Type again.
+  let keyboardShown = false
+  $effect(() => {
+    const open = viewport.occluded > 150
+    if (!typing || !viewport.handheld) keyboardShown = false
+    else if (open) keyboardShown = true
+    else if (keyboardShown) {
+      keyboardShown = false
+      untrack(hideKeyboard)
+    }
+  })
+
   // Several terminals can be on screen; only the focused pane's takes the keyboard.
   $effect(() => {
     if (!focused || !visible) return
     const frame = requestAnimationFrame(() => {
+      if (viewport.handheld && viewport.input === 'touch') return
       if (!document.querySelector('dialog[open], [popover]:popover-open[role=menu]')) term.focus()
     })
     return () => cancelAnimationFrame(frame)
@@ -830,19 +870,35 @@
     uploadFiles(pane.key, pane.hostId, false, dir, dropped(e.dataTransfer), undefined, true)
   }
 
-  const keep = (e: PointerEvent) => e.preventDefault() // key row buttons must not take focus from xterm
-  const arrow = (c: string) => (term.modes.applicationCursorKeysMode ? '\x1bO' : '\x1b[') + c
 </script>
 
-<div class="term-wrap" class:sync={!!peers} style:background={theme.background} style:--pred-bg={theme.background} style:--pred-fg={theme.foreground}>
+<div class="term-wrap" class:sync={!!peers} class:mobile={viewport.mobile} style:background={theme.background} style:--pred-bg={theme.background} style:--pred-fg={theme.foreground} style:--keys-height="{keyHeight}px">
   <div class="term" class:viewing bind:this={el} role="region" aria-label="Terminal on {paneLabel(pane)}, {viewing ? 'view only' : 'drop files to upload'}" ondragover={dragover} ondrop={drop}></div>
   {#if mounted}
     <Commands bind:this={commands} {term} {pane} {searching} onstart={() => { pred.reset(); drawPred(); cmdStart = performance.now(); cmdTitle = '' }}
       onfinish={finished} {paste} {insert} />
     <Find bind:this={find} bind:showing={searching} {term} {pane} lastRange={() => commands.lastRange()} {visible} {focused} />
+    <TerminalTouch {term} {viewing} {fontSize} position={positioner} keys={appInput} zoom={zoomView}
+      hold={(on) => { selecting = on; flow() }}
+      font={(size) => (fontDelta = Math.max(8, Math.min(32, size)) - prefs.fontSize)}
+      find={(query) => find.open({ query, regex: false, exact: false, word: false })}
+      more={context} copyAt={(row) => commands.copyAt(row)} />
   {/if}
   {#if menu}
-    <Menu {...menu} label="Terminal actions" onclose={() => (menu = null)} />
+    <Menu label="Terminal actions" {...menu} onclose={() => (menu = null)} />
+  {/if}
+  {#if pasteField}
+    <Modal title="Paste into {paneLabel(pane)}" onclose={() => { pasteField = false; pasteText = '' }}>
+      <form class="form" onsubmit={pasteFromField}>
+        <p class="muted">This browser doesn't let Jumpdeck read the clipboard. Paste here, then send it to the terminal.</p>
+        <!-- svelte-ignore a11y_autofocus (the dialog's only field, opened by the user's own action) -->
+        <textarea bind:value={pasteText} rows="5" aria-label="Text to paste" spellcheck="false" autocomplete="off" autocapitalize="off" autofocus></textarea>
+        <div class="row end">
+          <button type="button" onclick={() => { pasteField = false; pasteText = '' }}>Cancel</button>
+          <button class="primary" disabled={!pasteText}>Paste</button>
+        </div>
+      </form>
+    </Modal>
   {/if}
   {#if notice || uploads.length}
     <div class="term-notice" role="status">
@@ -856,45 +912,48 @@
       {/if}
     </div>
   {/if}
-  {#if viewing && !notice}
-    <div class="viewer" role="status">
-      <span>{showViewHint ? 'View only — take over to send input.' : 'View only'}</span>
-      <button class:primary={showViewHint} onclick={() => { connect(true); term.focus() }} title="Move keyboard and resize control to this window">Take over</button>
-    </div>
-  {/if}
-  <div class="keys" role="toolbar" aria-label="Terminal keys">
-    <button onpointerdown={keep} aria-label="Terminal actions" onclick={(e) => context(e.clientX, e.clientY)}>···</button>
-    <button onpointerdown={keep} onclick={() => find.selectMode()}>Select</button>
-    <button onpointerdown={keep} onclick={clipboard}>Paste</button>
-    <button onpointerdown={keep} onclick={() => term.input('\x1b')}>Esc</button>
-    <button onpointerdown={keep} onclick={() => term.input('\t')}>Tab</button>
-    <button onpointerdown={keep} aria-pressed={ctrl} onclick={() => (ctrl = !ctrl)}>Ctrl</button>
-    <button onpointerdown={keep} aria-pressed={alt} onclick={() => (alt = !alt)}>Alt</button>
-    {#each [['←', 'D', 'Left'], ['↑', 'A', 'Up'], ['↓', 'B', 'Down'], ['→', 'C', 'Right']] as [label, c, name] (c)}
-      <button onpointerdown={keep} aria-label={name} onclick={() => term.input(arrow(c))}>{label}</button>
-    {/each}
-    {#each ['|', '~', '/', '-'] as c (c)}
-      <button onpointerdown={keep} onclick={() => term.input(c)}>{c}</button>
-    {/each}
+  <div class="accessories" bind:offsetHeight={keyHeight}>
+    {#if viewport.mobile && (viewing || !typing) && !searching}
+      <div class="quick" role="toolbar" aria-label="Terminal shortcuts">
+        <button onclick={onpanes}>Panes</button>
+        <button onclick={() => find.open()}>Find</button>
+        <button onclick={() => commands.history()}>Commands</button>
+        {#if viewing}
+          <button class="primary" disabled={!!notice} onclick={() => connect(true)}>Take over</button>
+        {:else}
+          <button disabled={!termStatus[pane.key]?.ready} onclick={clipboard}>Paste</button>
+          <button class="primary" disabled={!termStatus[pane.key]?.ready} onclick={typeHere}>Type</button>
+        {/if}
+      </div>
+    {:else if viewing && !notice && !viewport.mobile}
+      <div class="viewer" role="status">
+        <span>{showViewHint ? 'View only — take over to send input.' : 'View only'}</span>
+        <button class:primary={showViewHint} onclick={() => { connect(true); term.focus() }} title="Move keyboard and resize control to this window">Take over</button>
+      </div>
+    {:else if !viewing && typing && !searching && termStatus[pane.key]?.ready && viewport.touchUI}
+      <TerminalKeys bind:this={keys} {term} hide={hideKeyboard} select={() => { hideKeyboard(); find.selectMode() }} paste={clipboard} actions={() => context(0, 0)} />
+    {/if}
   </div>
 </div>
 
 <style>
-  .term-wrap { flex-direction: column; }
-  .term { min-height: 0; }
+  .term-wrap { flex-direction: column; container-type: size; }
+  .term { min-height: 0; overflow: clip; }
+  /* Touch gestures are the terminal's own (scroll, select, pinch); browser zoom stays available elsewhere. */
+  .term :global(.xterm-screen) { touch-action: none; -webkit-touch-callout: none; }
+  .form textarea { width: 100%; font: 14px/1.4 var(--mono); resize: vertical; }
   .term.viewing { overflow: auto; }
   .viewing :global(.xterm) { width: max-content; }
   .viewer { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 3px 8px; border-top: 1px solid var(--line); background: var(--bg3); color: var(--muted); }
   .viewer button { flex: none; padding: 3px 8px; }
+  .quick { flex: none; display: flex; justify-content: center; padding: 4px; background: var(--bg2); border-top: 1px solid var(--line); overflow-x: auto; }
+  .quick button { min-width: 44px; max-width: 180px; min-height: 44px; padding: 0 6px; font-size: 13px; flex: 1 0 auto; }
+  .quick button:not(.primary) { background: none; border-color: transparent; }
+  .quick button:active { background: var(--hover); }
+  .accessories { flex: none; }
+  .mobile:has(:global(.selection)) .accessories { display: none; }
   .sync::after { content: ''; position: absolute; inset: 0; box-shadow: inset 0 0 0 2px var(--orange); pointer-events: none; z-index: 9; }
-  .keys { display: none; flex: none; gap: 4px; padding: 4px; overflow-x: auto; background: var(--bg3); border-top: 1px solid var(--line); }
-  @media (pointer: coarse) {
-    .term-wrap:not(:has(.viewing, :global(.selection))) .keys { display: flex; }
-    .keys button { min-height: 40px; }
-    .term-notice { bottom: 56px; }
-  }
-  .keys button { flex: none; min-width: 38px; padding: 6px 8px; font-family: var(--mono); }
-  .keys button[aria-pressed='true'] { background: var(--accent); color: var(--on-color); }
+  .term-notice { bottom: calc(var(--keys-height, 0px) + 6px); max-height: calc(100% - var(--keys-height, 0px) - 12px); overflow: auto; }
   /* xterm.css paints the viewport black, which shows as a dark fringe at fractional edges of light themes */
   .term :global(.xterm-viewport) { background-color: transparent; }
   .term :global(.pred) { position: absolute; inset: 0; z-index: 7; pointer-events: none; }

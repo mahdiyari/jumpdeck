@@ -622,8 +622,8 @@
 </Modal>
 
 <style>
-  .settings { display: grid; grid-template-columns: 190px minmax(0, 1fr); height: 100%; }
-  nav { display: flex; flex-direction: column; gap: 2px; padding: 12px 8px; border-right: 1px solid var(--line); background: var(--bg); }
+  .settings { display: grid; grid-template-columns: 190px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); height: 100%; }
+  nav { display: flex; flex-direction: column; overflow: auto; gap: 2px; padding: 12px 8px; border-right: 1px solid var(--line); background: var(--bg); }
   nav button { display: flex; align-items: center; gap: 10px; text-align: left; background: none; border: 0; padding: 7px 10px; border-radius: 6px; color: var(--muted); }
   nav button:hover:not(:disabled) { background: var(--bg3); color: var(--fg); }
   nav button.on { background: var(--bg3); color: var(--fg); box-shadow: inset 2px 0 var(--accent); }
@@ -708,14 +708,21 @@
   .blank { padding: 28px; text-align: center; border: 1px dashed var(--line); border-radius: 8px; margin: 0; }
   input[type='search'] { width: 200px; }
 
-  @media (max-width: 700px) {
-    .settings { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
+  @container (max-width: 760px) {
+    .settings { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
     nav { flex-direction: row; overflow-x: auto; border-right: 0; border-bottom: 1px solid var(--line); padding: 6px; }
     nav button { flex: none; }
     nav button.on { box-shadow: inset 0 -2px var(--accent); }
     .content { padding: 16px; }
     .item { flex-direction: column; align-items: stretch; gap: 8px; }
+    .ctl, .inline, .actions, .head.with-action { flex-wrap: wrap; }
     .ctl.col { width: auto; }
-    .two { grid-template-columns: 1fr; }
+    .two { grid-template-columns: minmax(0, 1fr); }
+    .seg { flex-wrap: wrap; }
+    .seg label { flex: auto; padding: 10px 6px; text-align: center; }
+  }
+  @container (max-height: 220px) {
+    .settings { height: auto; }
+    .content { overflow: visible; }
   }
 </style>

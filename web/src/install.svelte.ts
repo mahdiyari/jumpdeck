@@ -1,10 +1,7 @@
 // PWA install prompt. Imported by main.ts so the event, which can fire before Workspace mounts, isn't missed.
 type InstallEvent = Event & { prompt: () => Promise<void> }
 
-export const install = $state<{ prompt: InstallEvent | null; standalone: boolean }>({
-  prompt: null,
-  standalone: matchMedia('(display-mode: standalone)').matches,
-})
+export const install = $state<{ prompt: InstallEvent | null }>({ prompt: null })
 
 addEventListener('beforeinstallprompt', (e) => {
   e.preventDefault()

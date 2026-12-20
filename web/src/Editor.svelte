@@ -16,6 +16,7 @@
   import { downloadFiles } from './transfers.svelte'
   import { dirty, type Pane } from './workspace.svelte'
   import Icon from './Icon.svelte'
+  import { viewport } from './viewport.svelte'
   import type { EditorView, ViewUpdate } from '@codemirror/view'
   import type { Extension, Text, EditorState as State } from '@codemirror/state'
 
@@ -247,8 +248,9 @@
     delete targets[pane.key]
   })
 
+  // On a phone the keyboard waits for a tap into the text, so opening a file shows all of it first.
   $effect(() => {
-    if (focused && visible && view) requestAnimationFrame(() => view?.focus())
+    if (focused && visible && view && !(viewport.handheld && viewport.input === 'touch')) requestAnimationFrame(() => view?.focus())
   })
 </script>
 

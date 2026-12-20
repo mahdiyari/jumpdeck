@@ -120,6 +120,43 @@
     return commands.findLast((c) => c.prompt.line >= 0 && c.prompt.line <= y)?.cwd ?? cwd()
   }
 
+  // Send horizontal steps only within the current OSC 133;B input. Hard breaks, blank
+  // padding, wide cells and composed glyphs don't reliably correspond to editor steps.
+  export function positionInput(target: number) {
+    const c = commands.at(-1)
+    const start = c?.input
+    const b = term.buffer.active
+    if (replay || !normal() || !start || c?.output || start.mark.isDisposed || start.x >= term.cols ||
+        b.viewportY !== b.baseY || b.cursorX >= term.cols || term.hasSelection()) return
+    const from = cursor() * term.cols + b.cursorX
+    const first = start.mark.line * term.cols + start.x
+    const end = Math.max(from, target)
+    if (from === target || Math.min(from, target) < first || start.mark.line < b.viewportY) return
+    const cell = b.getNullCell()
+    for (let y = start.mark.line; y <= Math.floor(end / term.cols); y++) {
+      const row = b.getLine(y)
+      if (!row || (y !== start.mark.line && !row.isWrapped)) return
+      const limit = Math.min(term.cols, end - y * term.cols)
+      for (let x = y === start.mark.line ? start.x : 0; x < limit; x++) {
+        if (!row.getCell(x, cell) || cell.getWidth() !== 1 || !/^[ -~]$/.test(cell.getChars())) return
+        // fish and zsh-autosuggestions draw suggestions dim or bright black; a Right arrow there accepts them.
+        const at = y * term.cols + x
+        if (at >= from && (cell.isDim() || (cell.isFgPalette() && cell.getFgColor() === 8))) return
+      }
+    }
+    const arrow = term.modes.applicationCursorKeysMode ? '\x1bO' : '\x1b['
+    term.input((arrow + (target < from ? 'D' : 'C')).repeat(Math.abs(target - from)))
+  }
+
+  // Copy actions for the command whose input or output includes row y.
+  export function copyAt(y: number): { label: string; text: () => string }[] {
+    const c = normal() ? commands.findLast((c) => !c.prompt.isDisposed && c.prompt.line <= y) : undefined
+    const within = (r?: { start: number; end: number }) => !!r && r.start <= y && y <= r.end
+    if (c && within(range(c.output, c.end))) return [{ label: 'Copy output', text: () => text(c, true) }]
+    if (c && within(range(c.input, c.output))) return [{ label: 'Copy command', text: () => text(c, false) }]
+    return []
+  }
+
   export function lastRange() {
     const c = last()
     return normal() ? range(c?.output, c?.end) : undefined

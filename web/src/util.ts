@@ -37,14 +37,22 @@ export function chime(ok = true) {
 export const NERD_SYMBOLS = 'Symbols Nerd Font Mono'
 export const fontStack = (family: string) => `${family}, "${NERD_SYMBOLS}"`
 
-// navigator.clipboard only exists in secure contexts; plain http on a LAN IP needs the execCommand fallback.
-export function copyText(text: string) {
-  if (navigator.clipboard) return void navigator.clipboard.writeText(text)
-  const ta = document.createElement('textarea')
-  ta.value = text
-  // a modal <dialog> makes the rest of the page inert, so the helper must live inside it
-  ;(document.activeElement?.closest('dialog') ?? document.body).append(ta)
-  ta.select()
-  document.execCommand('copy')
-  ta.remove()
+// navigator.clipboard only exists in secure contexts (plain http on a LAN IP) and may refuse: fall back to execCommand.
+// Resolves whether the text reached the clipboard.
+export async function copyText(text: string) {
+  try {
+    await navigator.clipboard.writeText(text)
+    return true
+  } catch {
+    const ta = document.createElement('textarea')
+    const focused = document.activeElement as HTMLElement | null
+    ta.value = text
+    // a modal <dialog> makes the rest of the page inert, so the helper must live inside it
+    ;(focused?.closest('dialog') ?? document.body).append(ta)
+    ta.select()
+    const ok = document.execCommand('copy')
+    ta.remove()
+    focused?.focus({ preventScroll: true })
+    return ok
+  }
 }

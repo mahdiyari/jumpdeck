@@ -3,6 +3,7 @@
   import type { Terminal, IMarker } from '@xterm/xterm'
   import Icon from '../Icon.svelte'
   import { hostName, termStatus } from '../state.svelte'
+  import { watchBack } from '../viewport.svelte'
   import { focusPane, paneName, paneOf, ws, type Pane } from '../workspace.svelte'
   import { copyText } from '../util'
   import { terms, type FindOptions } from './registry'
@@ -30,10 +31,18 @@
   let canvas = $state<HTMLCanvasElement>()
   let below = $state(false)
   let selecting = $state(false)
+  let selected = $state(false)
   let extend = $state(false)
   let backwards = false
   let up = $state(false)
   let unread = $state(false)
+
+  $effect(() => {
+    if (visible && focused && (showing || selecting || selected)) return watchBack(() => {
+      term.clearSelection()
+      showing = selecting = false
+    })
+  })
 
   export function open(from?: FindOptions) {
     if (from) options = from, scope = 'pane'
@@ -266,6 +275,7 @@
     let pin: IMarker | undefined
     let dragging = false
     function pinSelection() {
+      selected = term.hasSelection()
       pin?.dispose()
       const b = term.buffer.active
       if (b.type === 'normal' && b.viewportY === b.baseY && (dragging || term.hasSelection())) pin = term.registerMarker(-b.cursorY)
@@ -367,21 +377,23 @@
 {/if}
 
 <style>
-  .term-search { width: min(360px, calc(100% - 24px)); max-height: calc(100% - 12px); overflow: auto; flex-direction: column; gap: 4px; background: var(--bg2); box-shadow: 0 3px 12px var(--shadow); }
+  .term-search { width: min(360px, calc(100% - 24px)); max-height: calc(100% - var(--keys-height, 0px) - 12px); overflow: auto; flex-direction: column; gap: 4px; background: var(--bg2); box-shadow: 0 3px 12px var(--shadow); }
   .controls, .selection { display: flex; flex-direction: row; align-items: center; gap: 3px; font-size: 12px; }
   .controls input, select { flex: 1; min-width: 0; }
   .controls button[aria-pressed='true'], .unread { background: var(--accent); color: var(--on-color); }
   .controls span { white-space: nowrap; font-variant-numeric: tabular-nums; }
-  .below { top: auto; bottom: 48px; }
+  .below { top: auto; bottom: calc(var(--keys-height, 0px) + 6px); }
+  @container (min-width: 560px) and (max-height: 160px) {
+    .term-search:not(.selection) { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: min(720px, calc(100% - 24px)); }
+    .results, .error { grid-column: 1 / -1; }
+  }
   .selection { font-size: 11px; }
   .touch-move { display: none; }
-  @media (pointer: coarse) {
-    .selection { flex-wrap: wrap; }
-    .selection span { display: none; }
-    .touch-move { display: flex; gap: 2px; }
-    .touch-move button { min-width: 38px; min-height: 40px; }
-    .touch-move [aria-pressed=true] { background: var(--primary); color: var(--on-primary); }
-  }
+  :global([data-touch-ui]) .selection { flex-wrap: wrap; }
+  :global([data-touch-ui]) .selection span { display: none; }
+  :global([data-touch-ui]) .touch-move { display: flex; gap: 2px; }
+  .touch-move button { min-width: 44px; min-height: 44px; }
+  .touch-move [aria-pressed=true] { background: var(--primary); color: var(--on-primary); }
   .results { overflow-y: auto; }
   .results h3 { margin: 6px 4px 2px; font-size: 11px; }
   .results button { display: grid; grid-template-columns: 1fr auto; width: 100%; text-align: left; border: 0; background: none; }
@@ -389,7 +401,8 @@
   .results code, .results span { overflow: hidden; text-overflow: ellipsis; }
   .results code { grid-column: 1 / -1; }
   .count { color: var(--fg); }
-  .bottom { position: absolute; right: 16px; bottom: 10px; z-index: 10; display: flex; align-items: center; gap: 4px; border-radius: 16px; box-shadow: 0 2px 6px var(--shadow); }
-  @media (pointer: coarse) { .bottom { bottom: 50px; } }
+  .bottom { position: absolute; right: 16px; bottom: calc(var(--keys-height, 0px) + 10px); z-index: 10; display: flex; align-items: center; gap: 4px; border-radius: 16px; box-shadow: 0 2px 6px var(--shadow); }
+  .below ~ .bottom { bottom: auto; top: 10px; }
+  :global([data-touch-ui]) .bottom { min-height: 44px; min-width: 44px; padding-inline: 12px; justify-content: center; }
   :global(.term-matches) { position: absolute; inset: 0; z-index: 6; width: 100%; height: 100%; image-rendering: pixelated; pointer-events: none; }
 </style>

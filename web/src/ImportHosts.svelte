@@ -246,7 +246,7 @@
   p { margin: 0; }
   .row { flex-wrap: wrap; align-items: center; }
   .controls { margin-top: 4px; }
-  .review-list { max-height: 45vh; overflow: auto; border-block: 1px solid var(--line); }
+  .review-list { max-height: calc(var(--usable-h) * 0.45); overflow: auto; border-block: 1px solid var(--line); }
   .entry { display: flex; align-items: center; gap: 8px; padding: 8px 4px; }
   .entry + .entry { border-top: 1px solid var(--line); }
   .entry .grow > div { margin-left: 26px; }

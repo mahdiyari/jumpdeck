@@ -1,17 +1,19 @@
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte'
-  import { ui, api, fail, toast, hostName, termStatus, dirOf, prefs, askOk, ApiError, type Host, type HostMetrics, type Session, type TermStatus } from './state.svelte'
+  import { ui, api, fail, toast, hostName, termStatus, dirOf, prefs, askOk, askText, ApiError, type Host, type HostMetrics, type Session, type TermStatus } from './state.svelte'
   import { workspaceConflict, workspaceSaveError, resolveConflict } from './workspace-save'
   import { hint, shortcut } from './term/shortcuts'
   import { terms } from './term/registry'
   import { forgetWindow } from './term/history'
   import Modal from './Modal.svelte'
   import { install, promptInstall } from './install.svelte'
+  import { viewport } from './viewport.svelte'
+  import WorkspaceSwitcher from './mobile/WorkspaceSwitcher.svelte'
   import { leaves, rects, resize, equalize, equalizeAll, neighbor, nudge, swap, presets, presetNames, type Divider, type Dir, type Rect } from './layout'
   import {
-    ws, view, load, paneOf, spaceOf, paneLabel, paneName, spaceName, open, splitPane, closePane, closeSpace, breakOut, moveTo,
+    ws, view, load, paneOf, spaceOf, paneLabel, paneName, spaceName, open, splitPane, closePane, closeSpace, breakOut, moveTo, dirty, swapPanes,
     applyPreset, cyclePreset, canDrop, drop, dropOnTab, dropOnStrip, saveTemplate, openTemplate, pruneTemplates, discard, detachPane, reopen, focusPane,
-    type Pane, type Space, type DragItem, type Zone,
+    type Pane, type Space, type Template, type DragItem, type Zone,
   } from './workspace.svelte'
   import Terminal from './Terminal.svelte'
   import Files from './Files.svelte'
@@ -30,8 +32,10 @@
   import Icon, { type IconName } from './Icon.svelte'
   import Palette, { type Command } from './Palette.svelte'
 
-  let narrow = $state(false)
-  let sidebar = $state(false)
+  const mobile = $derived(viewport.mobile)
+  let sheet = $state<'hosts' | 'spaces' | null>(null)
+  let paneWidth = $state(0)
+  let paneHeight = $state(0)
   let choosing = $state(false)
   let selected = $state<string[]>([])
   let targets = $state<string[]>([])
@@ -90,38 +94,24 @@
     return () => clearInterval(iv)
   })
 
-  onMount(() => {
-    const mq = matchMedia('(max-width: 700px)')
-    const viewport = window.visualViewport
-    function fitViewport() {
-      narrow = mq.matches
-      // Safari overlays the software keyboard instead of resizing the layout viewport.
-      document.documentElement.style.height = narrow && viewport?.scale === 1 ? `${viewport.height}px` : ''
-    }
-    fitViewport()
-    mq.addEventListener('change', fitViewport)
-    viewport?.addEventListener('resize', fitViewport)
-    return () => {
-      forgetWindow()
-      if (document.fullscreenElement) document.exitFullscreen().catch(fail)
-      mq.removeEventListener('change', fitViewport)
-      viewport?.removeEventListener('resize', fitViewport)
-      document.documentElement.style.height = ''
-    }
+  onMount(() => () => {
+    forgetWindow()
+    if (document.fullscreenElement) document.exitFullscreen().catch(fail)
   })
 
   $effect(() => {
-    if (!panesEl) return
-    const ro = new ResizeObserver(([e]) => e.contentRect.height && (view.aspect = e.contentRect.width / e.contentRect.height))
-    ro.observe(panesEl)
-    return () => ro.disconnect()
+    if (paneHeight) view.aspect = paneWidth / paneHeight
   })
 
   const space = $derived(ws.spaces.find((s) => s.key === ws.active))
   const focus = $derived(space?.focus ?? null)
   const shown = $derived(space ? leaves(space.layout) : [])
-  // Zoomed or on a narrow screen, only the focused pane is drawn.
-  const geo = $derived(rects(space ? (space.zoom || narrow ? { tab: space.focus } : space.layout) : null))
+  const current = $derived(focus ? paneOf(focus) : undefined)
+  const layout = $derived(rects(space?.layout ?? null))
+  // A phone or crowded tablet shows a single leaf, never a rewritten split tree.
+  const narrow = $derived(mobile && (viewport.compact || paneWidth < paneHeight ||
+    layout.leaves.some((r) => r.w * paneWidth < 340 || r.h * paneHeight < 240)))
+  const geo = $derived(space && (space.zoom || narrow) ? rects({ tab: space.focus }) : layout)
   const multi = $derived(geo.leaves.length > 1)
   const candidates = $derived(geo.leaves.map((l) => paneOf(l.tab)!).filter((p) => p.type === 'term'))
   const available = $derived(candidates.filter((p) => termStatus[p.key]?.ready).map((p) => p.key))
@@ -135,6 +125,7 @@
   })
 
   function toggleBroadcast() {
+    sheet = null
     if (targets.length) targets = []
     else if (available.length > 1) {
       selected = [...available]
@@ -151,11 +142,33 @@
   }
 
   $effect(() => {
-    if (ws.active) sidebar = false
+    if (!mobile || focus) sheet = null
   })
+
+  function switchTo(key: string) {
+    sheet = null
+    focusPane(key)
+  }
+
+  let swipe: { id: number; x: number; y: number } | undefined
+  let swiped = false
+  function startSwipe(e: PointerEvent & { currentTarget: HTMLButtonElement }) {
+    swiped = false
+    if (e.pointerType !== 'touch' || !e.isPrimary || shown.length < 2) return
+    swipe = { id: e.pointerId, x: e.clientX, y: e.clientY }
+    e.currentTarget.setPointerCapture(e.pointerId)
+  }
+  function endSwipe(e: PointerEvent) {
+    if (!swipe || swipe.id !== e.pointerId || !focus) return
+    const dx = e.clientX - swipe.x, dy = e.clientY - swipe.y
+    swipe = undefined
+    swiped = Math.abs(dx) >= 40 && Math.abs(dx) > Math.abs(dy) * 1.5
+    if (swiped && shown.length > 1) switchTo(shown[(shown.indexOf(focus) + (dx < 0 ? 1 : -1) + shown.length) % shown.length])
+  }
 
   $effect(() => {
     if (shown.length < 2) arranging = false
+    if (available.length < 2) choosing = false
   })
 
   let fullscreen = $state(false)
@@ -186,8 +199,9 @@
   })
 
   // Chrome reserves Ctrl+W/T/N in a browser tab (the page can't cancel them), so ask before a stray Ctrl+W closes it.
+  // A phone has no Ctrl+W; sessions outlive the page, so only transfers need the prompt there.
   $effect(() => {
-    if (!transferState.active && !ws.panes.some((p) => p.type === 'term')) return
+    if (!transferState.active && (viewport.handheld || !ws.panes.some((p) => p.type === 'term'))) return
     const stop = (e: BeforeUnloadEvent) => e.preventDefault()
     addEventListener('beforeunload', stop)
     return () => removeEventListener('beforeunload', stop)
@@ -255,8 +269,8 @@
     if (refocus) tick().then(() => document.getElementById(`tab-${key}`)?.focus())
   }
 
-  function promptRename(item: { name?: string }, what: string) {
-    const v = prompt(`${what} name (empty for the default)`, item.name ?? '')
+  async function promptRename(item: { name?: string }, what: string) {
+    const v = await askText(`Rename ${what.toLowerCase()}`, item.name ?? '', 'Rename', undefined, 'Leave blank to use the default name.')
     if (v !== null) item.name = v.trim() || undefined
   }
 
@@ -266,8 +280,8 @@
   }
 
 
-  function saveAs(s: Space) {
-    const name = prompt('Save this workspace as a layout. Name:', s.name ?? spaceName(s))?.trim()
+  async function saveAs(s: Space) {
+    const name = (await askText('Save workspace as layout', s.name ?? spaceName(s), 'Save'))?.trim()
     if (!name) return
     saveTemplate(s, name)
     toast(`Saved layout "${name}"`)
@@ -355,7 +369,7 @@
     e.stopPropagation()
   }
   onMount(() => {
-    const end = () => (arranging = false)
+    const end = () => { if (!mobile) arranging = false }
     addEventListener('keydown', paneKeys, true)
     addEventListener('pointerdown', end, true)
     return () => (removeEventListener('keydown', paneKeys, true), removeEventListener('pointerdown', end, true))
@@ -380,13 +394,31 @@
     if (ws.active) document.getElementById(`tab-${ws.active}`)?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
   })
 
-  // Per-tab and per-pane actions live in context menus (right-click, Menu key or Shift+F10).
+  function hostMenu(h: Host) {
+    menu = { x: 0, y: 0, label: `${h.name} actions`, items: [
+      { label: 'Terminal', icon: 'terminal', run: () => open('term', h.id) },
+      { label: 'Files', icon: 'folder', run: () => open('files', h.id) },
+      { label: 'Stats', icon: 'activity', run: () => open('stats', h.id) },
+      ...(focus ? [{ label: 'Add terminal to current workspace', run: () => focus && splitPane(focus, undefined, 'term', { hostId: h.id }) }] : []),
+      '-',
+      { label: h.favorite ? 'Remove from favorites' : 'Add to favorites', icon: 'star', disabled: starring.includes(h.id), run: () => favorite(h) },
+      { label: 'Edit host', icon: 'pencil', run: () => (modal = { kind: 'host', host: h }) },
+      '-',
+      { label: 'Delete host…', icon: 'trash-2', danger: true, run: () => delHost(h) },
+    ] }
+  }
+  async function deleteLayout(t: Template) {
+    if (await askOk(`Delete layout "${t.name}"?`, 'Open workspaces will not be affected.', 'Delete', true)) {
+      ws.templates = ws.templates.filter((x) => x !== t)
+    }
+  }
+
   function layoutItems(s: Space): MenuItem[] {
     if (leaves(s.layout).length < 2) return []
     return [
       ...presets.map((p) => ({ label: `Layout: ${presetNames[p]}`, checked: s.preset === p, run: () => applyPreset(p, s) })),
       { label: 'Even out panes', run: () => (s.layout = equalizeAll(s.layout)) },
-      { label: 'Arrange (resize, swap)…', hint: hint('arrange'), run: () => ((ws.active = s.key), (arranging = true)) },
+      { label: 'Arrange (resize, swap)…', hint: hint('arrange'), run: () => (switchTo(s.focus), (arranging = true)) },
       '-',
     ]
   }
@@ -413,21 +445,26 @@
   function tabMenu(s: Space, x: number, y: number) {
     const n = leaves(s.layout).length
     // A lone pane has no header of its own: its actions are here.
-    const only = n === 1 ? paneOf(leaves(s.layout)[0]) : undefined
+    const only = !mobile && n === 1 ? paneOf(s.focus) : undefined
+    const i = ws.spaces.indexOf(s)
     menu = {
       x,
       y,
       label: `${spaceName(s)} actions`,
       items: [
         ...(only ? openItems(only) : []),
-        { label: 'Rename', hint: 'F2', run: () => (renaming = s.key) },
+        { label: 'Rename workspace', hint: 'F2', run: () => mobile ? promptRename(s, 'Workspace') : (renaming = s.key) },
+        ...(mobile ? [
+          { label: 'Move workspace earlier', disabled: !i, run: () => dropOnTab({ kind: 'space', key: s.key }, ws.spaces[i - 1].key, false) },
+          { label: 'Move workspace later', disabled: i === ws.spaces.length - 1, run: () => dropOnTab({ kind: 'space', key: s.key }, ws.spaces[i + 1].key, true) },
+        ] : []),
         { label: broadcasting ? 'Stop broadcast' : 'Broadcast input…', hint: hint('sync'), disabled: s !== space || (!broadcasting && available.length < 2), run: toggleBroadcast },
         ...(only ? ws.spaces.filter((t) => t !== s).map((t): MenuItem => ({ label: `Move to ${spaceName(t)}`, run: () => moveTo(only.key, t.key) })) : []),
         '-',
         ...layoutItems(s),
         { label: 'Save as layout…', run: () => saveAs(s) },
         '-',
-        { label: n > 1 ? `Close workspace (${n} panes)` : 'Close', run: () => closeSpace(s) },
+        { label: n > 1 ? `Close workspace (${n} panes)` : 'Close', danger: true, run: () => closeSpace(s) },
       ],
     }
   }
@@ -436,13 +473,22 @@
     const s = spaceOf(p.key)
     if (!s) return
     const others = ws.spaces.filter((t) => t !== s)
-    const items: MenuItem[] = [...openItems(p), { label: 'Rename', run: () => (renaming = p.key) }]
+    const items: MenuItem[] = []
+    if (mobile) {
+      if (p.type === 'term') items.push({ label: 'Terminal actions…', icon: 'terminal', run: () => terms.get(p.key)?.actions() })
+      if (p.hostId) items.push(
+        { label: 'Split right', icon: 'columns-2', run: () => splitPane(p.key, 'row') },
+        { label: 'Split down', icon: 'rows-2', run: () => splitPane(p.key, 'col') },
+      )
+      if (!narrow && shown.length > 1) items.push({ label: s.zoom ? 'Unzoom pane' : 'Zoom pane', run: () => (s.zoom = !s.zoom) })
+    }
+    items.push(...openItems(p), { label: 'Rename pane', run: () => mobile ? promptRename(p, 'Pane') : (renaming = p.key) })
+    if (leaves(s.layout).length > 1) items.push({ label: 'Move to a new workspace', hint: hint('breakOut'), run: () => breakOut(p.key) })
     items.push(
-      { label: 'Move to a new workspace', hint: hint('breakOut'), run: () => breakOut(p.key) },
       ...others.map((t) => ({ label: `Move to ${spaceName(t)}`, run: () => moveTo(p.key, t.key) })),
       '-',
-      ...layoutItems(s),
-      { label: 'Close pane', run: () => closePane(p.key) },
+      ...(mobile ? [] : layoutItems(s)),
+      { label: 'Close pane', danger: true, run: () => closePane(p.key) },
     )
     menu = { x, y, label: `${paneName(p)} actions`, items }
   }
@@ -480,7 +526,7 @@
         if (termStatus[p.key]?.ready) add('Restart session…', () => terms.get(p.key)?.restart())
       }
       if (shown.length > 1) {
-        add(s.zoom ? 'Unzoom pane' : 'Zoom pane', () => (s.zoom = !s.zoom), hint('zoom'))
+        if (!narrow) add(s.zoom ? 'Unzoom pane' : 'Zoom pane', () => (s.zoom = !s.zoom), hint('zoom'))
         add('Arrange panes (resize, swap)', () => (arranging = true), hint('arrange'))
         for (const pr of presets) add(`Layout: ${presetNames[pr]}`, () => applyPreset(pr, s))
         add('Even out panes', () => (s.layout = equalizeAll(s.layout)))
@@ -494,7 +540,7 @@
       add('Close pane', () => closePane(s.focus))
       add('Close workspace', () => closeSpace(s))
     }
-    add('New workspace', newSpace, hint('newSpace'))
+    add('New workspace', mobile ? () => (sheet = 'hosts') : newSpace, hint('newSpace'))
     if (document.fullscreenEnabled) add(fullscreenLabel, toggleFullscreen)
     add('Reopen last detached terminal', reopen, hint('reopen'))
     ws.spaces.forEach((t, i) => add(`Go to: ${spaceName(t)}`, () => (ws.active = t.key), i < 9 ? hint('switchTo', i + 1) : undefined))
@@ -526,7 +572,7 @@
   function dragStart(e: PointerEvent, item: DragItem, label: string) {
     // A button inside a drag source clicks; one that is a drag source itself (sidebar pane icons) drags too.
     const inner = (e.target as Element).closest('input, .icon')
-    if (e.button !== 0 || (inner && inner !== e.currentTarget)) return
+    if (e.button !== 0 || (inner && inner !== e.currentTarget) || (mobile && e.pointerType === 'touch')) return
     const el = e.currentTarget as HTMLElement
     const id = e.pointerId
     const move = (ev: PointerEvent) => {
@@ -689,6 +735,13 @@
   {#if s?.activity}<span class="badge act"></span>{/if}
 {/snippet}
 
+{#snippet summary(p: Pane)}
+  {@const st = termStatus[p.key]}
+  {@render paneText(p)}
+  {@render badges(st)}
+  {#if statusText(st)}<span class="sr">{statusText(st)}</span>{/if}
+{/snippet}
+
 {#snippet renameInput(item: { name?: string }, key: string, placeholder: string)}
   <!-- focus a frame later: a terminal made visible by the dblclick's first click focuses itself in a rAF -->
   <input
@@ -719,20 +772,37 @@
   </div>
 {:else}
 <div class="layout">
-  {#if narrow && sidebar}<button class="scrim" aria-label="Hide hosts" onclick={() => (sidebar = false)}></button>{/if}
-  <aside class="sidebar" class:expanded={sidebar}>
-    <div class="brand">
-      Jumpdeck
-      <button class="icon" title="All hosts overview" aria-label="All hosts overview" onclick={() => open('overview', 0)}><Icon name="gauge" /></button>
+  {#snippet hostBrowser()}
+  <aside class="sidebar" class:mobile-hosts={mobile}>
+    {#if !mobile}
+      <div class="brand">
+        Jumpdeck
+        <button class="icon" title="All hosts overview" aria-label="All hosts overview" onclick={() => open('overview', 0)}><Icon name="gauge" /></button>
+      </div>
+    {/if}
+    <div class="host-filter">
+      <input class="host-search" type="search" placeholder={mobile ? 'Search hosts, tags, groups' : 'Search hosts'} aria-label="Search hosts" title="Search by name, address, user, group or tag"
+        bind:value={search} onkeydown={(e) => { if (e.key === 'Escape' && search) { e.preventDefault(); search = '' } }} />
+      {#if mobile}<button class="primary" aria-label="Add host" onclick={() => (modal = { kind: 'host', host: null })}>+ Add</button>{/if}
     </div>
-    <input class="host-search" type="search" placeholder="Search hosts" aria-label="Search hosts" title="Search by name, address, user, group or tag"
-      bind:value={search} onkeydown={(e) => { if (e.key === 'Escape') search = '' }} />
     <nav class="hosts" aria-label="Hosts">
       {#each groups as [g, hs] (g)}
         {#if g === null}<div class="group">Favorites</div>
         {:else if g || groups[0][0] === null}<div class="group">{g || 'Ungrouped'}</div>{/if}
         {#each hs as h (h.id)}
           <div class="host" role="presentation" onpointerdown={(e) => dragStart(e, { kind: 'host', id: h.id }, h.name)}>
+            {#if mobile}
+              <button class="host-main" onclick={() => open('term', h.id)}>
+                <span class="dot {dot(h)}" role="img" aria-label="{h.state}, reach {h.reach}"></span>
+                <span class="name" style:color={prefs.hostColors[h.id]}>
+                  {h.name}
+                  <span class="address muted">{h.username}@{h.hostname}{h.port !== 22 ? `:${h.port}` : ''}</span>
+                </span>
+                {#if dot(h) === 'bad'}<span class="error">Down</span>
+                {:else}<Spark values={ui.metrics[h.id]?.samples.map((s) => s.cpu) ?? []} />{/if}
+              </button>
+              <button class="icon" aria-label="Actions for {h.name}" aria-haspopup="dialog" onclick={() => hostMenu(h)}><Icon name="ellipsis" size={20} /></button>
+            {:else}
             <button class="icon favorite" class:starred={h.favorite} title={h.favorite ? 'Remove from favorites' : 'Add to favorites'}
               aria-pressed={h.favorite} aria-label="Favorite {h.name}" disabled={starring.includes(h.id)} onclick={() => favorite(h)}><Icon name="star" size={14} /></button>
             <button class="host-main" onclick={() => open('term', h.id)} title="{h.username}@{h.hostname}:{h.port} (drag onto a pane to split it)">
@@ -753,13 +823,14 @@
               <button class="icon" title="Edit" aria-label="Edit {h.name}" onclick={() => (modal = { kind: 'host', host: h })}><Icon name="pencil" /></button>
               <button class="icon danger" title="Delete" aria-label="Delete {h.name}" onclick={() => delHost(h)}><Icon name="trash-2" /></button>
             </span>
+            {/if}
           </div>
         {/each}
       {:else}
         <p class="muted pad">{ui.hosts.length ? 'No matching hosts.' : 'No hosts yet.'}</p>
       {/each}
     </nav>
-    {#if ws.templates.length}
+    {#if !mobile && ws.templates.length}
       <div class="detached">
         <div class="group">Layouts</div>
         {#each ws.templates as t (t.key)}
@@ -774,14 +845,14 @@
                 class="icon danger"
                 title="Delete layout"
                 aria-label="Delete layout {t.name}"
-                onclick={() => confirm(`Delete layout "${t.name}"?`) && (ws.templates = ws.templates.filter((x) => x !== t))}><Icon name="trash-2" /></button
+                onclick={() => deleteLayout(t)}><Icon name="trash-2" /></button
               >
             </span>
           </div>
         {/each}
       </div>
     {/if}
-    {#if detached.length}
+    {#if !mobile && detached.length}
       <div class="detached">
         <div class="group">Detached sessions</div>
         {#each detached as s (s.id)}
@@ -801,10 +872,14 @@
       </div>
     {/if}
     <div class="side-buttons">
-      {#if install.prompt && !install.standalone}
+      {#if install.prompt && !viewport.standalone}
         <button class="install" title="Installed app windows pass Ctrl+W/T/N to the terminal" onclick={promptInstall}>Install app</button>
       {/if}
-      <button onclick={() => (modal = { kind: 'host', host: null })}>+ Add host</button>
+      {#if mobile}
+        <button onclick={() => open('overview', 0)}>Overview</button>
+      {:else}
+        <button onclick={() => (modal = { kind: 'host', host: null })}>+ Add host</button>
+      {/if}
       <button onclick={() => (modal = { kind: 'import' })} title="Import hosts from ~/.ssh/config">Import SSH</button>
       <button onclick={() => (modal = { kind: 'transfers' })}>Transfers{#if transferState.active}<span class="count">{transferState.active}</span>{/if}{#if transferState.failed}<span class="count error" title="Failed transfers">{transferState.failed} failed</span>{/if}</button>
       <button onclick={() => (modal = { kind: 'tunnels' })}>Tunnels</button>
@@ -812,12 +887,42 @@
       <button onclick={logout}>Log out</button>
     </div>
   </aside>
+  {/snippet}
+  {#if !mobile}
+    {@render hostBrowser()}
+  {:else if sheet === 'hosts'}
+    <Modal title="Hosts" full onclose={() => (sheet = null)}>{@render hostBrowser()}</Modal>
+  {/if}
 
   <main class="main">
     {#if $workspaceConflict}<button class="warning" onclick={resolveConflict}>Workspace changed elsewhere · Resolve</button>{/if}
     {#if $workspaceSaveError}<p class="warning" role="alert">Workspace changes not saved: {$workspaceSaveError}. Retrying automatically.</p>{/if}
+    {#if mobile}
+      <div class="mobile-bar">
+        <button class="icon" aria-label="Hosts" aria-haspopup="dialog" onclick={() => (sheet = 'hosts')}><Icon name="list" size={22} /></button>
+        <button class="switch" aria-haspopup="dialog" aria-label="Workspaces{current ? `, ${paneName(current)}, ${shown.indexOf(current.key) + 1} of ${shown.length}` : ''}"
+          onpointerdown={startSwipe} onpointerup={endSwipe} onpointercancel={() => (swipe = undefined)}
+          onclick={(e) => { if (!swiped || !e.detail) sheet = 'spaces'; swiped = false }}>
+          {#if current}
+            {@const st = termStatus[current.key]}
+            {#if current.type === 'term'}<span class="dot" class:ok={st?.ready} class:warn={st?.viewOnly} class:bad={!st?.ready && !st?.viewOnly}></span>
+            {:else}<Icon name={icon(current)} />{/if}
+            <strong class="tname" style:--host={prefs.hostColors[current.hostId]}>{paneName(current)}</strong>
+            {#if dirty.has(current.key)}<span class="badge warn">Unsaved</span>{/if}
+            {#if shown.length > 1}<span class="muted">{shown.indexOf(current.key) + 1} of {shown.length}</span>{/if}
+            {@render connection(current)}
+          {:else}
+            <strong>Workspaces</strong>
+          {/if}
+          <Icon name="chevron-down" size={15} />
+        </button>
+        <button class="icon" aria-label="Search and commands" aria-haspopup="dialog" onclick={() => (palette = true)}><Icon name="search" size={21} /></button>
+        {#if current}
+          <button class="icon" aria-label="Pane actions" aria-haspopup="dialog" onclick={() => current && paneMenu(current, 0, 0)}><Icon name="ellipsis" size={22} /></button>
+        {/if}
+      </div>
+    {:else}
     <div class="tabbar">
-      {#if narrow}<button aria-expanded={sidebar} onclick={() => (sidebar = !sidebar)}>Hosts</button>{/if}
       <div class="tabs" class:drop-end={target?.kind === 'end'} role="tablist" {@attach wheelScroll}>
         {#each ws.spaces as s (s.key)}
           {@const ks = leaves(s.layout)}
@@ -894,6 +999,7 @@
         {/if}
       </div>
     </div>
+    {/if}
     {#if broadcasting}
       <div class="broadcast" role="status">
         <strong>Broadcasting to {targets.length}</strong>
@@ -901,7 +1007,7 @@
         <button onclick={toggleBroadcast}>Stop broadcast</button>
       </div>
     {/if}
-    <div class="panes" bind:this={panesEl}>
+    <div class="panes" bind:this={panesEl} bind:clientWidth={paneWidth} bind:clientHeight={paneHeight}>
       {#each ws.panes as p, i (p.key)}
         {@const r = geo.leaves.find((l) => l.tab === p.key)}
         <!-- Every pane stays mounted and is only positioned, so moving panes around never reconnects a terminal. -->
@@ -930,6 +1036,9 @@
               {:else}
                 <span class="pane-name">{@render paneText(p)}{@render badges(termStatus[p.key])}</span>
               {/if}
+              {#if mobile}
+                <button class="icon more" aria-label="Actions for {paneName(p)}" onclick={() => paneMenu(p, 0, 0)}><Icon name="ellipsis" size={20} /></button>
+              {:else}
               {#if p.hostId}
                 <button class="icon" title="Split right {hint('splitRight')}" aria-label="Split {paneName(p)} right" onclick={() => splitPane(p.key, 'row')}><Icon name="columns-2" size={14} /></button>
                 <button class="icon" title="Split down {hint('splitDown')}" aria-label="Split {paneName(p)} down" onclick={() => splitPane(p.key, 'col')}><Icon name="rows-2" size={14} /></button>
@@ -937,10 +1046,11 @@
               <button class="icon" title="Zoom {hint('zoom')}" aria-label="Zoom {paneName(p)}" onclick={() => space && ((space.focus = p.key), (space.zoom = true))}><Icon name="maximize-2" size={14} /></button>
               <button class="icon" title="Move to a new workspace {hint('breakOut')}" aria-label="Move {paneName(p)} to a new workspace" onclick={() => breakOut(p.key)}><Icon name="square-arrow-out-up-right" size={14} /></button>
               <button class="icon danger" title="Close pane" aria-label="Close pane {paneName(p)}" onclick={() => closePane(p.key)}><Icon name="x" size={14} /></button>
+              {/if}
             </div>
           {/if}
           {#if p.type === 'term'}
-            <Terminal bind:pane={ws.panes[i]} visible={!!r} focused={p.key === focus} peers={broadcasting && targets.includes(p.key) ? targets : null} />
+            <Terminal bind:pane={ws.panes[i]} visible={!!r} focused={p.key === focus} peers={broadcasting && targets.includes(p.key) ? targets : null} onpanes={() => (sheet = 'spaces')} />
           {:else if p.type === 'files'}
             <Files bind:pane={ws.panes[i]} visible={!!r} onterminal={(cwd) => splitPane(p.key, undefined, 'term', { cwd })} />
           {:else if p.type === 'stats'}
@@ -981,17 +1091,65 @@
           <div class="drop-zone" style:left="{zr.x * 100}%" style:top="{zr.y * 100}%" style:width="{zr.w * 100}%" style:height="{zr.h * 100}%"></div>
         {/if}
       {/if}
-      {#if arranging}
+      {#if arranging && !mobile}
         <div class="arrange-hint" role="status">
           <b>Arrange</b> ←↑↓→ resize · Shift+arrows swap · Alt+arrows focus · Space next layout · = even out · Esc done
         </div>
       {/if}
       {#if !ws.spaces.length}
-        <div class="empty muted">Pick a host to open a terminal{hint('palette') ? `, or press ${hint('palette')} for commands` : ''}.</div>
+        <div class="empty muted">
+          {#if mobile}
+            <div>
+              <p>{ui.hosts.length ? 'Nothing open. Pick a host to open a terminal.' : 'No hosts yet.'}</p>
+              <button class="primary" onclick={() => (sheet = 'hosts')}>{ui.hosts.length ? 'Browse hosts' : 'Add your first host'}</button>
+            </div>
+          {:else}
+            Pick a host to open a terminal{hint('palette') ? `, or press ${hint('palette')} for commands` : ''}.
+          {/if}
+        </div>
       {/if}
     </div>
   </main>
 </div>
+{/if}
+
+{#if sheet === 'spaces'}
+  <WorkspaceSwitcher {detached} {summary} onselect={switchTo} onnew={() => (sheet = 'hosts')} onactions={(s) => tabMenu(s, 0, 0)}
+    onkill={killSession} ondelete={deleteLayout} onclose={() => (sheet = null)} />
+{/if}
+
+{#if mobile && arranging && space}
+  {@const s = space}
+  <Modal title="Arrange {spaceName(s)}" onclose={() => (arranging = false)}>
+    <div class="arrange-map layout-map">
+      {#each layout.leaves as r, i (r.tab)}
+        <span class:chosen={r.tab === focus} style:left="{r.x * 100}%" style:top="{r.y * 100}%" style:width="{r.w * 100}%" style:height="{r.h * 100}%">{i + 1}</span>
+      {/each}
+    </div>
+    <div class="form">
+      <label>Pane
+        <select value={s.focus} onchange={(e) => focusPane(e.currentTarget.value)}>
+          {#each shown as key, i (key)}<option value={key}>{i + 1} · {paneName(paneOf(key)!)}</option>{/each}
+        </select>
+      </label>
+      {#each ['Resize', 'Swap'] as action}
+        <div class="row adjust">
+          <span class="grow">{action}</span>
+          {#each ['left', 'up', 'down', 'right'] as dir, i}
+            {@const direction = dir as Dir}
+            {@const next = neighbor(s.layout, s.focus, direction)}
+            <button aria-label="{action} {dir}" disabled={action === 'Swap' ? !next : nudge(s.layout, s.focus, direction) === s.layout}
+              onclick={() => action === 'Swap' ? swapPanes(s.focus, next!) : (s.layout = nudge(s.layout, s.focus, direction))}>{['←', '↑', '↓', '→'][i]}</button>
+          {/each}
+        </div>
+      {/each}
+      <div class="row end">
+        <button onclick={() => (s.layout = equalizeAll(s.layout))}>Even out</button>
+        <button onclick={() => cyclePreset(s)}>Next layout</button>
+        <button class="primary" onclick={() => (arranging = false)}>Done</button>
+      </div>
+    </div>
+  </Modal>
 {/if}
 
 {#if choosing}

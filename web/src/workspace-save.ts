@@ -46,7 +46,7 @@ export async function resolveConflict() {
   }
 }
 
-export function workspaceSave(workspaces: typeof ws) {
+export function workspaceSave(workspaces: () => typeof ws) {
   let version = '' // empty while loading or paused
   let saved = '' // last acknowledged snapshot
   let latest = ''
@@ -108,7 +108,7 @@ export function workspaceSave(workspaces: typeof ws) {
 
   addEventListener('pagehide', () => {
     clearTimeout(timer)
-    latest = JSON.stringify(workspaces)
+    latest = JSON.stringify(workspaces())
     void save(true)
   })
 
@@ -125,13 +125,14 @@ export function workspaceSave(workspaces: typeof ws) {
     },
     async flush() {
       clearTimeout(timer)
-      latest = JSON.stringify(workspaces)
+      latest = JSON.stringify(workspaces())
       await save()
       if (!version || latest !== saved || unconfirmed) throw new Error('Resolve workspace saving errors before backing up.')
     },
     ready(pruned: boolean) {
-      const body = JSON.stringify(workspaces)
-      saved = pruned || (migrating && workspaces.spaces.length) ? '' : body
+      const state = workspaces()
+      const body = JSON.stringify(state)
+      saved = pruned || (migrating && state.spaces.length) ? '' : body
       changed(body)
     },
     changed,

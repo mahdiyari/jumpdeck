@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { onMount } from 'svelte'
+  import { trackViewport } from './viewport.svelte'
   import { ui, api } from './state.svelte'
   import Login from './Login.svelte'
   import Workspace from './Workspace.svelte'
@@ -6,6 +8,7 @@
   import AskDialog from './AskDialog.svelte'
   import Toasts from './Toasts.svelte'
 
+  onMount(trackViewport)
   let bootError = $state('')
 
   function boot() {
@@ -57,7 +60,7 @@
 <Toasts />
 
 <style>
-  .reauth { width: min(320px, 92vw); border: 0; }
+  .reauth { width: 320px; border: 0; }
   .reauth :global(.card) { width: 100%; }
   .reauth::backdrop { background: var(--bg); }
 </style>

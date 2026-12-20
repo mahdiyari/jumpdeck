@@ -1,6 +1,9 @@
 // Workspaces are the tab bar's tabs; each holds a tiling layout of panes (terminals, file browsers, stats). The state is
 // saved on the server, so another browser or device reopens the same workspaces on the same live sessions.
 import { api, ApiError, fail, ui, termStatus, hostName, ask, askOk, toast } from './state.svelte'
+import { untrack } from 'svelte'
+import { SvelteSet } from 'svelte/reactivity'
+import { viewport, visit, trackPlaces } from './viewport.svelte'
 import { workspaceSave } from './workspace-save'
 import { uid } from './util'
 import { leaves, split, remove, replace, prune, swap, arrange, rects, neighbor, presets, type Node, type Preset, type Split, type Dir } from './layout'
@@ -67,13 +70,17 @@ export function newPane(type: Pane['type'], hostId: number, extra: Partial<Pane>
     const used = new Set(ws.panes.filter((p) => p.type === 'term' && p.hostId === hostId).map((p) => p.n ?? 1))
     for (n = 1; used.has(n); n++);
   }
-  ws.panes.push({ key, type, hostId, n, ...extra })
+  const pane = { key, type, hostId, n, ...extra }
+  ws.panes.push(pane)
+  desktop?.panes.set(key, presentation(pane))
   return key
 }
 
 function addSpace(layout: Node, extra: Partial<Space> = {}, at = ws.spaces.length): string {
   const key = uid()
-  ws.spaces.splice(at, 0, { key, layout, focus: leaves(layout)[0], ...extra })
+  const space = { key, name: extra.name, preset: extra.preset, layout, focus: extra.focus ?? leaves(layout)[0], zoom: extra.zoom }
+  ws.spaces.splice(at, 0, space)
+  desktop?.spaces.set(key, navigation(space))
   return key
 }
 
@@ -88,14 +95,23 @@ function take(key: string) {
   if (!s) return
   const layout = remove(s.layout, key)
   if (layout) {
-    if (s.focus === key) s.focus = (['left', 'up', 'right', 'down'] as Dir[]).map((d) => neighbor(s.layout, key, d)).find(Boolean) ?? leaves(layout)[0]
+    // The saved desktop focus moves the way the desktop's own would.
+    const nav = desktop?.spaces.get(s.key)
+    if (s.focus === key || nav?.focus === key) {
+      const next = (['left', 'up', 'right', 'down'] as Dir[]).map((d) => neighbor(s.layout, key, d)).find(Boolean) ?? leaves(layout)[0]
+      if (s.focus === key) s.focus = next
+      if (nav?.focus === key) nav.focus = next
+    }
     s.layout = layout
     if (leaves(layout).length < 2) s.zoom = false
     return
   }
   const i = ws.spaces.indexOf(s)
   ws.spaces.splice(i, 1)
-  if (ws.active === s.key) ws.active = (ws.spaces[i] ?? ws.spaces[i - 1])?.key ?? ''
+  desktop?.spaces.delete(s.key)
+  const after = (ws.spaces[i] ?? ws.spaces[i - 1])?.key ?? ''
+  if (ws.active === s.key) ws.active = after
+  if (desktop?.active === s.key) desktop.active = after
 }
 
 // Puts `node` next to pane `at` of workspace s (along its longer side by default), focuses it and shows s.
@@ -138,7 +154,7 @@ export function editFile(from: string, path: string) {
 }
 
 // Editor panes with unsaved changes (kept by Editor.svelte): closing one asks first, leaving the page warns.
-export const dirty = new Set<string>()
+export const dirty = new SvelteSet<string>()
 addEventListener('beforeunload', (e) => dirty.size && e.preventDefault())
 
 export async function discard(keys: string[]) {
@@ -156,6 +172,7 @@ export function detachPane(key: string) {
     if (recent.length > 50) recent.shift()
   }
   delete termStatus[key]
+  desktop?.panes.delete(key)
   take(key)
   ws.panes = ws.panes.filter((x) => x.key !== key)
 }
@@ -186,7 +203,7 @@ async function closePanes(keys: string[]) {
     const plain = terminals.some((p) => (termStatus[p.key]?.kind ?? ui.sessions.find((s) => s.id === p.sessionId)?.kind) === 'plain')
     const result = await ask({
       title: sessions.length === 1 ? 'Close terminal?' : `Close ${sessions.length} terminals?`,
-      message: 'Detach to keep working later from Detached sessions in the sidebar.' +
+      message: 'Detach to keep working later from Detached sessions.' +
         (plain ? ' Plain shells expire 30 minutes after the last window detaches.' : '') +
         ' Ending a session stops the shell and its jobs for everyone.',
       list: terminals.map((p) => paneLabel(p)),
@@ -260,7 +277,10 @@ function materialize(item: DragItem): Node {
     take(item.key)
     return { tab: item.key }
   }
-  if (item.kind === 'space') return ws.spaces.splice(ws.spaces.findIndex((s) => s.key === item.key), 1)[0].layout
+  if (item.kind === 'space') {
+    desktop?.spaces.delete(item.key)
+    return ws.spaces.splice(ws.spaces.findIndex((s) => s.key === item.key), 1)[0].layout
+  }
   if (item.kind === 'host') return { tab: newPane(item.type ?? 'term', item.id) }
   return { tab: newPane('term', item.hostId, { sessionId: item.id }) }
 }
@@ -357,7 +377,55 @@ export function openTemplate(t: Template) {
 
 // --- persistence ---
 
-const persistence = workspaceSave(ws)
+// ws drives the live UI. Keep desktop navigation out of mobile edits, including flush and pagehide.
+const navigation = ({ focus, zoom }: Space) => ({ focus, zoom })
+const presentation = ({ cwd, sort, desc, hideDot, range }: Pane) => ({ cwd, sort, desc, hideDot, range })
+type Desktop = {
+  active: string
+  spaces: Map<string, Pick<Space, 'focus' | 'zoom'>>
+  panes: Map<string, Pick<Pane, 'cwd' | 'sort' | 'desc' | 'hideDot' | 'range'>>
+}
+function rememberDesktop(): Desktop {
+  return {
+    active: ws.active,
+    spaces: new Map(ws.spaces.map((s) => [s.key, navigation(s)])),
+    panes: new Map(ws.panes.map((p) => [p.key, presentation(p)])),
+  }
+}
+let desktop: Desktop | undefined
+// A phone's own navigation (workspace, focused panes), kept in this browser.
+const NAV = 'jd.handheldNav'
+
+// A desktop window can enter the phone layout temporarily. Restore its selection before resuming saves.
+function useLocalNavigation(local: boolean) {
+  if (local) {
+    desktop ??= rememberDesktop()
+  } else if (desktop) {
+    const state = shared()
+    ws.active = state.active
+    for (const [i, s] of ws.spaces.entries()) Object.assign(s, navigation(state.spaces[i]))
+    for (const p of ws.panes) {
+      if (p.type === 'files' || p.type === 'stats') Object.assign(p, desktop.panes.get(p.key))
+    }
+    desktop = undefined
+  }
+}
+
+function shared() {
+  const saved = desktop
+  if (!saved) return ws
+  const spaces = ws.spaces.map(({ key, name, preset, layout }) => {
+    const nav = saved.spaces.get(key)!
+    const keys = leaves(layout)
+    const focus = keys.includes(nav.focus) ? nav.focus : keys[0]
+    return { key, name, preset, layout, focus, zoom: nav.zoom && keys.length > 1 }
+  })
+  const active = spaces.some((s) => s.key === saved.active) ? saved.active : spaces[0]?.key ?? ''
+  const panes = ws.panes.map((p) => p.type === 'files' || p.type === 'stats' ? { ...p, ...saved.panes.get(p.key) } : p)
+  return { panes, spaces, active, templates: ws.templates }
+}
+
+const persistence = workspaceSave(shared)
 export const flushWorkspace = persistence.flush
 
 // Before workspaces, this browser kept {tabs, layout, focus, zoom} (or older {tabs, active, right}) in localStorage.
@@ -394,11 +462,54 @@ export async function load() {
   ws.spaces = spaces
   ws.templates = st.templates ?? []
   ws.active = spaces.some((s) => s.key === st.active) ? st.active! : (spaces[0]?.key ?? '')
+  desktop = viewport.handheld ? rememberDesktop() : undefined
+  // A reload on a phone comes back to the phone's own place, not the desktop's.
+  if (desktop) {
+    let nav: { active?: string; focus?: Record<string, string> } = {}
+    try {
+      nav = JSON.parse(localStorage.getItem(NAV) || '{}')
+    } catch {}
+    for (const s of ws.spaces) {
+      const f = nav.focus?.[s.key]
+      if (f && leaves(s.layout).includes(f)) s.focus = f
+    }
+    if (ws.spaces.some((s) => s.key === nav.active)) ws.active = nav.active!
+  }
   persistence.ready(pruneTemplates())
 }
 
+// On a phone, Back walks back through the panes shown (and a Files pane's folders). A place is a history entry.
+type Place = { pane: string; cwd?: string }
+let shown: Place | undefined
+trackPlaces((state) => {
+  const place = state as Place | null
+  const p = place?.pane ? paneOf(place.pane) : undefined
+  if (!p || !spaceOf(p.key)) return history.back() // closed since: the place before it
+  focusPane(p.key)
+  if (place!.cwd && p.type === 'files') p.cwd = place!.cwd
+})
+
 $effect.root(() => {
   $effect(() => {
-    if (ui.view === 'main') persistence.changed(JSON.stringify(ws))
+    if (ui.view !== 'main' || !viewport.handheld) return
+    const s = ws.spaces.find((x) => x.key === ws.active)
+    const p = s && paneOf(s.focus)
+    const place: Place = { pane: p?.key ?? '', cwd: p?.type === 'files' ? p.cwd : undefined }
+    untrack(() => {
+      // Replaced, not added: the first place, a Files pane learning its folder, and a move away from a closed pane.
+      const replace = !shown || (shown.pane === place.pane && !shown.cwd) || !paneOf(shown.pane)
+      shown = place
+      visit(place, replace)
+    })
+  })
+  $effect(() => {
+    if (ui.view !== 'main' || !viewport.handheld || !ws.spaces.length) return
+    localStorage.setItem(NAV, JSON.stringify({ active: ws.active, focus: Object.fromEntries(ws.spaces.map((s) => [s.key, s.focus])) }))
+  })
+  $effect(() => {
+    if (ui.view !== 'main') return
+    const local = viewport.handheld
+    untrack(() => useLocalNavigation(local))
+    persistence.changed(JSON.stringify(shared()))
   })
 })

@@ -246,14 +246,14 @@
   .filters button { color: var(--muted); border: none; background: none; }
   .filters button[aria-pressed='true'] { background: var(--bg3); color: var(--accent); }
   .filters select { margin-left: auto; max-width: 42%; }
-  ul { list-style: none; padding: 0; margin: 0; height: clamp(100px, 32vh, 300px); overflow: auto; }
+  ul { list-style: none; padding: 0; margin: 0; height: clamp(100px, var(--usable-h) * 0.32, 300px); overflow: auto; }
   li { display: flex; gap: 8px; align-items: center; padding: 6px 8px; cursor: pointer; border-radius: 4px; }
   li[aria-selected='true'] { background: var(--bg3); box-shadow: inset 2px 0 var(--accent); }
   li:not(.none):hover { background: var(--hover); }
   li span, .primary { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .source { max-width: 32%; font-size: 12px; flex: none; }
   .none { justify-content: center; height: 100%; text-align: center; cursor: default; }
-  pre { margin: 8px 0; background: var(--bg); border-radius: 4px; padding: 8px; max-height: 18vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.5 var(--mono); }
+  pre { margin: 8px 0; background: var(--bg); border-radius: 4px; padding: 8px; max-height: calc(var(--usable-h) * 0.18); overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.5 var(--mono); }
   .stamp { font-size: 12px; margin-bottom: 6px; }
   .actions, .retention { flex-wrap: wrap; }
   .actions .primary, .retention button:last-child { margin-left: auto; }

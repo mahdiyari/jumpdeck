@@ -4,6 +4,8 @@
 
 <script lang="ts">
   import { onMount } from 'svelte'
+  import Icon from './Icon.svelte'
+  import { viewport, watchBack } from './viewport.svelte'
 
   // Prefer literal matches, then ordered subsequences with short gaps.
   function score(label: string, word: string) {
@@ -32,7 +34,10 @@
     }).filter((x) => isFinite(x.rank)).sort((a, b) => a.rank - b.rank).map((x) => x.c)
   })
 
-  onMount(() => d.showModal())
+  onMount(() => {
+    d.showModal()
+    return watchBack(() => d.close())
+  })
 
   function run(c: Command) {
     d.close()
@@ -66,13 +71,16 @@
     spellcheck="false"
     autocomplete="off"
   />
+  {#if viewport.compact}
+    <button class="icon" aria-label="Close" onclick={() => d.close()}><Icon name="x" /></button>
+  {/if}
   <!-- The input owns the keyboard (combobox); the options are clickable too. -->
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <ul bind:this={list} id="palette-list" role="listbox" aria-label="Commands">
     {#each shown as c, i (i)}
       <li id="cmd-{i}" role="option" aria-selected={i === sel} onclick={() => run(c)} onpointermove={() => (sel = i)}>
         <span class="label">{c.label}</span>
-        {#if c.hint}<kbd>{c.hint}</kbd>{/if}
+        {#if c.hint && !viewport.touchUI}<kbd>{c.hint}</kbd>{/if}
       </li>
     {:else}
       <li class="none muted" role="option" aria-selected="false" aria-disabled="true">No matching command</li>
@@ -81,8 +89,13 @@
 </dialog>
 
 <style>
-  .palette[open] { position: fixed; inset: 12vh auto auto 50%; transform: translateX(-50%); margin: 0; width: min(560px, 92vw); max-height: 60vh; padding: 0; display: flex; flex-direction: column; }
-  input { margin: 8px; padding: 6px 10px; font-size: 14px; }
+  .palette[open] { margin-block: calc(var(--usable-h) * 0.12) auto; width: min(560px, var(--usable-w) * 0.92); max-height: calc(var(--usable-h) * 0.6); display: flex; flex-direction: column; }
+  input { flex: none; min-width: 0; margin: 8px; padding: 6px 10px; font-size: 14px; }
+  button { position: absolute; top: 8px; right: 4px; }
+  :global([data-compact]) .palette[open] { margin: auto; width: var(--usable-w); height: var(--usable-h); max-height: none; border-radius: 0; }
+  :global([data-compact]) input { margin-right: 52px; }
+  :global([data-compact]) li { min-height: 44px; }
+  :global([data-compact]) .label { white-space: normal; overflow-wrap: anywhere; }
   ul { list-style: none; margin: 0; padding: 0 4px 6px; overflow-y: auto; }
   li { display: flex; align-items: center; gap: 12px; padding: 5px 10px; border-radius: 4px; cursor: pointer; }
   li[aria-selected='true'] { background: var(--bg3); }

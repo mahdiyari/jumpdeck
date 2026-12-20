@@ -49,7 +49,9 @@
   --shadow: #0000002e;
   color-scheme: light;
 }
-* { box-sizing: border-box; }
+/* manipulation: no double-tap zoom (double taps open files, select words); pinch zoom stays. Zero specificity, so
+   any element's own touch-action wins. */
+* { box-sizing: border-box; touch-action: manipulation; }
 /* Nerd Font icons (Powerline, devicons, ...) for any terminal font. unicode-range: fetched only once an icon is drawn. MIT, see fonts/LICENSE-nerd-fonts. */
 @font-face {
   font-family: 'Symbols Nerd Font Mono';
@@ -57,7 +59,18 @@
   unicode-range: U+23FB-23FE, U+2630, U+2665, U+26A1, U+276C-2771, U+2B58, U+E000-F8FF, U+F0000-F1AF0;
   font-display: swap;
 }
-html, body, #app { height: 100%; margin: 0; overflow: hidden; }
+/* The app and top-layer elements share one visual rectangle. Insets stay live on rotation. */
+:root {
+  --left: calc(var(--view-x, 0px) + env(safe-area-inset-left, 0px));
+  --top: calc(var(--view-y, 0px) + env(safe-area-inset-top, 0px));
+  --usable-w: calc(var(--view-w, 100dvw) - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
+  --usable-h: calc(var(--view-h, 100dvh) - env(safe-area-inset-top, 0px) - max(0px, env(safe-area-inset-bottom, 0px) - var(--occluded, 0px)));
+  --right: calc(100% - var(--left) - var(--usable-w));
+  --bottom: calc(100% - var(--top) - var(--usable-h));
+  --screen: var(--top) var(--right) var(--bottom) var(--left);
+}
+html, body { height: 100%; margin: 0; overflow: hidden; }
+#app { position: fixed; inset: var(--screen); overflow: clip; }
 h1, h2, h3 { margin: 0; font-weight: 600; }
 h1 { font-size: 20px; }
 h2 { font-size: 14px; }
@@ -112,7 +125,7 @@ th { text-align: left; font-weight: 500; color: var(--muted); position: sticky; 
 th, td { padding: 3px 8px; border-bottom: 1px solid var(--bg3); white-space: nowrap; }
 .num { text-align: right; font-variant-numeric: tabular-nums; }
 .row-actions { text-align: right; opacity: 0; }
-tr:hover .row-actions, tr:focus-within .row-actions, .row-actions.always { opacity: 1; }
+tr:hover .row-actions, tr:focus-within .row-actions, .row-actions.always, :root[data-touch-ui] .row-actions { opacity: 1; }
 
 .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--dim); flex: none; }
 .dot.ok { background: var(--ok); }
@@ -120,8 +133,8 @@ tr:hover .row-actions, tr:focus-within .row-actions, .row-actions.always { opaci
 .dot.bad { background: var(--bad); }
 
 /* auth screens */
-.center { height: 100%; display: grid; place-items: center; }
-.card { width: 320px; display: flex; flex-direction: column; gap: 12px; padding: 24px; background: var(--bg2); border: 1px solid var(--line); border-radius: 8px; }
+.center { height: 100%; display: grid; grid-template-columns: minmax(0, 1fr); place-items: center; overflow: auto; }
+.card { width: min(320px, 100%); display: flex; flex-direction: column; gap: 12px; padding: 24px; background: var(--bg2); border: 1px solid var(--line); border-radius: 8px; }
 .card label, .form label { display: flex; flex-direction: column; gap: 3px; color: var(--muted); }
 .card input, .form input, .form select { color: var(--fg); }
 .card p { margin: 0; }
@@ -130,7 +143,8 @@ tr:hover .row-actions, tr:focus-within .row-actions, .row-actions.always { opaci
 .layout { display: flex; height: 100%; }
 .sidebar { width: 240px; flex: none; display: flex; flex-direction: column; background: var(--bg2); border-right: 1px solid var(--line); }
 .brand { display: flex; align-items: center; justify-content: space-between; padding: 6px 6px 6px 12px; font-weight: 600; letter-spacing: 0.02em; }
-.host-search { margin: 0 8px 6px; min-width: 0; background: var(--bg); }
+.host-filter { display: flex; gap: 8px; margin: 0 8px 6px; }
+.host-search { min-width: 0; flex: 1; background: var(--bg); }
 .hosts .host-main { padding-left: 2px; }
 .hosts button.favorite { padding-inline: 7px; }
 .hosts .starred, .hosts button.favorite:hover { color: var(--warn); }
@@ -164,6 +178,18 @@ tr:hover .row-actions, tr:focus-within .row-actions, .row-actions.always { opaci
 .side-buttons .error { color: var(--bad); }
 .side-buttons .install { grid-column: 1 / -1; }
 .persist { display: inline-flex; flex: none; color: var(--accent); }
+:root dialog.full.modal:has(.mobile-hosts) { width: min(440px, var(--usable-w)); height: var(--usable-h); margin: 0; border-radius: 0; }
+.sidebar.mobile-hosts { width: 100%; height: 100%; border: 0; }
+.mobile-hosts .host-filter { padding-top: 8px; }
+.mobile-hosts .hosts { min-height: 110px; overscroll-behavior: contain; }
+.mobile-hosts .host-main { padding: 9px 8px 9px 16px; min-height: 56px; }
+.mobile-hosts .name { font-weight: 600; font-size: 15px; white-space: nowrap; }
+.mobile-hosts .address { display: block; font-weight: 400; font-size: 12px; overflow: hidden; text-overflow: ellipsis; }
+.mobile-hosts button, .mobile-hosts input { min-height: 44px; min-width: 44px; }
+.mobile-hosts .side-buttons { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+@container (max-height: 360px) {
+  .mobile-hosts .hosts { flex: none; overflow: visible; }
+}
 
 .main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .tabbar { display: flex; align-items: stretch; background: var(--bg2); border-bottom: 1px solid var(--line); min-height: 31px; }
@@ -203,19 +229,26 @@ tr:hover .row-actions, tr:focus-within .row-actions, .row-actions.always { opaci
 .broadcast { display: flex; align-items: center; gap: 12px; padding: 4px 10px; color: var(--orange); background: var(--bg2); border-bottom: 1px solid currentColor; }
 .broadcast span { flex: 1; overflow-wrap: anywhere; }
 .broadcast button { color: var(--on-color); background: var(--orange); }
-@media (max-width: 700px) {
-  .sidebar { display: none; }
-  .sidebar.expanded { display: flex; position: absolute; inset: 0 auto 0 0; width: min(85vw, 300px); z-index: 50; }
-  .scrim { position: absolute; inset: 0; z-index: 49; background: #0008; border: 0; }
-  .tools { gap: 0; padding: 0; }
-  .tab { flex: 0 0 min(184px, 100%); min-width: 124px; }
-  .tab .ttitle { display: none; }
-  .tab .kind { max-width: 32%; }
-  .tools button { min-height: 36px; padding: 6px; }
-  .tools button:disabled, .tools .bc-all { display: none; }
-  .empty { padding: 16px; text-align: center; }
-  .host-main { min-height: 40px; }
+.mobile-bar { display: flex; flex: none; align-items: center; background: var(--bg2); border-bottom: 1px solid var(--line); }
+.mobile-bar button, .empty button, .pane-head button.icon.more { min-height: 44px; min-width: 44px; opacity: 1; }
+.mobile-bar .switch { flex: 1; min-width: 0; display: flex; align-items: center; gap: 7px; padding: 0 4px; background: none; border: 0; touch-action: pan-y pinch-zoom; user-select: none; }
+.switch .tname { font-size: 15px; }
+.switch .muted { font-size: 12px; }
+.switch .kind { margin-left: auto; max-width: 30%; font-size: 11px; white-space: nowrap; }
+.mobile-bar .switch:active, .mobile-bar .icon:active { background: var(--hover); }
+.main:has(> .mobile-bar) { container: workspace / size; }
+/* Typing with the landscape keyboard up (or extended keys open) leaves little height: it all goes to the pane. */
+@container workspace (max-height: 210px) or ((max-width: 351px) and (max-height: 254px)) {
+  .mobile-bar:has(~ .panes .pane.on :is(:focus, .extras)) { display: none; }
 }
+:root[data-compact] {
+  .empty { padding: 16px; text-align: center; }
+  .main > .warning, .arrange-hint { white-space: normal; overflow-wrap: anywhere; }
+  .arrange-hint { width: min(480px, 96%); }
+}
+
+/* Avoid automatic form zoom on iOS without disabling user zoom or changing xterm's grid. */
+:root[data-touch] :is(input, select, textarea) { font-size: 16px; }
 
 /* tiling: panes are positioned from the layout tree (Workspace.svelte); dividers sit on top of the pane edges */
 .panes { flex: 1; min-height: 0; position: relative; margin-bottom: 3px; }
@@ -242,11 +275,16 @@ tr:hover .row-actions, tr:focus-within .row-actions, .row-actions.always { opaci
 /* drag sources: no text selection while pressing and moving */
 .tab, .host, .pane-head { user-select: none; -webkit-user-select: none; }
 .arrange-hint { position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%); z-index: 20; padding: 6px 12px; background: var(--bg3); border: 1px solid var(--accent); border-radius: 6px; white-space: nowrap; pointer-events: none; }
+.arrange-map { height: min(160px, var(--usable-h) * 0.32); margin-bottom: 12px; }
+.layout-map { position: relative; }
+.layout-map span { display: grid; place-items: center; position: absolute; overflow: hidden; color: var(--muted); font-size: 12px; border-radius: 3px; border: 1px solid var(--line); }
+.layout-map .chosen { color: var(--accent); border-color: currentColor; background: color-mix(in srgb, var(--accent) 10%, transparent); }
 .pane-head { cursor: grab; touch-action: none; }
 
 /* terminal */
 .term-wrap { position: relative; background: var(--term); display: flex; }
-.term { flex: 1; min-width: 0; padding: 4px 0 0 6px; }
+/* FitAddon treats the parent's computed dimensions as usable grid space, so keep padding out of them. */
+.term { flex: 1; min-width: 0; box-sizing: content-box; padding: 4px 0 0 6px; }
 .term-search { position: absolute; top: 6px; right: 16px; display: flex; gap: 2px; padding: 4px; background: var(--bg3); border: 1px solid var(--line); border-radius: 4px; z-index: 10; }
 .term-notice { position: absolute; bottom: 10px; right: 16px; max-width: calc(100% - 24px); overflow-wrap: anywhere; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 6px 10px; background: var(--bg3); border: 1px solid var(--line); border-radius: 4px; z-index: 10; }
 
@@ -265,8 +303,13 @@ tr:hover .row-actions, tr:focus-within .row-actions, .row-actions.always { opaci
 
 /* modals */
 dialog {
-  width: min(520px, 92vw);
-  max-height: 88vh;
+  position: fixed;
+  inset: var(--screen);
+  margin: auto;
+  width: min(520px, var(--usable-w) * 0.92);
+  max-width: var(--usable-w);
+  max-height: calc(var(--usable-h) * 0.88);
+  overscroll-behavior: contain;
   padding: 0;
   color: var(--fg);
   background: var(--bg2);
@@ -274,15 +317,36 @@ dialog {
   border-radius: 8px;
   box-shadow: 0 12px 40px var(--shadow);
 }
-dialog.wide { width: min(900px, 94vw); }
+dialog.modal[open] { display: flex; flex-direction: column; overflow: hidden; }
+dialog.wide { width: min(900px, var(--usable-w) * 0.94); }
 /* full: fixed-size dialog whose content lays itself out (Settings) */
-dialog.full[open] { width: min(1040px, 96vw); height: min(760px, 90vh); max-height: none; display: flex; flex-direction: column; }
-dialog.full .body { flex: 1; min-height: 0; padding: 0; }
+dialog.full { width: min(1040px, var(--usable-w) * 0.96); height: min(760px, var(--usable-h) * 0.9); max-height: var(--usable-h); }
+dialog.full .body { flex: 1; min-height: 0; padding: 0; container-type: size; }
 dialog.danger { border-color: var(--bad); }
 dialog.danger h2 { color: var(--bad); }
 dialog::backdrop { background: #0008; }
-dialog header { display: flex; align-items: center; justify-content: space-between; padding: 8px 8px 8px 16px; border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--bg2); z-index: 1; }
-dialog .body { padding: 12px 16px 16px; }
+dialog header { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 8px 8px 16px; border-bottom: 1px solid var(--line); }
+dialog h2 { min-width: 0; max-height: calc(var(--usable-h) * 0.3); overflow: auto; overflow-wrap: anywhere; }
+dialog .body { overflow: auto; overscroll-behavior: contain; overflow-wrap: anywhere; padding: 12px 16px 16px; }
+dialog.actions .body { padding: 4px; }
+:root[data-compact] dialog.modal, dialog.modal.actions {
+  margin-bottom: 0;
+  width: min(620px, var(--usable-w));
+  max-height: var(--usable-h);
+  border-radius: 12px 12px 0 0;
+}
+:root[data-compact] dialog.wide { width: var(--usable-w); }
+:root[data-compact] dialog.full { width: var(--usable-w); height: var(--usable-h); border-radius: 0; }
+:root:is([data-compact], [data-touch-ui]) dialog header { padding: 0 4px 0 16px; }
+:root:is([data-compact], [data-touch-ui]) dialog h2 { font-size: 16px; }
+:root[data-compact] dialog .row { flex-wrap: wrap; }
+:root[data-compact] dialog :is(fieldset, .row > *, input, select) { min-width: 0; max-width: 100%; }
+:root[data-compact] dialog .row > .grow { flex-basis: 150px; }
+:root dialog.modal .adjust button { min-width: 44px; min-height: 44px; }
+:root dialog.modal .adjust > .grow { flex-basis: auto; }
+:root[data-compact] dialog button { white-space: normal; overflow-wrap: anywhere; }
+:where([data-compact], [data-touch-ui]) :is(dialog, .card) button { min-height: 44px; min-width: 44px; }
+:root:is([data-compact], [data-touch-ui]) :is(dialog, .card) :is(input:not([type=checkbox], [type=radio]), select) { min-height: 44px; }
 dialog section + section { margin-top: 20px; }
 .form { display: flex; flex-direction: column; gap: 8px; }
 .form.boxed { margin-top: 12px; padding: 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
@@ -310,6 +374,6 @@ legend { color: var(--muted); }
 .chart .u-legend th, .chart .u-legend td { border: 0; padding: 2px; }
 
 /* toasts (popover) */
-.toasts { inset: auto 16px 16px auto; margin: 0; padding: 0; border: 0; background: none; overflow: visible; display: flex; flex-direction: column; gap: 6px; }
+.toasts { inset: auto calc(var(--right) + 12px) calc(var(--bottom) + 12px) auto; margin: 0; padding: 0; border: 0; background: none; max-width: calc(var(--usable-w) - 24px); max-height: calc(var(--usable-h) - 24px); overflow: auto; overflow-wrap: anywhere; display: flex; flex-direction: column; gap: 6px; }
 .toasts:not(:popover-open) { display: none; }
 .toast { max-width: 380px; padding: 8px 12px; background: var(--bg3); border: 1px solid var(--line); border-left: 3px solid var(--warn); border-radius: 4px; box-shadow: 0 4px 16px var(--shadow); }
