@@ -649,7 +649,7 @@ func (p *Pool) config(ctx context.Context, h store.Host) (*ssh.ClientConfig, fun
 	case "agent":
 		sock := os.Getenv("SSH_AUTH_SOCK")
 		if sock == "" {
-			return nil, nil, errors.New("no SSH agent available; use a credential")
+			return nil, nil, errors.New("no SSH agent available (SSH_AUTH_SOCK not set); use a credential")
 		}
 		var d net.Dialer
 		ac, err := d.DialContext(ctx, "unix", sock)
