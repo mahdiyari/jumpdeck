@@ -34,8 +34,10 @@
     </ul>
   {/if}
   {#if q.input !== undefined}
+    <!-- A password manager saving a secret files it under this name, so it never autofills the Jumpdeck login. -->
+    {#if q.secret}<input hidden autocomplete="username" value={q.title} />{/if}
     <!-- svelte-ignore a11y_autofocus (the dialog's only field, opened by the user's own action) -->
-    <input class="ask-input" type={q.secret ? 'password' : 'text'} bind:value aria-label={q.title} spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" enterkeyhint="done" autofocus use:select onkeydown={enter} />
+    <input class="ask-input" type={q.secret ? 'password' : 'text'} bind:value aria-label={q.title} spellcheck="false" autocomplete={q.secret ? 'current-password' : 'off'} autocapitalize="off" autocorrect="off" enterkeyhint="done" autofocus use:select onkeydown={enter} />
   {/if}
   <form method="dialog" class="row end" bind:this={form}>
     {#each q.buttons as b (b.value)}
