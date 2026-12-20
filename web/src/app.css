@@ -236,6 +236,7 @@ tr:hover .row-actions, tr:focus-within .row-actions, .row-actions.always, :root[
 .broadcast span { flex: 1; overflow-wrap: anywhere; }
 .broadcast button { color: var(--on-color); background: var(--orange); }
 .mobile-bar { display: flex; flex: none; align-items: center; background: var(--bg2); border-bottom: 1px solid var(--line); }
+[data-cramped] .mobile-bar { display: none; }
 .mobile-bar button, .empty button, .pane-head button.icon.more { min-height: 44px; min-width: 44px; opacity: 1; }
 .mobile-bar .switch { flex: 1; min-width: 0; display: flex; align-items: center; gap: 7px; padding: 0 4px; background: none; border: 0; touch-action: pan-y pinch-zoom; user-select: none; }
 .switch .tname { font-size: 15px; }

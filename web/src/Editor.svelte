@@ -377,6 +377,7 @@
 
 <style>
   .editor { display: flex; flex-direction: column; background: var(--bg); }
+  :global([data-cramped]) .mobile .toolbar, :global([data-cramped]) .edit-tools { display: none; }
   .toolbar { flex-wrap: nowrap; }
   .path { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: 12px; }
   .unsaved { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--warn); }

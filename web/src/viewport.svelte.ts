@@ -156,6 +156,8 @@ export function trackViewport() {
     viewport.mobile = viewport.compact || viewport.handheld
     root.toggleAttribute('data-compact', viewport.compact)
     root.toggleAttribute('data-touch', viewport.handheld)
+    // A phone in landscape with the keyboard open leaves ~70 px: give it all to the content.
+    root.toggleAttribute('data-cramped', viewport.handheld && height < 200)
     controls()
     root.style.setProperty('--view-x', `${viewport.left}px`)
     root.style.setProperty('--view-y', `${viewport.top}px`)
