@@ -119,6 +119,8 @@ func (s *Supervisor) run(ctx context.Context, t store.Tunnel, r *runner, manual 
 		}
 		if wasUp {
 			backoff = time.Second
+		} else if sshpool.NetworkFailure(err) {
+			backoff = min(backoff, 10*time.Second)
 		}
 		slog.Warn("tunnel down", "id", t.ID, "err", err, "retry", backoff)
 		r.set("retrying", err.Error())

@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/pkg/sftp"
@@ -32,10 +33,6 @@ const (
 	idleClose      = 5 * time.Minute
 	dialTimeout    = 20 * time.Second
 	maxJumpDepth   = 5
-	// After a failed dial, background work waits this long before dialing the host again, doubling each time. Four
-	// attempts in the first 10 minutes, then one per 10 minutes: below fail2ban's default of 5 failures in 10 minutes.
-	retryFirst = time.Minute
-	retryMax   = 10 * time.Minute
 )
 
 type backgroundKey struct{}
@@ -79,6 +76,23 @@ type retry struct {
 	at   time.Time
 	wait time.Duration
 	err  error
+}
+
+// NetworkFailure only recognizes definite network errors, not a refused login or a missing SSH agent.
+func NetworkFailure(err error) bool {
+	if op, ok := errors.AsType[*net.OpError](err); ok && op.Net != "tcp" {
+		return false
+	}
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, syscall.ETIMEDOUT) ||
+		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH)
+}
+
+func retryDelay(wait time.Duration, err error) time.Duration {
+	if NetworkFailure(err) {
+		return min(max(2*wait, time.Second), 10*time.Second)
+	}
+	// Assume other failures could count against fail2ban: four attempts in the first ten minutes.
+	return min(max(2*wait, time.Minute), 10*time.Minute)
 }
 
 type conn struct {
@@ -407,7 +421,7 @@ func (p *Pool) get(ctx context.Context, hostID int64, terminal bool) (*conn, fun
 		if err != nil {
 			delete(p.conns, key)
 			f := p.fails[hostID]
-			f.wait = min(max(2*f.wait, retryFirst), retryMax)
+			f.wait = retryDelay(f.wait, err)
 			f.at, f.err = c.last.Add(f.wait), err
 			p.fails[hostID] = f
 		} else {
@@ -507,14 +521,6 @@ func (p *Pool) State(hostID int64) string {
 		}
 	}
 	return state
-}
-
-// Retry ends every host's retry delay: a host or credential changed, and that can fix hosts that use it as their
-// jump host or credential too.
-func (p *Pool) Retry() {
-	p.mu.Lock()
-	clear(p.fails)
-	p.mu.Unlock()
 }
 
 // Close evicts every slot before disconnecting so a reconnect must use the new settings.

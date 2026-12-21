@@ -488,7 +488,7 @@
       } else {
         status('Offline')
         const delay = Math.min(10000, 1000 * 2 ** attempts++)
-        notice = { msg: `${(e.code === 4502 && e.reason) || 'Disconnected'}, retry in ${delay / 1000}s`, action: 'Reconnect now', run: () => connect('manual') }
+        notice = { msg: `${(e.code === 4502 && e.reason) || 'Disconnected'} · Retrying automatically`, action: 'Reconnect now', run: () => connect('manual') }
         timer = setTimeout(connect, delay)
       }
     }

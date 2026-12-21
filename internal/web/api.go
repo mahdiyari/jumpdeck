@@ -85,7 +85,6 @@ func (s *Server) saveCredential(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	s.pool.Close(affected...)
-	s.pool.Retry()
 	writeJSON(w, 200, c)
 	return nil
 }
@@ -258,7 +257,6 @@ func (s *Server) saveHost(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	s.pool.Close(affected...)
-	s.pool.Retry()
 	writeJSON(w, 200, s.view(h))
 	return nil
 }
