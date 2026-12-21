@@ -53,6 +53,7 @@
 
   let el: HTMLDivElement
   let mounted = $state(false)
+  let measuring = $state(true)
   let typing = $state(false)
   let find = $state.raw<Find>()!
   let searching = $state(false)
@@ -139,7 +140,8 @@
     st().viewOnly = view
     term.options.disableStdin = view
     if (!view) {
-      term.element!.style.zoom = ''
+      term.options.fontSize = fontSize
+      term.options.letterSpacing = prefs.letterSpacing
       viewScale = 1
       clearTimeout(viewHintTimer)
       showViewHint = false
@@ -174,9 +176,17 @@
   function fitNow() {
     if (!el.clientWidth || !el.clientHeight) return
     if (!viewing) return fit.fit()
-    // Keep the writer's grid intact, including its bottom row in a smaller pane.
+    // Fit the writer's grid with xterm's own metrics: CSS zoom leaves its mouse and link targets unscaled.
     const screen = overlay.parentElement!
-    term.element!.style.zoom = String(viewScale * Math.min(1, (el.clientWidth - 6) / screen.offsetWidth, (el.clientHeight - 4) / screen.offsetHeight))
+    term.options.fontSize = fontSize
+    term.options.letterSpacing = prefs.letterSpacing
+    const width = (el.clientWidth - 6) * viewScale, height = (el.clientHeight - 4) * viewScale
+    const scale = Math.min(viewScale, width / screen.offsetWidth, height / screen.offsetHeight)
+    term.options.letterSpacing = Math.trunc(prefs.letterSpacing * scale)
+    term.options.fontSize = fontSize * scale
+    // Browsers round line metrics, especially at phone sizes.
+    const correction = Math.min(width / screen.offsetWidth, height / screen.offsetHeight)
+    if (correction < 1) term.options.fontSize = fontSize * scale * correction
   }
 
   // Keep the pinch point still while a view-only terminal zooms.
@@ -653,7 +663,7 @@
     else if (data && ready() && !unsent) sendInput(enc.encode(data))
   }
 
-  // xterm's mouse hit testing uses unscaled cells even when a viewer fits a desktop grid with CSS zoom.
+  // A file tap should not also reposition the shell cursor.
   let files: ReturnType<typeof fileLinks>
   function tapFile(cell: number, touch: Touch) {
     const y = Math.floor(cell / term.cols) + 1, x = cell % term.cols + 1
@@ -806,7 +816,8 @@
     term.onData(input)
     term.onBinary((d) => ready() && sendBytes(Uint8Array.from(d, (c) => c.charCodeAt(0))))
     term.onResize(({ cols, rows }) => {
-      if (ready()) send({ type: 'resize', cols, rows })
+      if (viewing) fitNow()
+      else if (ready()) send({ type: 'resize', cols, rows })
       pred.reset()
       drawPred()
     })
@@ -873,11 +884,16 @@
     })
     // Each intermediate writer fit resizes the remote PTY during a keyboard animation.
     let fitTimer: ReturnType<typeof setTimeout> | undefined
-    const ro = new ResizeObserver(() => {
+    const settle = () => {
+      fitNow()
+      measuring = false
+    }
+    const ro = new ResizeObserver((entries) => {
+      if (viewing && entries.every((e) => e.target !== el)) return
       clearTimeout(fitTimer)
-      if (!visible) return
-      if (viewport.handheld && !viewing) fitTimer = setTimeout(fitNow, 100)
-      else fitNow()
+      if (!visible && !measuring) return
+      if (viewport.handheld && !viewing) fitTimer = setTimeout(settle, 100)
+      else settle()
     })
     ro.observe(el)
     ro.observe(overlay.parentElement!)
@@ -931,8 +947,7 @@
   $effect(() => {
     if (visible) {
       untrack(seen)
-      // CSS zoom changes the WebGL drawing buffer but not xterm's atlas coordinates.
-      // The DOM renderer scales with the reader's grid without blanking a wide session.
+      // Use the DOM renderer for the viewer's fractional font sizes.
       untrack(viewing ? glOff : glOn)
       requestAnimationFrame(fitNow)
     }
@@ -983,7 +998,7 @@
 
 </script>
 
-<div class="term-wrap" class:sync={!!peers} class:mobile={viewport.mobile} style:background={theme.background} style:--pred-bg={theme.background} style:--pred-fg={theme.foreground} style:--keys-height="{keyHeight}px">
+<div class="term-wrap" class:measuring class:sync={!!peers} class:mobile={viewport.mobile} style:background={theme.background} style:--pred-bg={theme.background} style:--pred-fg={theme.foreground} style:--keys-height="{keyHeight}px">
   <div class="term" class:viewing bind:this={el} role="region" aria-label="Terminal on {paneLabel(pane)}, {viewing ? 'view only' : 'drop files to upload'}" ondragover={dragover} ondrop={drop}>
     {#if viewing && viewport.mobile}
       <div class="drawn"><p>Shown at the size of the window typing into it.<br>Take over to fit this screen.</p></div>
@@ -1060,6 +1075,8 @@
 </div>
 
 <style>
+  /* A saved layout can start several shells at once. Measure even the hidden ones before opening their PTYs. */
+  :global(.pane:not(.on)):has(> .measuring) { display: flex; visibility: hidden; }
   .term-wrap { flex-direction: column; container-type: size; }
   .term { min-height: 0; overflow: clip; }
   /* Touch gestures are the terminal's own (scroll, select, pinch); browser zoom stays available elsewhere. */
