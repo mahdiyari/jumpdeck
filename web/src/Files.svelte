@@ -48,7 +48,7 @@
   let actions = $state<{ id: number; label: string }[]>([])
   const tasks = $derived<Task[]>([...actions, ...transferState.running.filter((t) => t.pane === pane.key)])
   let menu = $state<{ x: number; y: number; items: MenuItem[]; label: string } | null>(null)
-  let chmodFor = $state<{ entries: Entry[]; mode: number } | null>(null)
+  let chmodFor = $state<{ entries: Entry[]; links: number; mode: number; mixed: number; mask: number; octal: string | null } | null>(null)
   let picker: HTMLInputElement
   let grid: HTMLTableElement
   let taskId = 0
@@ -99,6 +99,7 @@
         clearSelection()
         menu = null
         details = null
+        chmodFor = null
         cursor = anchor = ''
         grid?.parentElement?.scrollTo(0, 0)
       }
@@ -319,13 +320,47 @@
   }
 
   function chmod(list: Entry[]) {
-    if (list.length) chmodFor = { entries: list, mode: parseInt(list[0].mode, 8) }
+    const entries = list.filter((e) => !e.isLink)
+    let all = 0o7777, any = 0
+    for (const e of entries) {
+      const mode = parseInt(e.mode, 8)
+      all &= mode
+      any |= mode
+    }
+    chmodFor = { entries, links: list.length - entries.length, mode: all, mixed: any ^ all, mask: 0, octal: null }
+  }
+
+  const mixed = $derived(chmodFor ? chmodFor.mixed & ~chmodFor.mask : 0)
+  const invalidOctal = $derived(chmodFor?.octal != null && !/^[0-7]{1,4}$/.test(chmodFor.octal))
+
+  function flip(bit: number, input: HTMLInputElement) {
+    const c = chmodFor!
+    c.octal = null
+    // A third press restores a mixed bit to "leave unchanged".
+    if (c.mixed & c.mask & bit && !(c.mode & bit)) {
+      c.mask &= ~bit
+      input.checked = false
+    } else {
+      c.mask |= bit
+      c.mode ^= bit
+    }
+  }
+
+  function setOctal(value: string) {
+    const c = chmodFor!
+    c.octal = value
+    if (!invalidOctal) {
+      c.mode = parseInt(value, 8)
+      c.mixed = 0
+      c.mask = 0o7777
+    }
   }
 
   function applyChmod() {
     const c = chmodFor!
     const mode = c.mode.toString(8)
-    act('Changing permissions', [path], () => Promise.all(c.entries.map((e) => api('POST', `${base}/chmod`, { path: abs(e.name), mode }))))
+    const mask = c.mask.toString(8)
+    act('Changing permissions', [path], () => Promise.all(c.entries.map((e) => api('POST', `${base}/chmod`, { path: abs(e.name), mode, mask }))))
   }
 
   function rowMenu(e: Entry, x: number, y: number) {
@@ -348,7 +383,7 @@
     items.push(
       '-',
       { label: 'Rename…', icon: 'pencil', hint: 'F2', disabled: !one, run: () => rename(e) },
-      { label: 'Permissions…', icon: 'lock', run: () => chmod(list) },
+      { label: 'Permissions…', icon: 'lock', disabled: list.every((e) => e.isLink), run: () => chmod(list) },
       { label: one ? 'Copy path' : 'Copy paths', icon: 'copy', run: () => copyText(list.map((x) => abs(x.name)).join('\n')) },
       '-',
       { label: one ? 'Delete…' : `Delete ${list.length} items…`, icon: 'trash-2', hint: 'Del', danger: true, run: () => del(list) },
@@ -477,9 +512,6 @@
     }
   }
   const ariaSort = (k: string) => ((pane.sort ?? 'name') === k ? (pane.desc ? 'descending' : 'ascending') : undefined)
-
-  const bit = (b: number) => !!(chmodFor && chmodFor.mode & b)
-  const flip = (b: number) => chmodFor && (chmodFor.mode ^= b)
 </script>
 
 <div class="files" class:mobile={viewport.mobile}>
@@ -695,6 +727,8 @@
 {#if chmodFor}
   <Modal title={chmodFor.entries.length === 1 ? `Permissions of "${chmodFor.entries[0].name}"` : `Permissions of ${chmodFor.entries.length} items`} onclose={() => ((chmodFor = null), grid.focus())}>
     {#if chmodFor.entries.length === 1}<p class="muted">Owner {chmodFor.entries[0].owner}, group {chmodFor.entries[0].group}</p>{/if}
+    {#if chmodFor.links}<p class="muted">Skipping {chmodFor.links} symbolic {chmodFor.links === 1 ? 'link' : 'links'}.</p>{/if}
+    {#if chmodFor.mixed}<p class="muted">Dashes leave mixed permissions unchanged. An octal mode replaces all bits, including special bits.</p>{/if}
     <table class="perms">
       <thead><tr><th></th><th>Read</th><th>Write</th><th>Execute</th></tr></thead>
       <tbody>
@@ -702,25 +736,31 @@
           <tr>
             <th scope="row">{who}</th>
             {#each [4, 2, 1] as b (b)}
-              <td><input type="checkbox" aria-label="{who} {b === 4 ? 'read' : b === 2 ? 'write' : 'execute'}" checked={bit(b << +sh)} onchange={() => flip(b << +sh)} /></td>
+              {@const bit = b << +sh}
+              <td><input type="checkbox" aria-label="{who} {b === 4 ? 'read' : b === 2 ? 'write' : 'execute'}"
+                checked={!!(chmodFor.mode & bit)} indeterminate={!!(mixed & bit)} disabled={invalidOctal} onchange={(e) => flip(bit, e.currentTarget)} /></td>
             {/each}
           </tr>
         {/each}
       </tbody>
     </table>
-    <label class="octal">
-      Octal
-      <input
-        class="mono"
-        value={chmodFor.mode.toString(8).padStart(3, '0')}
-        maxlength="4"
-        spellcheck="false"
-        oninput={(e) => /^[0-7]{1,4}$/.test(e.currentTarget.value) && chmodFor && (chmodFor.mode = parseInt(e.currentTarget.value, 8))}
-      />
-    </label>
-    <form method="dialog" class="row end">
-      <button>Cancel</button>
-      <button class="primary" onclick={applyChmod}>Apply</button>
+    <form method="dialog" onsubmit={applyChmod}>
+      <label class="octal">
+        Octal
+        <input
+          class="mono"
+          value={chmodFor.octal ?? (mixed ? '' : chmodFor.mode.toString(8).padStart(3, '0'))}
+          placeholder={mixed ? 'Mixed' : undefined}
+          aria-invalid={invalidOctal}
+          spellcheck="false"
+          oninput={(e) => setOctal(e.currentTarget.value)}
+        />
+        {#if invalidOctal}<span class="error">Use 1–4 digits from 0 to 7.</span>{/if}
+      </label>
+      <div class="row end">
+        <button type="button" onclick={(e) => e.currentTarget.closest('dialog')!.close()}>Cancel</button>
+        <button class="primary" disabled={!chmodFor.mask || invalidOctal}>Apply</button>
+      </div>
     </form>
   </Modal>
 {/if}
@@ -787,7 +827,8 @@
   .perms td, .perms th { text-align: center; border: 0; position: static; background: none; }
   .perms th[scope='row'] { text-align: left; }
   .octal { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
-  .octal input { width: 6ch; }
+  .octal input { width: 9ch; }
+  .perms input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .owner { color: var(--muted); }
   @container (max-width: 640px) {
     .owner { display: none; }

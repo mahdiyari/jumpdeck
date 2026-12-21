@@ -761,10 +761,11 @@ func under(dir, rel string) (string, error) {
 }
 
 type pathBody struct {
-	Path string `json:"path"`
-	From string `json:"from"`
-	To   string `json:"to"`
-	Mode string `json:"mode"`
+	Path string  `json:"path"`
+	From string  `json:"from"`
+	To   string  `json:"to"`
+	Mode string  `json:"mode"`
+	Mask *string `json:"mask"`
 }
 
 func (s *Server) fsOp(op func(sc *sftp.Client, b pathBody) error) handlerFunc {
@@ -1205,10 +1206,29 @@ func (s *Server) fsChmod(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return err
 		}
-		m, err := strconv.ParseUint(b.Mode, 8, 32)
-		if err != nil || m > 0o7777 {
+		m, err := strconv.ParseUint(b.Mode, 8, 12)
+		if err != nil {
 			return errf(400, "mode must be octal, e.g. 755")
 		}
-		return sc.Chmod(p, os.FileMode(m))
+		mask := uint64(0o7777)
+		if b.Mask != nil {
+			mask, err = strconv.ParseUint(*b.Mask, 8, 12)
+			if err != nil {
+				return errf(400, "mask must be octal, e.g. 200")
+			}
+		}
+		fi, err := sc.Lstat(p)
+		if err != nil {
+			return err
+		}
+		if fi.Mode()&fs.ModeSymlink != 0 {
+			return errf(400, "cannot change permissions on a symbolic link")
+		}
+		current := uint64(unixMode(fi.Mode()))
+		next := current&^mask | m&mask
+		if next == current {
+			return nil
+		}
+		return sc.Chmod(p, os.FileMode(next))
 	})(w, r)
 }
