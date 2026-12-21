@@ -1016,4 +1016,8 @@ func newID() string {
 	return hex.EncodeToString(b)
 }
 
-func ShellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+var shellQuoter = strings.NewReplacer("'", `'\''`, `\`, `'\\'`)
+
+// ShellQuote quotes s as one word for any login shell. Backslashes go outside the quotes too: in fish they escape
+// inside single quotes.
+func ShellQuote(s string) string { return "'" + shellQuoter.Replace(s) + "'" }

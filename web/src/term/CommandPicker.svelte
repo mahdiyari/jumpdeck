@@ -60,7 +60,7 @@
   const preview = $derived(filling?.command.replace(placeholder, (token, key) => {
     const value = values[fields.indexOf(key)]
     if (!value) return token
-    return /^[\w./:@%+=,-]+$/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`
+    return /^[\w./:@%+=,-]+$/.test(value) ? value : `'${value.replace(/['\\]/g, "'\\$&'")}'` // as ShellQuote in term.go
   }) ?? current?.command)
 
   async function request(run: () => Promise<void>) {

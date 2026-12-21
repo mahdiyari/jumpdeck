@@ -18,6 +18,7 @@ import (
 
 	"github.com/mahdiyari/jumpdeck/internal/sshpool"
 	"github.com/mahdiyari/jumpdeck/internal/store"
+	"github.com/mahdiyari/jumpdeck/internal/term"
 	"github.com/mahdiyari/jumpdeck/internal/vault"
 )
 
@@ -367,7 +368,7 @@ func (p *Poller) run(ctx context.Context, id int64, cmd string) ([]byte, error) 
 	var out, stderr bytes.Buffer
 	ss.Stdout, ss.Stderr = &out, &stderr
 	// The commands are POSIX sh; the login shell may not be (fish has no $$). exec keeps the shell's PID.
-	err = ss.Run("exec sh -c '" + strings.ReplaceAll(cmd, "'", `'\''`) + "'")
+	err = ss.Run("exec sh -c " + term.ShellQuote(cmd))
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
