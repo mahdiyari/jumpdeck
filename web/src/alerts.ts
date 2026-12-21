@@ -1,5 +1,6 @@
 // Host health: the problems the overview highlights, and alerts when one starts. Checked after every refresh of
 // hosts and metrics (Workspace.svelte); alerts need this browser open.
+import { notify } from './notify'
 import { prefs, toast, type Host, type HostMetrics } from './state.svelte'
 
 export type Problem = { key: string; msg: string }
@@ -36,14 +37,10 @@ export function checkAlerts(hosts: Host[], metrics: Record<string, HostMetrics>)
     const now = problems(h, metrics[h.id], (k) => !!was?.has(k))
     firing.set(h.id, new Set(now.map((p) => p.key)))
     if (!was || !prefs.hostAlerts) continue
-    for (const p of now) if (!was.has(p.key)) notify(p.msg)
-  }
-}
-
-function notify(msg: string) {
-  toast(msg)
-  if (document.hidden && window.Notification?.permission === 'granted') {
-    const n = new Notification('Jumpdeck', { body: msg })
-    n.onclick = () => (window.focus(), n.close())
+    for (const p of now) {
+      if (was.has(p.key)) continue
+      toast(p.msg)
+      if (document.hidden) notify('Jumpdeck', p.msg)
+    }
   }
 }

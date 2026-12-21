@@ -11,6 +11,7 @@
   import CredentialForm from './CredentialForm.svelte'
   import { ui, api, askOk, fail, toast, prefs, defaultPrefs, systemFont, themes, termTheme, type Credential, type TermPrefs } from './state.svelte'
   import { chime, copyText, fontStack } from './util'
+  import { notify } from './notify'
   import { fonts, selectedFont, terminalFont } from './fonts.svelte'
   import { actions, hint, rebind, shortcutGroups, type Action } from './term/shortcuts'
   import Icon, { type IconName } from './Icon.svelte'
@@ -95,7 +96,7 @@
 
   async function testNotify() {
     if (notifyPerm === 'default') notifyPerm = await Notification.requestPermission()
-    if (notifyPerm === 'granted') new Notification('Jumpdeck', { body: 'Test notification: long commands will look like this.' })
+    notify('Jumpdeck', 'Test notification: long commands will look like this.')
   }
 
   function reset(keys: (keyof TermPrefs)[]) {

@@ -1,10 +1,13 @@
 <script lang="ts" module>
-  // Keep renderers stable: evicting on each tab switch stalls the GPU and Chrome drops contexts before GC.
+  // Keep renderers stable: evicting on each tab switch stalls the GPU. At the limit, a terminal that comes into view
+  // takes over from the one hidden longest, if that was over a minute ago.
   // WebKit can create a WebGL2 context but drop glyphs from xterm's atlas. Use its DOM renderer there.
   const webkit = /AppleWebKit\//.test(navigator.userAgent) && !/Chrome\//.test(navigator.userAgent)
   const mac = /Mac|iPhone|iPad/.test(navigator.userAgent)
   const GL_MAX = webkit ? 0 : 12
+  const GL_IDLE = 60_000
   let glLive = 0
+  const glHidden = new Map<() => void, number>() // hidden terminals' glOff -> since when, oldest first
 </script>
 
 <script lang="ts">
@@ -24,13 +27,14 @@
   import TerminalTouch from './mobile/TerminalTouch.svelte'
   import Modal from './Modal.svelte'
   import { transferState, uploadFiles } from './transfers.svelte'
-  import { closePane, detachPane, endSession, focusPane, paneLabel, paneOf, splitPane, type Pane } from './workspace.svelte'
+  import { closePane, detachPane, endSession, paneLabel, paneOf, splitPane, type Pane } from './workspace.svelte'
   import { editAt } from './Editor.svelte'
   import Menu, { type MenuItem } from './Menu.svelte'
   import Commands from './term/Commands.svelte'
   import Find from './term/Find.svelte'
   import { hint, shortcut } from './term/shortcuts'
   import { chime, copyText, fontStack, NERD_SYMBOLS } from './util'
+  import { notify } from './notify'
   import { terminalFont } from './fonts.svelte'
   import { Predictor, type Screen } from './term/predict'
   import { terms } from './term/registry'
@@ -407,7 +411,7 @@
         } else if (m.type === 'clear' && viewing) {
           commands.reset()
           term.clear()
-        } else if (m.type === 'catchup' && viewing) {
+        } else if (m.type === 'catchup') {
           held = []
         } else if (m.type === 'replayed' && held) {
           setView(!!m.view)
@@ -518,7 +522,7 @@
   function input(d: string) {
     const typed = !pasting && !report.test(d)
     if (!typed && !pasting) {
-      if (ready()) sendBytes(enc.encode(d))
+      if (ready() && !replaying) sendBytes(enc.encode(d)) // the shell already got the answers to replayed queries
       return
     }
     if (typed) {
@@ -539,7 +543,13 @@
   }
 
   function glOn() {
-    if (gl || glLive >= GL_MAX) return
+    glHidden.delete(glOff)
+    if (gl || !GL_MAX) return
+    if (glLive >= GL_MAX) {
+      const [off, since] = glHidden.entries().next().value ?? []
+      if (!off || performance.now() - since! < GL_IDLE) return
+      off()
+    }
     try {
       gl = new WebglAddon()
       glLive++
@@ -551,7 +561,10 @@
   }
 
   function glOff() {
+    glHidden.delete(glOff)
     if (!gl) return
+    // Chrome counts a disposed context until it is collected, and drops live ones past its limit.
+    for (const c of term.element!.querySelectorAll('canvas')) c.getContext('webgl2')?.getExtension('WEBGL_lose_context')?.loseContext()
     gl.dispose()
     gl = undefined
     glLive--
@@ -661,13 +674,8 @@
     if (!ok || dur >= LONG) st().done = { ok }
     if (dur < LONG) return
     if (prefs.notifySound) chime(ok)
-    if (prefs.notifyLongCommands && document.hidden && window.Notification?.permission === 'granted') {
-      const n = new Notification(hostName(pane.hostId), { body: `${cmdTitle || st().title || 'Command'}: ${ok ? 'done' : `exit ${code}`}` })
-      n.onclick = () => {
-        window.focus()
-        focusPane(pane.key)
-        n.close()
-      }
+    if (prefs.notifyLongCommands && document.hidden) {
+      notify(hostName(pane.hostId), `${cmdTitle || st().title || 'Command'}: ${ok ? 'done' : `exit ${code}`}`, pane.key)
     }
   }
 
@@ -988,7 +996,7 @@
       // Use the DOM renderer for the viewer's fractional font sizes.
       untrack(viewing ? glOff : glOn)
       requestAnimationFrame(fitNow)
-    }
+    } else if (gl) glHidden.set(glOff, performance.now())
   })
 
   // xterm may focus itself on a tap or when a dialog closes. Only Type requests a soft keyboard.

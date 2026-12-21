@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -452,10 +453,12 @@ type TermSession struct {
 	Title   string
 	Created int64
 	Kind    string // agent | tmux
+	Cols    int    // last known size, 0 if none
+	Rows    int
 }
 
 func (s *Store) TermSessions() ([]TermSession, error) {
-	rows, err := s.db.Query("SELECT id, host_id, title, created, kind FROM term_sessions")
+	rows, err := s.db.Query("SELECT id, host_id, title, created, kind, cols, rows FROM term_sessions")
 	if err != nil {
 		return nil, err
 	}
@@ -463,7 +466,7 @@ func (s *Store) TermSessions() ([]TermSession, error) {
 	var out []TermSession
 	for rows.Next() {
 		var t TermSession
-		if err := rows.Scan(&t.ID, &t.HostID, &t.Title, &t.Created, &t.Kind); err != nil {
+		if err := rows.Scan(&t.ID, &t.HostID, &t.Title, &t.Created, &t.Kind, &t.Cols, &t.Rows); err != nil {
 			return nil, err
 		}
 		out = append(out, t)
@@ -477,6 +480,11 @@ func (s *Store) AddTermSession(t TermSession) error {
 	return err
 }
 
+func (s *Store) SetTermSize(id string, cols, rows int) error {
+	_, err := s.db.Exec("UPDATE term_sessions SET cols = ?, rows = ? WHERE id = ?", cols, rows, id)
+	return err
+}
+
 // --- UI state: the browser's workspaces and saved layouts ---
 
 func (s *Store) UIState() (string, int64, error) {
@@ -486,13 +494,15 @@ func (s *Store) UIState() (string, int64, error) {
 	return data, version, err
 }
 
-// SetUIState returns the new version, or zero on conflict. A pagehide save may also follow
-// the one write this window had in flight, but never a write by another window.
-func (s *Store) SetUIState(data string, version int64, writeID, after string) (int64, error) {
+// SetUIState returns the new version, or zero on conflict. writeID is the window's ID, a dot and a zero-padded
+// counter: a save may also follow this window's own earlier writes, whose responses can be lost or still under way,
+// but never a write by another window.
+func (s *Store) SetUIState(data string, version int64, writeID string) (int64, error) {
+	window, _, _ := strings.Cut(writeID, ".")
 	var next int64
 	err := s.db.QueryRow(`UPDATE ui_state SET data = json_remove(?, '$.quick'), write_id = ?, version = version + 1
-		WHERE id = 1 AND (version = ? OR (version = ? + 1 AND write_id <> '' AND write_id = ?))
-		RETURNING version`, data, writeID, version, version, after).Scan(&next)
+		WHERE id = 1 AND (version = ? OR (write_id > ? AND write_id < ?))
+		RETURNING version`, data, writeID, version, window+".", writeID).Scan(&next)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
 	}

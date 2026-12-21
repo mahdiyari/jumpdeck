@@ -598,14 +598,14 @@ func (s *Server) getState(w http.ResponseWriter, r *http.Request) error {
 func (s *Server) putState(w http.ResponseWriter, r *http.Request) error {
 	q := r.URL.Query()
 	version, err := strconv.ParseInt(q.Get("version"), 10, 64)
-	if err != nil || version < 0 || len(q.Get("write")) > 64 || len(q.Get("after")) > 64 {
+	if err != nil || version < 0 || len(q.Get("write")) > 64 {
 		return errf(http.StatusBadRequest, "invalid workspace version or write ID")
 	}
 	var data json.RawMessage
 	if err := readJSON(r, &data); err != nil {
 		return err
 	}
-	next, err := s.st.SetUIState(string(data), version, q.Get("write"), q.Get("after"))
+	next, err := s.st.SetUIState(string(data), version, q.Get("write"))
 	if err != nil {
 		return err
 	}

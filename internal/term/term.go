@@ -49,6 +49,7 @@ const (
 	chunkSize   = 32 << 10
 	pingEvery   = 20 * time.Second
 	killTimeout = 30 * time.Second // ending sessions, dialing the host included
+	writerStall = 3 * time.Second  // less than the agent's WRITE_TIMEOUT, which hangs up
 )
 
 // Close codes of the session WebSocket.
@@ -67,6 +68,7 @@ type Manager struct {
 }
 
 type Session struct {
+	st      *store.Store
 	ID      string
 	HostID  int64
 	Title   string
@@ -93,6 +95,7 @@ type Session struct {
 	viewers    map[*attachment]struct{}
 	stream     *live // shared agent or tmux channel, until the last browser leaves
 	cols, rows int
+	saveSize   *time.Timer
 	detachedAt time.Time
 }
 
@@ -118,7 +121,7 @@ type attachment struct {
 	kicked atomic.Bool
 	paused atomic.Bool
 	wake   chan struct{}
-	missed int64 // viewer overflow under Session.mu: bytes to catch up, -1 if a control was missed
+	missed int64  // overflow under Session.mu: bytes to catch up, -1 if a viewer missed a control
 	owner  string // the browser terminal that made it
 	view   bool
 	cols   int
@@ -159,7 +162,8 @@ func NewManager(pool *sshpool.Pool, st *store.Store) (*Manager, error) {
 	}
 	m := &Manager{pool: pool, st: st, sessions: map[string]*Session{}}
 	for _, t := range rows {
-		m.sessions[t.ID] = &Session{ID: t.ID, HostID: t.HostID, Title: t.Title, Created: time.Unix(t.Created, 0), Kind: t.Kind}
+		m.sessions[t.ID] = &Session{st: st, ID: t.ID, HostID: t.HostID, Title: t.Title, Created: time.Unix(t.Created, 0), Kind: t.Kind,
+			cols: t.Cols, rows: t.Rows}
 	}
 	go m.janitor()
 	return m, nil
@@ -177,7 +181,7 @@ func (m *Manager) Create(ctx context.Context, hostID int64, title, persist strin
 	if perr != nil {
 		slog.Warn("shell integration unavailable", "host", hostID, "err", perr)
 	}
-	s := &Session{ID: newID(), HostID: hostID, Title: title, Created: time.Now(), detachedAt: time.Now(), Kind: kindPlain}
+	s := &Session{st: m.st, ID: newID(), HostID: hostID, Title: title, Created: time.Now(), detachedAt: time.Now(), Kind: kindPlain}
 	switch {
 	case perr != nil:
 		s.Note = "shell setup failed: " + perr.Error()
@@ -305,12 +309,33 @@ func (s *Session) publish(l *live, data []byte) bool {
 	}
 	f := outputFrame{websocket.MessageBinary, data}
 	s.notifyViewers(f)
+	if a != nil && a.missed > 0 {
+		a.missed += int64(len(data))
+		a = nil
+	}
 	s.mu.Unlock()
-	if a != nil {
-		select {
-		case a.ch <- f:
-		case <-a.gone:
-		}
+	if a == nil {
+		return true
+	}
+	// A slow writer throttles the shell. The agent hangs up when that takes too long, so its writer then
+	// catches up from the ring, as viewers do.
+	var stalled <-chan time.Time
+	if s.Kind == kindAgent {
+		stalled = time.After(writerStall)
+	}
+	select {
+	case a.ch <- f:
+	case <-a.gone:
+	case <-stalled:
+		s.mu.Lock()
+		a.missed = int64(len(data))
+		s.mu.Unlock()
+		go func() {
+			select {
+			case a.ch <- outputFrame{}: // after the frames already queued
+			case <-a.gone:
+			}
+		}()
 	}
 	return true
 }
@@ -461,6 +486,27 @@ func (m *Manager) janitor() {
 	}
 }
 
+// setSize runs under s.mu. The size is saved once it settles: after a restart, a viewer that attaches first must
+// not bring its own.
+func (s *Session) setSize(cols, rows int) {
+	s.cols, s.rows = cols, rows
+	if s.Kind == kindPlain {
+		return
+	}
+	if s.saveSize != nil {
+		s.saveSize.Reset(time.Second)
+		return
+	}
+	s.saveSize = time.AfterFunc(time.Second, func() {
+		s.mu.Lock()
+		cols, rows := s.cols, s.rows
+		s.mu.Unlock()
+		if err := s.st.SetTermSize(s.ID, cols, rows); err != nil {
+			slog.Error("save terminal size", "id", s.ID, "err", err)
+		}
+	})
+}
+
 // A reconnect may replace its own writer. Other browsers watch unless they explicitly take over.
 func (s *Session) attach(takeover, view bool, owner string, offset int64, cols, rows int) (*attachment, *live) {
 	s.mu.Lock()
@@ -475,7 +521,7 @@ func (s *Session) attach(takeover, view bool, owner string, offset int64, cols, 
 	}
 	a := &attachment{ch: make(chan outputFrame, 16), gone: make(chan struct{}), wake: make(chan struct{}, 1), owner: owner, offset: -1, view: view}
 	if s.cols == 0 || (!view && s.Kind != kindPlain && s.stream == nil) {
-		s.cols, s.rows = cols, rows
+		s.setSize(cols, rows)
 	}
 	a.cols, a.rows = s.cols, s.rows
 	if view {
@@ -571,7 +617,7 @@ func (s *Session) resize(a *attachment, l *live, cols, rows int) {
 		return
 	}
 	if s.cols != cols || s.rows != rows {
-		s.cols, s.rows = cols, rows
+		s.setSize(cols, rows)
 		if len(s.viewers) > 0 {
 			data, _ := json.Marshal(map[string]any{"type": "resize", "cols": cols, "rows": rows})
 			s.notifyViewers(outputFrame{websocket.MessageText, data})
@@ -579,6 +625,16 @@ func (s *Session) resize(a *attachment, l *live, cols, rows int) {
 	}
 	s.mu.Unlock()
 	l.resize(cols, rows)
+}
+
+// A full-screen app redraws on a size change; a replay alone may have lost its screen.
+func (s *Session) redraw(a *attachment, l *live) {
+	s.mu.Lock()
+	cols, rows := s.cols, s.rows
+	s.mu.Unlock()
+	s.resize(a, l, cols, max(1, rows-1))
+	time.Sleep(50 * time.Millisecond)
+	s.resize(a, l, cols, rows)
 }
 
 type control struct {
@@ -861,12 +917,7 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 	if a.alt && !a.detached && !a.resumed && !a.view {
-		// A full-screen app redraws on a size change; the replay alone may have lost its screen.
-		go func() {
-			s.resize(a, l, cols, max(1, rows-1))
-			time.Sleep(50 * time.Millisecond)
-			s.resize(a, l, cols, rows)
-		}()
+		go s.redraw(a, l)
 	}
 
 	write := func(b outputFrame) bool {
@@ -985,6 +1036,7 @@ func (s *Session) catchUp(ctx context.Context, c *websocket.Conn, a *attachment,
 
 	// A gap or a missed resize/clear needs a fresh screen. Coalesce the burst before
 	// replaying so the viewer doesn't spend the whole command parsing obsolete snapshots.
+	// The writer doesn't wait: once caught up, it throttles the command again.
 	if c.Write(ctx, websocket.MessageText, []byte(`{"type":"catchup"}`)) != nil {
 		return false
 	}
@@ -997,7 +1049,7 @@ func (s *Session) catchUp(ctx context.Context, c *websocket.Conn, a *attachment,
 			s.mu.Lock()
 			now := s.ring.Offset()
 			s.mu.Unlock()
-			if a.paused.Load() || now-at > chunkSize {
+			if a.paused.Load() || a.view && now-at > chunkSize {
 				at = now
 				continue
 			}
@@ -1006,7 +1058,13 @@ func (s *Session) catchUp(ctx context.Context, c *websocket.Conn, a *attachment,
 		s.snapshot(a, -1)
 		a.missed = 0
 		s.mu.Unlock()
-		return s.writeReplay(ctx, c, a)
+		if !s.writeReplay(ctx, c, a) {
+			return false
+		}
+		if a.alt && !a.view {
+			go s.redraw(a, l)
+		}
+		return true
 	}
 }
 

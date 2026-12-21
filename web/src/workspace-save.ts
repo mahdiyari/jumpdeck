@@ -53,7 +53,10 @@ export function workspaceSave(workspaces: () => typeof ws) {
   let saved = '' // last acknowledged snapshot
   let latest = ''
   let writing = ''
-  let unconfirmed = '' // a lost response may have reached the server
+  let unconfirmed = false // a lost response may have reached the server
+  // Numbered, so the server can tell this window's earlier writes, answered or not, from another window's.
+  const windowId = uid()
+  let writes = 0
   let timer: number | undefined
   let migrating = false
   const released = new Map<number, string>() // host → write carrying its latest release
@@ -70,8 +73,8 @@ export function workspaceSave(workspaces: () => typeof ws) {
     const body = latest
     if (!version || ui.view !== 'main') return
     // A flush or pagehide can overtake a pending save. Either arrival order must leave the latest snapshot on disk.
-    const write = uid()
-    const query = new URLSearchParams({ version, write, after: writing || unconfirmed })
+    const write = `${windowId}.${String(++writes).padStart(9, '0')}`
+    const query = new URLSearchParams({ version, write })
     for (const id of released.keys()) {
       // A transfer (or retry) can start after the last pane closes but before this save.
       if (transferState.running.some((t) => t.hosts.includes(id))) continue
@@ -84,7 +87,7 @@ export function workspaceSave(workspaces: () => typeof ws) {
       const result = await request('?' + query, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body, keepalive, signal })
       if (writing !== write) return
       version = result.version
-      unconfirmed = ''
+      unconfirmed = false
       workspaceSaveError.set('')
       saved = body
       for (const [id, owner] of released) if (owner === write) released.delete(id)
@@ -97,7 +100,8 @@ export function workspaceSave(workspaces: () => typeof ws) {
     } catch (e) {
       if (writing !== write) return
       if (e instanceof ApiError && e.status === 409) {
-        version = unconfirmed = ''
+        version = ''
+        unconfirmed = false
         workspaceSaveError.set('')
         workspaceConflict.set((current) => {
           workspaceConflict.set(null)
@@ -107,7 +111,7 @@ export function workspaceSave(workspaces: () => typeof ws) {
         })
         toast('Workspaces changed elsewhere. Saving is paused in this window.')
       } else {
-        unconfirmed = write
+        unconfirmed = true
         workspaceSaveError.set(e instanceof Error ? e.message : String(e))
         timer = window.setTimeout(save, 5000)
       }
@@ -136,7 +140,8 @@ export function workspaceSave(workspaces: () => typeof ws) {
     async load() {
       clearTimeout(timer)
       released.clear()
-      version = writing = unconfirmed = ''
+      version = writing = ''
+      unconfirmed = false
       workspaceConflict.set(null)
       workspaceSaveError.set('')
       const result = await readState()
