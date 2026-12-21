@@ -74,12 +74,16 @@ type Poller struct {
 	st   *store.Store
 	v    *vault.Vault
 
+	nextQuarter time.Time // first interval not yet rolled up
+
 	mu    sync.Mutex
 	hosts map[int64]*hostState
 }
 
 func New(pool *sshpool.Pool, st *store.Store, v *vault.Vault) *Poller {
-	return &Poller{pool: pool, st: st, v: v, hosts: map[int64]*hostState{}}
+	p := &Poller{pool: pool, st: st, v: v, hosts: map[int64]*hostState{}}
+	p.rollupQuarters(time.Now())
+	return p
 }
 
 func (p *Poller) state(id int64) *hostState {
@@ -112,6 +116,7 @@ func (p *Poller) Run(ctx context.Context) {
 			for m := now.Truncate(time.Minute); rolled.Before(m); rolled = rolled.Add(time.Minute) {
 				p.rollup(rolled)
 			}
+			p.rollupQuarters(rolled)
 		}
 	}
 }
@@ -122,8 +127,7 @@ const (
 	quarterKeep = 31 * 24 * time.Hour
 )
 
-// rollup stores the minute starting at m as each host's average of its samples, and once a quarter hour is complete
-// averages its minutes too.
+// rollup stores the minute starting at m as each host's average of its samples.
 func (p *Poller) rollup(m time.Time) {
 	from, to := m.UnixMilli(), m.Add(time.Minute).UnixMilli()
 	var rows []store.MetricRow
@@ -152,13 +156,25 @@ func (p *Poller) rollup(m time.Time) {
 	if err := p.st.AddMetrics(60, rows); err != nil {
 		slog.Error("metrics: store", "err", err)
 	}
-	if end := m.Add(time.Minute); end.Truncate(15 * time.Minute).Equal(end) {
-		q := end.Add(-15 * time.Minute)
-		err := errors.Join(p.st.RollupMetrics(60, 900, q.UnixMilli()),
-			p.st.PruneMetrics(60, end.Add(-minuteKeep).UnixMilli()), p.st.PruneMetrics(900, end.Add(-quarterKeep).UnixMilli()))
-		if err != nil {
-			slog.Error("metrics: rollup", "err", err)
-		}
+}
+
+// On startup, recover all completed quarters from retained minutes before pruning them.
+func (p *Poller) rollupQuarters(now time.Time) {
+	end := now.Truncate(15 * time.Minute)
+	if !end.After(p.nextQuarter) {
+		return
+	}
+	oldest := end.Add(-quarterKeep)
+	if p.nextQuarter.Before(oldest) {
+		p.nextQuarter = oldest
+	}
+	if err := p.st.RollupMetrics(60, 900, p.nextQuarter.UnixMilli(), end.UnixMilli()); err != nil {
+		slog.Error("metrics: rollup", "err", err)
+		return
+	}
+	p.nextQuarter = end
+	if err := errors.Join(p.st.PruneMetrics(60, end.Add(-minuteKeep).UnixMilli()), p.st.PruneMetrics(900, oldest.UnixMilli())); err != nil {
+		slog.Error("metrics: prune", "err", err)
 	}
 }
 

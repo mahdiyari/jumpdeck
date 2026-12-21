@@ -31,12 +31,14 @@ func (s *Store) AddMetrics(res int, rows []MetricRow) error {
 	return tx.Commit()
 }
 
-// RollupMetrics averages the rows at resolution from within [t, t+to*1000) into one row at resolution to, per host.
-func (s *Store) RollupMetrics(from, to int, t int64) error {
-	_, err := s.db.Exec("INSERT OR REPLACE INTO metrics (host_id, res, "+metricCols+") "+
-		"SELECT host_id, ?, ?, avg(cpu), avg(iowait), avg(steal), CAST(avg(mem_used) AS INTEGER), max(mem_total), avg(load1), "+
-		"avg(rx), avg(tx), avg(disk_r), avg(disk_w) FROM metrics WHERE res = ? AND t >= ? AND t < ? GROUP BY host_id",
-		to, t, from, t, t+int64(to)*1000)
+// RollupMetrics fills missing buckets at resolution to from finer rows in the aligned range [start, end).
+// Never replace an existing average: some of its source rows may already have expired.
+func (s *Store) RollupMetrics(from, to int, start, end int64) error {
+	_, err := s.db.Exec("INSERT INTO metrics (host_id, res, "+metricCols+") "+
+		"SELECT host_id, ?, t - t % ? AS bucket, avg(cpu), avg(iowait), avg(steal), CAST(avg(mem_used) AS INTEGER), "+
+		"max(mem_total), avg(load1), avg(rx), avg(tx), avg(disk_r), avg(disk_w) FROM metrics "+
+		"WHERE res = ? AND t >= ? AND t < ? GROUP BY host_id, bucket ON CONFLICT (host_id, res, t) DO NOTHING",
+		to, int64(to)*1000, from, start, end)
 	return err
 }
 
