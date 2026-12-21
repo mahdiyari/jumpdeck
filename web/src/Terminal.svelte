@@ -816,7 +816,8 @@
     field.autocomplete = 'off' // xterm sets autocorrect/autocapitalize/spellcheck off itself
     field.addEventListener('focus', () => (typing = field.inputMode !== 'none'))
     field.addEventListener('blur', () => {
-      typing = false
+      // Removing a focused terminal fires this inside Svelte's own update, where a tracked write throws.
+      untrack(() => (typing = false))
       if (viewport.handheld) field.inputMode = 'none'
     })
     // The icon font downloads on the first icon drawn, which was cached with a fallback glyph: redraw once it's in.
