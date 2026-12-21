@@ -44,7 +44,8 @@ type Server struct {
 	metrics *metrics.Poller
 
 	mu          sync.Mutex
-	sessions    map[string]time.Time // auth token -> expiry
+	sessions    map[string]authSession
+	loginMu     sync.Mutex // don't issue sessions with old credentials after revocation
 	fails       map[string][]time.Time
 	totpPending []byte
 	totpLast    int64
@@ -58,13 +59,20 @@ type Server struct {
 func New(cfg Config, st *store.Store, v *vault.Vault, pool *sshpool.Pool, terms *term.Manager,
 	tunnels *tunnel.Supervisor, met *metrics.Poller) *Server {
 	return &Server{cfg: cfg, st: st, v: v, pool: pool, terms: terms, tunnels: tunnels, metrics: met,
-		sessions: map[string]time.Time{}, fails: map[string][]time.Time{}, ids: map[int64]*idNames{}}
+		sessions: map[string]authSession{}, fails: map[string][]time.Time{}, ids: map[int64]*idNames{}}
 }
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	open := func(p string, fn handlerFunc) { mux.Handle(p, s.h(fn)) }
-	authed := func(p string, fn handlerFunc) { mux.Handle(p, s.requireAuth(s.h(fn))) }
+	authed := func(p string, fn handlerFunc) {
+		open(p, func(w http.ResponseWriter, r *http.Request) error {
+			if s.requireAuth(w, r) == nil {
+				return nil
+			}
+			return fn(w, r)
+		})
+	}
 
 	open("GET /api/auth/state", s.authState)
 	open("POST /api/auth/setup", s.setup)
@@ -130,9 +138,11 @@ func (s *Server) Handler() http.Handler {
 	authed("GET /api/sessions", s.listSessions)
 	authed("POST /api/sessions", s.createSession)
 	authed("DELETE /api/sessions/{id}", s.deleteSession)
-	mux.Handle("GET /ws/sessions/{id}", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		s.terms.ServeWS(w, r, r.PathValue("id"))
-	})))
+	mux.HandleFunc("GET /ws/sessions/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if ctx := s.requireAuth(w, r); ctx != nil {
+			s.terms.ServeWS(w, r.WithContext(ctx), r.PathValue("id"))
+		}
+	})
 
 	authed("GET /api/tunnels", s.listTunnels)
 	authed("POST /api/tunnels", s.saveTunnel)

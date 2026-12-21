@@ -744,8 +744,13 @@
   async function logout() {
     if (!await discard(ws.panes.map((p) => p.key))) return
     if (transferState.active && !await askOk('Cancel active transfers?', 'Logging out cancels the transfers in this window.', 'Cancel transfers and log out', true)) return
+    try {
+      await api('POST', '/api/auth/logout')
+    } catch (e) {
+      toast(`Could not confirm logout: ${e instanceof Error ? e.message : String(e)}. Try again.`)
+      return
+    }
     clearTransfers()
-    await api('POST', '/api/auth/logout').catch(() => {})
     ui.view = 'login'
   }
 </script>

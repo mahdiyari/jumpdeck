@@ -173,6 +173,8 @@ func (s *Server) restore(w http.ResponseWriter, r *http.Request) error {
 	if n > maxDatabase {
 		return tooLarge
 	}
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
 	var keyMismatch bool
 	err = s.st.Restore(r.Context(), path, func(u store.User) error {
 		dek, err := vault.Unwrap(string(password), u.KDFSalt, u.WrappedDEK)
@@ -196,9 +198,7 @@ func (s *Server) restore(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	s.mu.Lock()
-	clear(s.sessions)
-	s.mu.Unlock()
+	s.revokeOthers("")
 	writeJSON(w, http.StatusOK, map[string]bool{"keyMismatch": keyMismatch})
 	close(s.cfg.Restart)
 	return nil

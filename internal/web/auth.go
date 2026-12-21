@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha1"
@@ -33,42 +34,63 @@ const (
 	globalFailIP = "*"
 )
 
-func (s *Server) authed(r *http.Request) bool {
-	c, err := r.Cookie(cookieName)
-	if err != nil {
-		return false
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	exp, ok := s.sessions[c.Value]
-	return ok && time.Now().Before(exp)
+type authSession struct {
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
-func (s *Server) requireAuth(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !s.authed(r) {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "not logged in"})
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
+func sessionToken(r *http.Request) string {
+	c, err := r.Cookie(cookieName)
+	if err != nil {
+		return ""
+	}
+	return c.Value
+}
+
+func (s *Server) session(r *http.Request) context.Context {
+	token := sessionToken(r)
+	s.mu.Lock()
+	login, ok := s.sessions[token]
+	s.mu.Unlock()
+	if !ok || login.ctx.Err() != nil {
+		return nil
+	}
+	return login.ctx
+}
+
+func (s *Server) requireAuth(w http.ResponseWriter, r *http.Request) context.Context {
+	ctx := s.session(r)
+	if ctx == nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "not logged in"})
+	}
+	return ctx
 }
 
 func (s *Server) startSession(w http.ResponseWriter, r *http.Request) {
 	b := make([]byte, 32)
 	rand.Read(b)
 	token := hex.EncodeToString(b)
-	now := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), sessionTTL)
 	s.mu.Lock()
-	for t, exp := range s.sessions {
-		if now.After(exp) {
-			delete(s.sessions, t)
-		}
-	}
-	s.sessions[token] = now.Add(sessionTTL)
+	s.sessions[token] = authSession{ctx, cancel}
 	s.mu.Unlock()
+	context.AfterFunc(ctx, func() {
+		s.mu.Lock()
+		delete(s.sessions, token)
+		s.mu.Unlock()
+	})
 	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: token, Path: "/", HttpOnly: true,
 		SameSite: http.SameSiteStrictMode, Secure: s.isHTTPS(r), MaxAge: int(sessionTTL.Seconds())})
+}
+
+func (s *Server) revokeOthers(keep string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for token, login := range s.sessions {
+		if token != keep {
+			login.cancel()
+		}
+	}
 }
 
 func (s *Server) fromTrustedProxy(r *http.Request) bool {
@@ -142,7 +164,7 @@ func (s *Server) authState(w http.ResponseWriter, r *http.Request) error {
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return err
 	}
-	writeJSON(w, 200, map[string]bool{"setup": err == nil, "authed": err == nil && s.authed(r),
+	writeJSON(w, 200, map[string]bool{"setup": err == nil, "authed": err == nil && s.session(r) != nil,
 		"totp": u.TOTPSecretEnc != nil})
 	return nil
 }
@@ -160,6 +182,8 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) error {
 	if len(b.Password) < minPassword {
 		return errf(400, "password must be at least %d characters", minPassword)
 	}
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
 	if _, err := s.st.User(); err == nil {
 		return errf(409, "already set up")
 	}
@@ -177,6 +201,8 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
 	if err := readJSON(r, &b); err != nil {
 		return err
 	}
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
 	ip := s.clientIP(r)
 	if s.limited(ip) {
 		return errf(http.StatusTooManyRequests, "too many attempts")
@@ -212,11 +238,12 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) error {
-	if c, err := r.Cookie(cookieName); err == nil {
-		s.mu.Lock()
-		delete(s.sessions, c.Value)
-		s.mu.Unlock()
+	token := sessionToken(r)
+	s.mu.Lock()
+	if login, ok := s.sessions[token]; ok {
+		login.cancel()
 	}
+	s.mu.Unlock()
 	http.SetCookie(w, &http.Cookie{Name: cookieName, Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
 	return ok(w)
 }
@@ -251,9 +278,12 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	wr := vault.Rewrap(b.New, dek)
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
 	if err := s.st.SetPassword(wr.Salt, wr.WrappedDEK); err != nil {
 		return err
 	}
+	s.revokeOthers(sessionToken(r))
 	return ok(w)
 }
 

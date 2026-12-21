@@ -671,6 +671,8 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 	defer c.CloseNow()
+	// The login can end while this socket is still waiting for a shared SSH handshake.
+	defer context.AfterFunc(r.Context(), func() { c.CloseNow() })()
 	s := m.get(id)
 	if s == nil {
 		c.Close(closeNotFound, "session not found")
@@ -690,6 +692,10 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	s.connect.Lock()
+	if ctx.Err() != nil {
+		s.connect.Unlock()
+		return
+	}
 	a, l := s.attach(query.Get("takeover") == "1", query.Get("view") == "1", query.Get("owner"), offset, cols, rows)
 	fresh := l == nil
 	if fresh {
@@ -734,7 +740,7 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 		defer cancel()
 		for {
 			typ, data, err := c.Read(ctx)
-			if err != nil {
+			if err != nil || ctx.Err() != nil {
 				return
 			}
 			if a.kicked.Load() || a.detached {
