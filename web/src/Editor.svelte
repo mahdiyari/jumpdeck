@@ -133,7 +133,11 @@
         return EditorState.create({
           doc,
           extensions: [
-            exts, lang.of(support), dark.of(EditorView.darkTheme.of(uiDark())), sep ? EditorState.lineSeparator.of(sep) : [],
+            exts, lang.of(support), dark.of(EditorView.darkTheme.of(uiDark())),
+            sep ? [
+              EditorState.lineSeparator.of(sep),
+              EditorView.clipboardInputFilter.of((text) => text.replace(/\r?\n/g, sep)),
+            ] : [],
             mode.of(access(!mobile)), wrapping.of(wrap ? EditorView.lineWrapping : []),
           ],
         })

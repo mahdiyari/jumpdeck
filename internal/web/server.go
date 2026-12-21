@@ -52,6 +52,7 @@ type Server struct {
 	ids         map[int64]*idNames // per host, see names
 	edits       sync.Map           // host and path currently being saved
 	downloads   sync.Map           // live browser downloads, keyed by one-use ticket
+	uploads     sync.Map           // in-flight chunks and recent upload receipts
 	backupMu    sync.Mutex         // only one snapshot or restore in memory at a time
 
 	hostMu   sync.Mutex // host changes and temporary host reservations

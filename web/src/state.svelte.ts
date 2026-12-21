@@ -473,13 +473,20 @@ async function upload(base: string, dir: string, items: UploadItem[], skip: bool
 async function pieces(base: string, path: string, file: File, skip: boolean, onprogress: (frac: number) => void, signal: AbortSignal): Promise<boolean> {
   // randomUUID is unavailable over plain HTTP on a LAN.
   const id = crypto.getRandomValues(new Uint8Array(16)).reduce((s, b) => s + b.toString(16).padStart(2, '0'), '')
-  const url = `${base}/chunk?path=${encodeURIComponent(path)}&id=${id}`
+  const url = `${base}/chunk?path=${encodeURIComponent(path)}&id=${id}${skip ? '&skip=1' : ''}`
   try {
     for (let off = 0; off < file.size; off += CHUNK) {
       const end = Math.min(off + CHUNK, file.size)
-      const q = `&offset=${off}${end === file.size ? '&final=1' : ''}${skip && !off ? '&skip=1' : ''}`
-      const r: { skipped?: boolean } = await retrying(() => send(url + q, file.slice(off, end), (f) => onprogress((off + f * (end - off)) / file.size), signal), signal)
-      if (r.skipped) return true
+      const final = end === file.size
+      const q = `&offset=${off}${final ? '&final=1' : ''}`
+      const piece = file.slice(off, end)
+      const skipped = await retrying(async () => {
+        const r = await send(url + q, piece, (f) => onprogress((off + f * piece.size) / file.size), signal)
+        if (skip && !off && r?.skipped === true) return true
+        if (final && r?.completed !== id) throw Object.assign(new Error('Upload completion not confirmed'), { transient: true })
+        return false
+      }, signal)
+      if (skipped) return true
     }
   } catch (e) {
     fetch(url, { method: 'DELETE' }).catch(() => {})

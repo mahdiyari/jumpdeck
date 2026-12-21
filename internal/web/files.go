@@ -7,8 +7,10 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -607,7 +609,7 @@ func writeFile(sc *sftp.Client, name string, r io.Reader, version string) error 
 	if err == nil && tmp != "" {
 		err = checkVersion(sc, name, version)
 	}
-	return finishWrite(sc, f, tmp, name, err)
+	return finishWrite(sc, f, tmp, name, false, err)
 }
 
 // errInPlace refuses to overwrite a big file in place: a cut-short or cancelled upload would destroy it.
@@ -667,14 +669,21 @@ func startWrite(sc *sftp.Client, name, id string) (f *sftp.File, tmp string, err
 }
 
 // finishWrite closes f and, unless err, puts a temp file in place; a failed one is removed.
-func finishWrite(sc *sftp.Client, f *sftp.File, tmp, name string, err error) error {
+func finishWrite(sc *sftp.Client, f *sftp.File, tmp, name string, skip bool, err error) error {
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
 	if tmp == "" {
 		return err
 	}
-	if err == nil {
+	if err == nil && skip {
+		// Keep existing also covers a file created while the chunks were in flight.
+		if err = sc.Rename(tmp, name); err != nil {
+			if _, statErr := sc.Lstat(name); statErr == nil {
+				err = errf(http.StatusConflict, "destination appeared during upload; kept the existing file")
+			}
+		}
+	} else if err == nil {
 		err = sc.PosixRename(tmp, name)
 	}
 	if err != nil {
@@ -685,6 +694,11 @@ func finishWrite(sc *sftp.Client, f *sftp.File, tmp, name string, err error) err
 
 // chunkMax bounds one piece of a big upload: requests stay under proxies' body limits (Cloudflare's is 100 MB).
 const chunkMax = 8 << 20
+
+type uploadReceipt struct {
+	offset int64
+	sum    []byte
+}
 
 // fsUploadChunk writes one piece of a big upload at ?offset=. ?id= (made by the browser) names the upload's temp file;
 // the first piece starts it like writeFile, but never in place (errInPlace). ?final=1 puts the file in place; DELETE
@@ -701,8 +715,11 @@ func (s *Server) fsUploadChunk(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if name, err = resolveTarget(sc, name); err != nil {
-		return err
+	skip := q.Get("skip") == "1"
+	if !skip {
+		if name, err = resolveTarget(sc, name); err != nil {
+			return err
+		}
 	}
 	id := q.Get("id")
 	if len(id) < 16 || len(id) > 64 || strings.Trim(id, "0123456789abcdef") != "" {
@@ -716,11 +733,38 @@ func (s *Server) fsUploadChunk(w http.ResponseWriter, r *http.Request) error {
 	if err != nil || offset < 0 {
 		return errf(400, "bad offset")
 	}
+	final := q.Get("final") == "1"
+	var body io.Reader = http.MaxBytesReader(w, r.Body, chunkMax)
+	var h hash.Hash
+	if final {
+		h = sha256.New()
+		body = io.TeeReader(body, h)
+	}
+	// A proxy timeout can overlap the original write. Only replay a confirmed rename,
+	// scoped to this host, root mode, target, upload ID and exact final piece.
+	key := struct{ route, name, id string }{r.URL.Path, name, id}
+	if saved, busy := s.uploads.LoadOrStore(key, nil); busy {
+		if saved == nil {
+			return errf(http.StatusServiceUnavailable, "upload still in progress")
+		}
+		receipt := saved.(uploadReceipt)
+		if final && offset == receipt.offset {
+			if _, err := io.Copy(io.Discard, body); err != nil {
+				return err
+			}
+			if bytes.Equal(h.Sum(nil), receipt.sum) {
+				writeJSON(w, 200, map[string]string{"completed": id})
+				return nil
+			}
+		}
+		return errf(http.StatusConflict, "upload already completed with different data")
+	}
+	defer s.uploads.CompareAndDelete(key, nil)
 	var f *sftp.File
 	tmp := ""
 	switch {
 	case offset == 0:
-		if q.Get("skip") == "1" {
+		if skip {
 			if _, err := sc.Lstat(name); err == nil {
 				writeJSON(w, 200, map[string]any{"skipped": true})
 				return nil
@@ -737,17 +781,23 @@ func (s *Server) fsUploadChunk(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	if _, err = f.Seek(offset, io.SeekStart); err == nil {
-		_, err = f.ReadFromWithConcurrency(http.MaxBytesReader(w, r.Body, chunkMax), 0)
+		_, err = f.ReadFromWithConcurrency(body, 0)
 	}
-	if err == nil && q.Get("final") == "1" {
-		err = finishWrite(sc, f, tmp, name, r.Context().Err())
+	if err == nil && final {
+		err = finishWrite(sc, f, tmp, name, skip, r.Context().Err())
 	} else if cerr := f.Close(); err == nil {
 		err = cerr // a failed piece keeps the temp file for its retry
 	}
 	if err != nil {
 		return fmt.Errorf("upload %s: %w", path.Base(name), err)
 	}
-	writeJSON(w, 200, map[string]any{})
+	if final {
+		s.uploads.Store(key, uploadReceipt{offset, h.Sum(nil)})
+		time.AfterFunc(2*time.Minute, func() { s.uploads.Delete(key) })
+		writeJSON(w, 200, map[string]string{"completed": id})
+	} else {
+		writeJSON(w, 200, map[string]any{})
+	}
 	return nil
 }
 
