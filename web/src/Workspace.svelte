@@ -12,7 +12,7 @@
   import { leaves, rects, resize, equalize, equalizeAll, neighbor, nudge, swap, presets, presetNames, type Divider, type Dir, type Rect } from './layout'
   import {
     ws, view, load, paneOf, spaceOf, paneLabel, paneName, spaceName, open, splitPane, closePane, closeSpace, breakOut, moveTo, dirty, swapPanes,
-    applyPreset, cyclePreset, canDrop, drop, dropOnTab, dropOnStrip, saveTemplate, openTemplate, pruneTemplates, discard, detachPane, reopen, focusPane, endSession, release, readWorkspace,
+    applyPreset, cyclePreset, canDrop, drop, dropOnTab, dropOnStrip, saveTemplate, openTemplate, pruneTemplates, discard, detachPane, reopen, focusPane, endSession, release, readWorkspace, flushWorkspace,
     type Pane, type Space, type Template, type DragItem, type Zone,
   } from './workspace.svelte'
   import Terminal from './Terminal.svelte'
@@ -58,6 +58,7 @@
   let hoverTimer: ReturnType<typeof setTimeout> | undefined
 
   let initialized = $state(false)
+  let loggingOut = $state(false)
   let loadError = $state('')
   let loading = false
 
@@ -389,7 +390,7 @@
 
   // Capture before xterm; workspace switching stays in bubble so readline can claim Alt+digits.
   function paneKeys(e: KeyboardEvent) {
-    if (!initialized || ui.view !== 'main' || (e.target instanceof Element && e.target.closest('dialog'))) return
+    if (!initialized || loggingOut || ui.view !== 'main' || (e.target instanceof Element && e.target.closest('dialog'))) return
     if (arranging) return arrangeKey(e)
     if (palette || e.isComposing) return
     const action = shortcut(e)
@@ -420,7 +421,7 @@
   })
 
   function onkeydown(e: KeyboardEvent) {
-    if (!initialized || ui.view !== 'main' || e.defaultPrevented || !ws.spaces.length || (e.target instanceof Element && e.target.closest('dialog'))) return
+    if (!initialized || loggingOut || ui.view !== 'main' || e.defaultPrevented || !ws.spaces.length || (e.target instanceof Element && e.target.closest('dialog'))) return
     const action = shortcut(e)
     const cur = ws.spaces.findIndex((s) => s.key === ws.active)
     const n = ws.spaces.length
@@ -759,11 +760,22 @@
   async function logout() {
     if (!await discard(ws.panes.map((p) => p.key))) return
     if (transferState.active && !await askOk('Cancel active transfers?', 'Logging out cancels the transfers in this window.', 'Cancel transfers and log out', true)) return
+    loggingOut = true
     try {
-      await api('POST', '/api/auth/logout')
+      try {
+        await flushWorkspace(AbortSignal.timeout(5000))
+      } catch {
+        const reason = $workspaceConflict
+          ? 'Workspaces changed elsewhere. Logging out will discard this window’s layout changes.'
+          : 'Could not confirm the workspace save. Recent layout changes may be lost.'
+        if (!await askOk('Log out without saving?', reason, 'Log out anyway', true)) return
+      }
+      await api('POST', '/api/auth/logout', undefined, undefined, AbortSignal.timeout(10000))
     } catch (e) {
       toast(`Could not confirm logout: ${e instanceof Error ? e.message : String(e)}. Try again.`)
       return
+    } finally {
+      loggingOut = false
     }
     clearTransfers()
     ui.view = 'login'
@@ -837,7 +849,7 @@
 {:else}
 <div class="layout">
   {#snippet hostBrowser()}
-  <aside class="sidebar" class:mobile-hosts={mobile}>
+  <aside class="sidebar" class:mobile-hosts={mobile} inert={loggingOut}>
     {#if !mobile}
       <div class="brand">
         Jumpdeck
@@ -954,7 +966,7 @@
       <button onclick={() => (modal = { kind: 'transfers' })}>Transfers{#if transferState.active}<span class="count">{transferState.active}</span>{/if}{#if transferState.failed}<span class="count error" title="Failed transfers">{transferState.failed} failed</span>{/if}</button>
       <button onclick={() => (modal = { kind: 'tunnels' })}>Tunnels</button>
       <button onclick={() => (modal = { kind: 'settings' })}>Settings</button>
-      <button onclick={logout}>Log out</button>
+      <button onclick={logout}>{loggingOut ? 'Logging out…' : 'Log out'}</button>
     </div>
   </aside>
   {/snippet}
@@ -964,7 +976,7 @@
     <Modal title="Hosts" full onclose={() => (sheet = null)}>{@render hostBrowser()}</Modal>
   {/if}
 
-  <main class="main">
+  <main class="main" inert={loggingOut}>
     {#if $workspaceConflict}<button class="warning" onclick={resolveConflict}>Workspace changed elsewhere · Resolve</button>{/if}
     {#if $workspaceSaveError}<p class="warning" role="alert">Workspace changes not saved: {$workspaceSaveError}. Retrying automatically.</p>{/if}
     {#if mobile}

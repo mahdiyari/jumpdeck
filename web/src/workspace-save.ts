@@ -66,10 +66,10 @@ export function workspaceSave(workspaces: () => typeof ws) {
     else workspaceSaveError.set('')
   }
 
-  async function save(keepalive = false) {
+  async function save(keepalive = false, signal?: AbortSignal) {
     const body = latest
     if (!version || ui.view !== 'main') return
-    // Only pagehide can overtake a pending save. Either arrival order must leave the latest snapshot on disk.
+    // A flush or pagehide can overtake a pending save. Either arrival order must leave the latest snapshot on disk.
     const write = uid()
     const query = new URLSearchParams({ version, write, after: writing || unconfirmed })
     for (const id of released.keys()) {
@@ -81,7 +81,7 @@ export function workspaceSave(workspaces: () => typeof ws) {
     if (!writing && !unconfirmed && body === saved && !query.has('release')) return
     writing = write
     try {
-      const result = await request('?' + query, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body, keepalive })
+      const result = await request('?' + query, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body, keepalive, signal })
       if (writing !== write) return
       version = result.version
       unconfirmed = ''
@@ -144,10 +144,10 @@ export function workspaceSave(workspaces: () => typeof ws) {
       migrating = !result.state.spaces
       return result.state
     },
-    async flush() {
+    async flush(signal?: AbortSignal) {
       clearTimeout(timer)
       latest = JSON.stringify(workspaces())
-      await save()
+      await save(false, signal)
       if (!version || latest !== saved || unconfirmed) throw new Error('Resolve workspace saving errors before backing up.')
     },
     ready(pruned: boolean) {
