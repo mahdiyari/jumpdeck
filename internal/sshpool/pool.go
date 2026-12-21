@@ -177,8 +177,19 @@ func (p *Pool) SFTP(ctx context.Context, hostID int64) (*sftp.Client, func(), er
 			release()
 			return nil, nil, err
 		}
+		go c.forget(&c.sftp, c.sftp)
 	}
 	return c.sftp, release, nil
+}
+
+// forget drops an SFTP client once its server exits, so the next request starts a new one.
+func (c *conn) forget(slot **sftp.Client, sc *sftp.Client) {
+	sc.Wait()
+	c.sftpMu.Lock()
+	if *slot == sc {
+		*slot = nil
+	}
+	c.sftpMu.Unlock()
 }
 
 // ErrSudoPassword: sudo on the host wants a password, and none or a wrong one was given.
@@ -208,14 +219,7 @@ func (p *Pool) SudoSFTP(ctx context.Context, hostID int64, password string) (*sf
 		c.sudo.Close()
 	}
 	c.sudo, c.sudoPass = sc, password
-	go func() {
-		sc.Wait()
-		c.sftpMu.Lock()
-		if c.sudo == sc {
-			c.sudo = nil
-		}
-		c.sftpMu.Unlock()
-	}()
+	go c.forget(&c.sudo, sc)
 	return sc, release, nil
 }
 

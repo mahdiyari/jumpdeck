@@ -2,10 +2,12 @@
 package web
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net"
@@ -161,7 +163,7 @@ func (s *Server) Handler() http.Handler {
 
 	open("/api/", func(http.ResponseWriter, *http.Request) error { return errf(404, "no such endpoint") })
 	mux.Handle("/", spa(s.cfg.SPA))
-	return securityHeaders(sameOrigin(mux))
+	return securityHeaders(sameOrigin(gzipped(mux)))
 }
 
 // --- plumbing ---
@@ -252,6 +254,24 @@ func streamSteps(w http.ResponseWriter, r *http.Request, fn func(ctx context.Con
 		enc.Encode(map[string]any{"step": step, "ms": time.Since(start).Milliseconds()})
 		http.NewResponseController(w).Flush()
 	})
+	// Proxies cut off a silent response (nginx after 60 s). JSON allows spaces before the next line.
+	go func() {
+		t := time.NewTicker(20 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-t.C:
+				mu.Lock()
+				if streaming && !finished {
+					io.WriteString(w, " ")
+					http.NewResponseController(w).Flush()
+				}
+				mu.Unlock()
+			case <-r.Context().Done(): // also once the handler returns
+				return
+			}
+		}
+	}()
 	res, err := fn(ctx)
 	mu.Lock()
 	defer mu.Unlock()
@@ -320,6 +340,59 @@ func sameOrigin(next http.Handler) http.Handler {
 			}
 		}
 		next.ServeHTTP(w, r)
+	})
+}
+
+var gzips = sync.Pool{New: func() any { return gzip.NewWriter(nil) }}
+
+// gzipWriter compresses JSON, scripts and styles; downloads, step streams and fonts pass through.
+type gzipWriter struct {
+	http.ResponseWriter
+	gz      *gzip.Writer
+	started bool
+}
+
+func (w *gzipWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *gzipWriter) WriteHeader(code int) {
+	h := w.Header()
+	switch mt, _, _ := strings.Cut(h.Get("Content-Type"), ";"); mt {
+	case "application/json", "text/javascript", "text/css", "text/html", "image/svg+xml":
+		if !w.started && code == http.StatusOK && h.Get("Content-Encoding") == "" {
+			h.Del("Content-Length")
+			h.Set("Content-Encoding", "gzip")
+			w.gz = gzips.Get().(*gzip.Writer)
+			w.gz.Reset(w.ResponseWriter)
+		}
+		h.Add("Vary", "Accept-Encoding")
+	}
+	w.started = true
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *gzipWriter) Write(p []byte) (int, error) {
+	if !w.started {
+		w.WriteHeader(http.StatusOK)
+	}
+	if w.gz != nil {
+		return w.gz.Write(p)
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func gzipped(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead || r.Header.Get("Range") != "" || r.Header.Get("Upgrade") != "" ||
+			!strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		gw := &gzipWriter{ResponseWriter: w}
+		next.ServeHTTP(gw, r)
+		if gw.gz != nil {
+			gw.gz.Close()
+			gzips.Put(gw.gz)
+		}
 	})
 }
 

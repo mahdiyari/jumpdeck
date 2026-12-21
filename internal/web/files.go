@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mahdiyari/jumpdeck/internal/progress"
 	"github.com/mahdiyari/jumpdeck/internal/sshpool"
@@ -109,6 +110,7 @@ type entry struct {
 	Mtime  int64  `json:"mtime"`
 	Owner  string `json:"owner"`
 	Group  string `json:"group"`
+	Bad    bool   `json:"bad,omitempty"` // not UTF-8: Name is escaped, and JSON can't carry the real one back
 }
 
 // idNames maps a host's user and group ids to names, from /etc/passwd and /etc/group, cached for a few minutes.
@@ -197,6 +199,10 @@ func (s *Server) fsList(w http.ResponseWriter, r *http.Request) error {
 	for i, fi := range fis {
 		out[i] = entry{Name: fi.Name(), Size: fi.Size(), Mode: fmt.Sprintf("%04o", unixMode(fi.Mode())),
 			Perm: fi.Mode().String(), IsDir: fi.IsDir(), Mtime: fi.ModTime().Unix()}
+		if !utf8.ValidString(fi.Name()) {
+			q := strconv.Quote(fi.Name())
+			out[i].Name, out[i].Bad = q[1:len(q)-1], true
+		}
 		if st, ok := fi.Sys().(*sftp.FileStat); ok {
 			out[i].Owner, out[i].Group = ids.name(ids.users, st.UID), ids.name(ids.groups, st.GID)
 		}
@@ -208,7 +214,7 @@ func (s *Server) fsList(w http.ResponseWriter, r *http.Request) error {
 		wg.Go(func() {
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			full := path.Join(p, e.Name)
+			full := path.Join(p, fi.Name())
 			e.Target, _ = sc.ReadLink(full)
 			if st, err := sc.Stat(full); err == nil {
 				e.IsDir = st.IsDir()
@@ -912,10 +918,10 @@ func (s *Server) fsDelete(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 	}
-	if err := s.remove(r.Context(), id, asRoot(r), sc, b.Paths); err != nil {
-		return err
-	}
-	return ok(w)
+	return streamSteps(w, r, func(ctx context.Context) (any, error) {
+		progress.Step(ctx, "Deleting")
+		return nil, s.remove(ctx, id, asRoot(r), sc, b.Paths)
+	})
 }
 
 // remove deletes absolute paths, recursively.
@@ -1061,16 +1067,11 @@ func (s *Server) fsPaste(w http.ResponseWriter, r *http.Request) error {
 
 func (s *Server) pasteItem(ctx context.Context, src, dst *sftp.Client, to int64, root bool, p, target string, same, move bool) error {
 	if same && move {
-		if err := dst.Rename(p, target); err != nil {
-			// SFTP can't rename across filesystems; mv can.
-			if merr := s.run(ctx, to, root, "mv -- "+term.ShellQuote(p)+" "+term.ShellQuote(target)); merr != nil {
-				return merr
-			}
-			if _, serr := dst.Lstat(p); serr == nil {
-				return err
-			}
+		// SFTP can't rename across filesystems and only says "failure": copy, then delete.
+		err := dst.Rename(p, target)
+		if err == nil || errors.Is(err, fs.ErrPermission) || errors.Is(err, fs.ErrNotExist) {
+			return err
 		}
-		return nil
 	}
 
 	// Stage the whole item, not just individual files. A cancelled tree can then be retried
@@ -1099,13 +1100,20 @@ func (s *Server) pasteItem(ctx context.Context, src, dst *sftp.Client, to int64,
 			if cerr != nil {
 				return cerr
 			}
-			return publish()
+			if err := publish(); err != nil || !move {
+				return err
+			}
+			// The copy is complete: finish even if the browser leaves now.
+			if err := s.remove(context.WithoutCancel(ctx), to, root, src, []string{p}); err != nil {
+				return fmt.Errorf("copied, but removing the original failed: %w", err)
+			}
+			return nil
 		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		// No shell on the host: the slow way.
-		if err := copyTree(ctx, src, dst, p, tmp, false, publish); err != nil {
+		if err := copyTree(ctx, src, dst, p, tmp, move, publish); err != nil {
 			return cmp.Or(cerr, err)
 		}
 		return nil

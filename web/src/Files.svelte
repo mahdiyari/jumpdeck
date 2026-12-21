@@ -17,7 +17,7 @@
   import Menu, { type MenuItem } from './Menu.svelte'
   import Modal from './Modal.svelte'
 
-  type Entry = { name: string; size: number; mode: string; perm: string; isDir: boolean; isLink: boolean; target?: string; mtime: number; owner: string; group: string }
+  type Entry = { name: string; size: number; mode: string; perm: string; isDir: boolean; isLink: boolean; target?: string; mtime: number; owner: string; group: string; bad?: boolean }
   type Task = { label: string; step?: string; frac?: number; item?: string; cancel?: () => void }
 
   let { pane = $bindable(), visible = true, onterminal }: { pane: Pane; visible?: boolean; onterminal: (cwd: string) => void } = $props()
@@ -70,7 +70,7 @@
     const key = (a: Entry, b: Entry) => (by === 'size' ? a.size - b.size : by === 'mtime' ? a.mtime - b.mtime : 0)
     return list.toSorted((a, b) => (a.isDir !== b.isDir ? (a.isDir ? -1 : 1) : (key(a, b) || collator.compare(a.name, b.name)) * dir))
   })
-  const chosen = $derived(shown.filter((e) => selected.has(e.name)))
+  const chosen = $derived(shown.filter((e) => selected.has(e.name) && !e.bad))
   const hiddenCount = $derived(entries.length - shown.length)
   const cut = $derived(clip.move && clip.hostId === pane.hostId && clip.root === !!pane.sudo ? new Set(clip.paths) : new Set<string>())
 
@@ -137,7 +137,11 @@
   })
 
   // The entries an action works on: the clicked row with the rest of the selection when it is part of it.
-  const targets = (e?: Entry) => (e && !selected.has(e.name) ? [e] : chosen.length ? chosen : e ? [e] : [])
+  const targets = (e?: Entry) => (e && !selected.has(e.name) ? [e] : chosen.length ? chosen : e ? [e] : []).filter((x) => !x.bad)
+
+  // Only escaped names reach the browser for these, so no action could name the file.
+  const BAD = 'This name is not valid UTF-8. Rename it in a terminal first.'
+  const refused = (e: Entry) => !!e.bad && (toast(BAD), true)
 
   async function act(label: string, dirs: string[], fn: () => Promise<unknown>) {
     const t = { id: ++taskId, label }
@@ -160,6 +164,7 @@
   }
 
   function open(e: Entry) {
+    if (refused(e)) return
     if (e.isDir) load(abs(e.name))
     else editFile(pane.key, abs(e.name))
   }
@@ -192,6 +197,7 @@
   }
 
   async function rename(e: Entry) {
+    if (refused(e)) return
     const url = `${base}/rename`
     const dir = path
     const from = abs(e.name)
@@ -258,7 +264,7 @@
   function rowDown(e: Entry, ev: PointerEvent) {
     cancelHold()
     held = false
-    if (ev.button !== 0 || ev.shiftKey || ev.ctrlKey || ev.metaKey) return
+    if (e.bad || ev.button !== 0 || ev.shiftKey || ev.ctrlKey || ev.metaKey) return
     if (ev.pointerType === 'touch') {
       if (!viewport.mobile || !ev.isPrimary) return
       const row = ev.currentTarget as HTMLElement
@@ -376,6 +382,7 @@
   }
 
   function rowMenu(e: Entry, x: number, y: number) {
+    if (refused(e)) return
     if (!selecting && !selected.has(e.name)) pick(e.name)
     cursor = e.name
     const list = targets(e)
@@ -633,13 +640,15 @@
         onpointercancel={cancelHold}
       >
         {#each shown as e (e.name)}
+          {@const target = e.isDir && !e.bad}
           <tr
             id={rowId(e.name)}
             aria-selected={selected.has(e.name)}
+            class:bad={e.bad}
             class:cursor={cursor === e.name}
             class:cut={cut.has(abs(e.name))}
-            class:drop={dropRow === e.name || (dnd.on && e.isDir && dnd.target === dropKey(abs(e.name)))}
-            data-drop={e.isDir ? dropKey(abs(e.name)) : undefined}
+            class:drop={dropRow === e.name || (dnd.on && target && dnd.target === dropKey(abs(e.name)))}
+            data-drop={target ? dropKey(abs(e.name)) : undefined}
             onpointerdown={(ev) => rowDown(e, ev)}
             onclick={(ev) => click(e, ev)}
             ondblclick={() => !selecting && viewport.input !== 'touch' && open(e)}
@@ -648,11 +657,11 @@
               ev.stopPropagation()
               if (!viewport.mobile || viewport.input !== 'touch') rowMenu(e, ev.clientX, ev.clientY)
             }}
-            ondragover={e.isDir ? (ev) => hasFiles(ev) && (ev.preventDefault(), (dragging = true), (dropRow = e.name)) : undefined}
-            ondragleave={e.isDir ? () => dropRow === e.name && (dropRow = '') : undefined}
-            ondrop={e.isDir ? (ev) => drop(ev, abs(e.name)) : undefined}
+            ondragover={target ? (ev) => hasFiles(ev) && (ev.preventDefault(), (dragging = true), (dropRow = e.name)) : undefined}
+            ondragleave={target ? () => dropRow === e.name && (dropRow = '') : undefined}
+            ondrop={target ? (ev) => drop(ev, abs(e.name)) : undefined}
           >
-            <td class="name" class:dir={e.isDir} title={e.isLink ? `${e.name} → ${e.target ?? '?'}` : e.name}>
+            <td class="name" class:dir={e.isDir} title={e.bad ? BAD : e.isLink ? `${e.name} → ${e.target ?? '?'}` : e.name}>
               {#if viewport.mobile}
                 <div>
                   {#if selecting}<span class="mark">{#if selected.has(e.name)}<Icon name="check" size={16} />{/if}</span>{/if}
@@ -797,7 +806,7 @@
   tr[aria-selected='true'] { background: color-mix(in srgb, var(--accent) 18%, transparent); }
   tr[aria-selected='true']:hover { background: color-mix(in srgb, var(--accent) 24%, transparent); }
   table[role='grid']:focus-visible tr.cursor { outline: 1px solid var(--accent); outline-offset: -1px; }
-  tr.cut { opacity: 0.5; }
+  tr.cut, tr.bad { opacity: 0.5; }
   tr.drop { outline: 2px solid var(--accent); outline-offset: -2px; }
   .crumbs .drop-on { outline: 2px solid var(--accent); border-radius: 3px; }
   .drag-ghost {
