@@ -41,8 +41,7 @@ export type DragItem =
   | { kind: 'session'; id: string; hostId: number }
 export type Zone = Dir | 'center'
 
-// quick: hosts opened with Quick connect, kept out of the host list and forgotten once unused (forgetUnused).
-export const ws = $state({ panes: [] as Pane[], spaces: [] as Space[], active: '', templates: [] as Template[], quick: [] as number[] })
+export const ws = $state({ panes: [] as Pane[], spaces: [] as Space[], active: '', templates: [] as Template[] })
 
 // Width / height of the pane area, for splitting along a pane's longer side. Kept current by Workspace.svelte.
 export const view = { aspect: 1.6 }
@@ -182,30 +181,6 @@ export function detachPane(key: string) {
   release(p.hostId)
 }
 
-// Quick-connect hosts left without panes in this window, forgotten once their sessions are gone too. Only this
-// window's own closes count: another window's workspaces can be stale (no live sync) and miss the host's panes.
-const unused = new Set<number>()
-export const release = (hostId: number) => ws.quick.includes(hostId) && unused.add(hostId)
-
-export async function forgetUnused() {
-  for (const id of unused) {
-    if (!ws.quick.includes(id) || ws.panes.some((p) => p.hostId === id)) {
-      unused.delete(id)
-      continue
-    }
-    if (ui.sessions.some((s) => s.hostId === id)) continue
-    unused.delete(id)
-    try {
-      await api('DELETE', `/api/hosts/${id}`)
-      ui.hosts = ui.hosts.filter((h) => h.id !== id)
-      ws.quick = ws.quick.filter((x) => x !== id)
-      pruneTemplates()
-    } catch (e) {
-      fail(e)
-    }
-  }
-}
-
 export function reopen() {
   while (recent.length) {
     const id = recent.pop()
@@ -248,7 +223,6 @@ async function closePanes(keys: string[]) {
     }
   }
   for (const key of keys) detachPane(key)
-  forgetUnused()
 }
 
 export const closePane = (key: string) => closePanes([key])
@@ -452,11 +426,16 @@ function shared() {
   })
   const active = spaces.some((s) => s.key === saved.active) ? saved.active : spaces[0]?.key ?? ''
   const panes = ws.panes.map((p) => p.type === 'files' || p.type === 'stats' ? { ...p, ...saved.panes.get(p.key) } : p)
-  return { panes, spaces, active, templates: ws.templates, quick: ws.quick }
+  return { panes, spaces, active, templates: ws.templates }
 }
 
 const persistence = workspaceSave(shared)
 export const flushWorkspace = persistence.flush
+export const readWorkspace = persistence.load
+
+export function release(id: number) {
+  if (ui.hosts.some((h) => h.id === id && h.temporary) && !ws.panes.some((p) => p.hostId === id)) persistence.release(id)
+}
 
 // Before workspaces, this browser kept {tabs, layout, focus, zoom} (or older {tabs, active, right}) in localStorage.
 function fromLocal() {
@@ -472,8 +451,7 @@ function fromLocal() {
 
 // Loads the saved workspaces, keeping only panes whose host and session still exist. Call after ui.hosts and
 // ui.sessions are fresh.
-export async function load() {
-  let st = await persistence.load()
+export function load(st: Partial<typeof ws>) {
   if (!st.spaces) st = fromLocal()
   const panes = (st.panes ?? []).filter(
     (p) => p.type === 'overview' || (ui.hosts.some((h) => h.id === p.hostId) && (p.type !== 'term' || ui.sessions.some((s) => s.id === p.sessionId))),
@@ -491,7 +469,6 @@ export async function load() {
   ws.panes = panes
   ws.spaces = spaces
   ws.templates = st.templates ?? []
-  ws.quick = (st.quick ?? []).filter((id) => ui.hosts.some((h) => h.id === id))
   ws.active = spaces.some((s) => s.key === st.active) ? st.active! : (spaces[0]?.key ?? '')
   desktop = viewport.handheld ? rememberDesktop() : undefined
   // A reload on a phone comes back to the phone's own place, not the desktop's.
@@ -506,6 +483,7 @@ export async function load() {
     }
     if (ws.spaces.some((s) => s.key === nav.active)) ws.active = nav.active!
   }
+  for (const p of st.panes ?? []) if (!keep.has(p.key)) release(p.hostId)
   persistence.ready(pruneTemplates())
 }
 

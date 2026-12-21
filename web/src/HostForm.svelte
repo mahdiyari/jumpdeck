@@ -3,7 +3,6 @@
   import Modal from './Modal.svelte'
   import CredentialForm from './CredentialForm.svelte'
   import { ui, api, askOk, fail, prefs, type Credential, type Host } from './state.svelte'
-  import { ws } from './workspace.svelte'
 
   // from prefills a new host (duplicate, quick connect); quick: a Quick connect host, named by its address.
   let { host, from, quick = false, title, onclose, onsaved }: {
@@ -49,6 +48,7 @@
     const { color, ...fields } = f
     return {
       ...fields,
+      temporary: quick || host?.temporary,
       name: quick ? `${f.username.trim()}@${f.hostname.trim()}${f.port !== 22 ? `:${f.port}` : ''}` : fields.name,
       credentialId: f.auth === 'credential' ? f.credentialId : null,
       tags: f.tags.split(',').map((s) => s.trim()).filter(Boolean),
@@ -104,7 +104,7 @@
 
 <Modal title={quick ? 'Quick connect' : title ?? (host ? `Edit ${host.name}` : 'Add host')} {onclose}>
   <form class="form" onsubmit={save} oninput={clearTest} onchange={clearTest} autocapitalize="off" autocorrect="off">
-    {#if quick}<p class="muted">Not added to your hosts. Forgotten when its last pane closes; Save keeps it.</p>
+    {#if quick}<p class="muted">Temporary until you save or star it. Kept while panes, sessions or saved items use it.</p>
     {:else}<label>Name <input bind:value={f.name} required /></label>{/if}
     <div class="row fields">
       <label class="grow">Hostname <input bind:value={f.hostname} inputmode="url" required spellcheck="false" autocomplete="off" /></label>
@@ -134,7 +134,7 @@
       Jump host
       <select bind:value={f.jumpHostId}>
         <option value={null}>None</option>
-        {#each ui.hosts.filter((h) => h.id !== host?.id && !ws.quick.includes(h.id)) as h (h.id)}<option value={h.id}>{h.name}</option>{/each}
+        {#each ui.hosts.filter((h) => h.id !== host?.id && !h.temporary) as h (h.id)}<option value={h.id}>{h.name}</option>{/each}
       </select>
     </label>
     {#if !quick}

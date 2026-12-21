@@ -346,6 +346,18 @@ func (m *Manager) List() []Info {
 	return out
 }
 
+// HasHost includes detached sessions and plain shells (which have no database row).
+func (m *Manager) HasHost(hostID int64) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, s := range m.sessions {
+		if s.HostID == hostID {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Manager) get(id string) *Session {
 	m.mu.Lock()
 	defer m.mu.Unlock()

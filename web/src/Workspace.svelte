@@ -12,7 +12,7 @@
   import { leaves, rects, resize, equalize, equalizeAll, neighbor, nudge, swap, presets, presetNames, type Divider, type Dir, type Rect } from './layout'
   import {
     ws, view, load, paneOf, spaceOf, paneLabel, paneName, spaceName, open, splitPane, closePane, closeSpace, breakOut, moveTo, dirty, swapPanes,
-    applyPreset, cyclePreset, canDrop, drop, dropOnTab, dropOnStrip, saveTemplate, openTemplate, pruneTemplates, discard, detachPane, reopen, focusPane, release, forgetUnused,
+    applyPreset, cyclePreset, canDrop, drop, dropOnTab, dropOnStrip, saveTemplate, openTemplate, pruneTemplates, discard, detachPane, reopen, focusPane, endSession, release, readWorkspace,
     type Pane, type Space, type Template, type DragItem, type Zone,
   } from './workspace.svelte'
   import Terminal from './Terminal.svelte'
@@ -66,6 +66,8 @@
     loading = true
     loadError = ''
     try {
+      // Never prune a newly saved layout against an older list of hosts.
+      const saved = initialized ? null : await readWorkspace()
       const [h, m, s] = await Promise.all([
         api<Host[]>('GET', '/api/hosts'),
         api<Record<string, HostMetrics>>('GET', '/api/metrics'),
@@ -73,12 +75,16 @@
       ])
       ui.hosts = h
       ui.metrics = m
+      const previous = ui.sessions
       ui.sessions = s
-      if (!initialized) {
-        await load()
+      if (saved) {
+        load(saved)
         initialized = true
+      } else if (h.some((x) => x.temporary)) {
+        // A detached plain shell may have expired since the last poll.
+        const active = new Set(s.map((x) => x.id))
+        for (const old of previous) if (!active.has(old.id)) release(old.hostId)
       }
-      forgetUnused()
       checkAlerts(h, m)
     } catch (e) {
       if (initialized) fail(e)
@@ -233,7 +239,7 @@
         const text = `${h.name} ${h.username}@${h.hostname}:${h.port} ${h.group} ${h.tags.join(' ')}`.toLowerCase()
         if (!query.every((t) => text.includes(t))) continue
       }
-      if (ws.quick.includes(h.id)) quick.push(h)
+      if (h.temporary) quick.push(h)
       else if (h.favorite) favorites.push(h)
       else {
         const group = m.get(h.group)
@@ -255,14 +261,11 @@
 
   const quickConnect = (text = '') => (modal = { kind: 'host', host: null, from: { ...address(text), metricsEnabled: false }, quick: true })
 
-  function hostSaved(h: Host, quick?: boolean) {
-    if (quick) {
-      ws.quick = [...ws.quick, h.id]
-      ui.hosts = [...ui.hosts, h] // open() needs it listed
+  function hostSaved(h: Host) {
+    ui.hosts = [...ui.hosts.filter((x) => x.id !== h.id), h]
+    if (h.temporary) {
       search = ''
       open('term', h.id)
-    } else {
-      ws.quick = ws.quick.filter((id) => id !== h.id) // saving a quick-connect host keeps it
     }
     refresh()
   }
@@ -274,7 +277,10 @@
     try {
       await api('PUT', `/api/hosts/${h.id}/favorite`, { favorite })
       const current = ui.hosts.find((x) => x.id === h.id)
-      if (current) current.favorite = favorite
+      if (current) {
+        current.favorite = favorite
+        if (favorite) current.temporary = false
+      }
     } catch (e) {
       fail(e)
     } finally {
@@ -433,7 +439,6 @@
   })
 
   function hostMenu(h: Host, x = 0, y = 0) {
-    const quick = ws.quick.includes(h.id)
     menu = { x, y, label: `${h.name} actions`, items: [
       { label: 'Terminal', icon: 'terminal', run: () => open('term', h.id) },
       { label: 'Files', icon: 'folder', run: () => open('files', h.id) },
@@ -441,7 +446,7 @@
       ...(focus ? [{ label: 'Add terminal to current workspace', run: () => focus && splitPane(focus, undefined, 'term', { hostId: h.id }) }] : []),
       '-',
       { label: h.favorite ? 'Remove from favorites' : 'Add to favorites', icon: 'star', disabled: starring.includes(h.id), run: () => favorite(h) },
-      { label: quick ? 'Save host…' : 'Edit host', icon: 'pencil', run: () => (modal = { kind: 'host', host: h }) },
+      { label: h.temporary ? 'Save host…' : 'Edit host', icon: 'pencil', run: () => (modal = { kind: 'host', host: h }) },
       { label: 'Duplicate…', icon: 'copy', run: () => (modal = { kind: 'host', host: null, from: { ...h, name: `${h.name} (copy)` } }) },
       '-',
       { label: 'Delete host…', icon: 'trash-2', danger: true, run: () => delHost(h) },
@@ -450,6 +455,7 @@
   async function deleteLayout(t: Template) {
     if (await askOk(`Delete layout "${t.name}"?`, 'Open workspaces will not be affected.', 'Delete', true)) {
       ws.templates = ws.templates.filter((x) => x !== t)
+      for (const p of Object.values(t.panes)) release(p.hostId)
     }
   }
 
@@ -713,20 +719,21 @@
   }
 
   async function delHost(h: Host) {
-    if (!await askOk(`Delete host "${h.name}"?`, 'Its sessions and tunnels are closed and its panes removed from saved layouts.', 'Delete', true)) return
+    const path = `/api/hosts/${h.id}?confirm=${h.temporary ? 'temporary' : 'saved'}`
+    if (!await askOk(`Delete host "${h.name}"?`, 'This ends its sessions and removes its tunnels, snippets, history and panes from saved layouts.', 'Delete', true)) return
     const keys = ws.panes.filter((p) => p.hostId === h.id).map((p) => p.key)
     if (!await discard(keys)) return
     try {
       try {
-        await api('DELETE', `/api/hosts/${h.id}`)
+        await api('DELETE', path)
       } catch (e) {
         // 502: the host can't be reached to end its sessions
         if (!(e instanceof ApiError && e.status === 502)) throw e
         if (!(await askOk(`Delete ${h.name} anyway?`, `${e.message}. They keep running on the host, out of Jumpdeck's sight.`, 'Delete', true))) return
-        await api('DELETE', `/api/hosts/${h.id}?force=1`)
+        await api('DELETE', `${path}&force=1`)
       }
-      for (const k of keys) detachPane(k)
       ui.hosts = ui.hosts.filter((x) => x.id !== h.id)
+      for (const k of keys) detachPane(k)
       pruneTemplates()
       await refresh()
     } catch (e) {
@@ -736,9 +743,13 @@
 
   async function killSession(s: Session) {
     if (!await askOk(`End session on ${hostName(s.hostId)}?`, 'This stops the shell and its jobs.', 'End session', true)) return
-    await api('DELETE', `/api/sessions/${s.id}`).catch(fail)
-    release(s.hostId)
-    refresh()
+    try {
+      await endSession(s.id)
+      release(s.hostId)
+      refresh()
+    } catch (e) {
+      fail(e)
+    }
   }
 
   async function logout() {
@@ -839,7 +850,7 @@
     </div>
     <nav class="hosts" aria-label="Hosts">
       {#each groups as [g, hs] (g)}
-        {#if g === undefined}<div class="group" title="Not in your hosts: forgotten when the last pane closes">Quick connect</div>
+        {#if g === undefined}<div class="group" title="Kept while panes, sessions or saved items use it">Quick connect</div>
         {:else if g === null}<div class="group">Favorites</div>
         {:else if g || groups[0][0] !== ''}<div class="group">{g || 'Ungrouped'}</div>{/if}
         {#each hs as h (h.id)}
@@ -874,7 +885,7 @@
                   onpointerdown={(e) => (e.stopPropagation(), dragStart(e, { kind: 'host', id: h.id, type }, `${title}: ${h.name}`))}><Icon name={ic} /></button
                 >
               {/each}
-              <button class="icon" title={ws.quick.includes(h.id) ? 'Save host' : 'Edit'} aria-label="{ws.quick.includes(h.id) ? 'Save' : 'Edit'} {h.name}" onclick={() => (modal = { kind: 'host', host: h })}><Icon name="pencil" /></button>
+              <button class="icon" title={h.temporary ? 'Save host' : 'Edit'} aria-label="{h.temporary ? 'Save' : 'Edit'} {h.name}" onclick={() => (modal = { kind: 'host', host: h })}><Icon name="pencil" /></button>
               <button class="icon danger" title="Delete" aria-label="Delete {h.name}" onclick={() => delHost(h)}><Icon name="trash-2" /></button>
             </span>
             {/if}
@@ -1226,8 +1237,8 @@
 
 {#if modal?.kind === 'host'}
   {@const { host, from, quick } = modal}
-  <HostForm {host} {from} {quick} title={host && ws.quick.includes(host.id) ? `Save ${host.name}` : undefined}
-    onclose={() => (modal = null)} onsaved={(h) => hostSaved(h, quick)} />
+  <HostForm {host} {from} {quick} title={host?.temporary ? `Save ${host.name}` : undefined}
+    onclose={() => (modal = null)} onsaved={hostSaved} />
 {:else if modal?.kind === 'import'}
   <ImportHosts onclose={() => (modal = null)} onsaved={refresh} />
 {:else if modal?.kind === 'transfers'}

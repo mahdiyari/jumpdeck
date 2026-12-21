@@ -13,6 +13,7 @@ export type Host = {
   tags: string[]
   sort: number
   favorite: boolean
+  temporary: boolean
   metricsEnabled: boolean
   persist: 'agent' | 'tmux' | 'off'
   state: 'disconnected' | 'connecting' | 'connected'

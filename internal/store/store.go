@@ -206,17 +206,18 @@ type Host struct {
 	Tags           []string `json:"tags"`
 	Sort           int      `json:"sort"`
 	Favorite       bool     `json:"favorite"`
+	Temporary      bool     `json:"temporary"`
 	MetricsEnabled bool     `json:"metricsEnabled"`
 	Persist        string   `json:"persist"` // terminal sessions: agent | tmux | off
 }
 
-const hostCols = "id, name, hostname, port, username, auth, credential_id, jump_host_id, group_name, tags, sort, metrics_enabled, persist, favorite"
+const hostCols = "id, name, hostname, port, username, auth, credential_id, jump_host_id, group_name, tags, sort, metrics_enabled, persist, favorite, temporary"
 
 func scanHost(sc interface{ Scan(...any) error }) (Host, error) {
 	var h Host
 	var tags string
 	err := sc.Scan(&h.ID, &h.Name, &h.Hostname, &h.Port, &h.Username, &h.Auth, &h.CredentialID,
-		&h.JumpHostID, &h.Group, &tags, &h.Sort, &h.MetricsEnabled, &h.Persist, &h.Favorite)
+		&h.JumpHostID, &h.Group, &tags, &h.Sort, &h.MetricsEnabled, &h.Persist, &h.Favorite, &h.Temporary)
 	if err == nil {
 		err = json.Unmarshal([]byte(tags), &h.Tags)
 	}
@@ -247,7 +248,7 @@ func (s *Store) Host(id int64) (Host, error) {
 
 // SetFavorite is independent of connection settings, even when another window has the host form open.
 func (s *Store) SetFavorite(id int64, favorite bool) error {
-	return affected(s.db.Exec("UPDATE hosts SET favorite = ? WHERE id = ?", favorite, id))
+	return affected(s.db.Exec("UPDATE hosts SET favorite = ?, temporary = temporary AND NOT ? WHERE id = ?", favorite, favorite, id))
 }
 
 func (s *Store) SaveHost(h *Host) error {
@@ -259,8 +260,8 @@ func (s *Store) SaveHost(h *Host) error {
 		h.Group, string(tags), h.Sort, h.MetricsEnabled, h.Persist}
 	if h.ID == 0 {
 		res, err := s.db.Exec(`INSERT INTO hosts (id, name, hostname, port, username, auth, credential_id,
-			jump_host_id, group_name, tags, sort, metrics_enabled, persist)
-			VALUES ((SELECT last_id + 1 FROM host_sequence), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, args...)
+			jump_host_id, group_name, tags, sort, metrics_enabled, persist, temporary)
+			VALUES ((SELECT last_id + 1 FROM host_sequence), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, append(args, h.Temporary)...)
 		if err != nil {
 			return err
 		}
@@ -268,7 +269,8 @@ func (s *Store) SaveHost(h *Host) error {
 		h.ID, err = res.LastInsertId()
 		return err
 	}
-	return notFound(s.db.QueryRow(`UPDATE hosts SET name = ?, hostname = ?, port = ?, username = ?, auth = ?,
+	h.Temporary = false // Saving can promote a Quick Connect host, never demote a saved host.
+	return notFound(s.db.QueryRow(`UPDATE hosts SET temporary = 0, name = ?, hostname = ?, port = ?, username = ?, auth = ?,
 		credential_id = ?, jump_host_id = ?, group_name = ?, tags = ?, sort = ?, metrics_enabled = ?, persist = ?
 		WHERE id = ? RETURNING favorite`, append(args, h.ID)...).Scan(&h.Favorite))
 }
@@ -314,6 +316,23 @@ func (s *Store) JumpUsers(id int64) ([]string, error) {
 
 func (s *Store) DeleteHost(id int64) error {
 	return affected(s.db.Exec("DELETE FROM hosts WHERE id = ?", id))
+}
+
+// ForgetTemporary never cascades into saved work. Check references in the same
+// statement as the delete, including panes and saved layouts in the latest workspace.
+func (s *Store) ForgetTemporary(id int64) (bool, error) {
+	res, err := s.db.Exec(`DELETE FROM hosts WHERE id = ? AND temporary
+		AND NOT EXISTS (SELECT 1 FROM hosts h WHERE h.jump_host_id = hosts.id)
+		AND NOT EXISTS (SELECT 1 FROM term_sessions WHERE host_id = hosts.id)
+		AND NOT EXISTS (SELECT 1 FROM tunnels WHERE host_id = hosts.id)
+		AND NOT EXISTS (SELECT 1 FROM snippets WHERE host_id = hosts.id)
+		AND NOT EXISTS (SELECT 1 FROM command_history WHERE host_id = hosts.id)
+		AND NOT EXISTS (SELECT 1 FROM ui_state, json_tree(data) j WHERE j.key = 'hostId' AND j.atom = hosts.id)`, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n != 0, err
 }
 
 // --- known hosts ---
@@ -458,7 +477,7 @@ func (s *Store) AddTermSession(t TermSession) error {
 	return err
 }
 
-// --- UI state: the browser's workspaces and saved layouts, JSON the server doesn't interpret ---
+// --- UI state: the browser's workspaces and saved layouts ---
 
 func (s *Store) UIState() (string, int64, error) {
 	var data string
@@ -471,7 +490,7 @@ func (s *Store) UIState() (string, int64, error) {
 // the one write this window had in flight, but never a write by another window.
 func (s *Store) SetUIState(data string, version int64, writeID, after string) (int64, error) {
 	var next int64
-	err := s.db.QueryRow(`UPDATE ui_state SET data = ?, write_id = ?, version = version + 1
+	err := s.db.QueryRow(`UPDATE ui_state SET data = json_remove(?, '$.quick'), write_id = ?, version = version + 1
 		WHERE id = 1 AND (version = ? OR (version = ? + 1 AND write_id <> '' AND write_id = ?))
 		RETURNING version`, data, writeID, version, version, after).Scan(&next)
 	if errors.Is(err, sql.ErrNoRows) {

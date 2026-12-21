@@ -48,27 +48,33 @@ export async function resolveConflict() {
 
 export function workspaceSave(workspaces: () => typeof ws) {
   let version = '' // empty while loading or paused
+  let loadedVersion = '' // pagehide must not write until hosts, sessions and panes are loaded
   let saved = '' // last acknowledged snapshot
   let latest = ''
   let writing = ''
   let unconfirmed = '' // a lost response may have reached the server
   let timer: number | undefined
   let migrating = false
+  const released = new Map<number, string>() // host → write carrying its latest release
 
   function changed(body: string) {
     clearTimeout(timer)
     latest = body
     if (!version || writing) return
-    if (body !== saved || unconfirmed) timer = window.setTimeout(save, 500)
+    if (body !== saved || unconfirmed || released.size) timer = window.setTimeout(save, 500)
     else workspaceSaveError.set('')
   }
 
   async function save(keepalive = false) {
     const body = latest
-    if (!version || ui.view !== 'main' || (!writing && !unconfirmed && body === saved)) return
+    if (!version || ui.view !== 'main' || (!writing && !unconfirmed && body === saved && !released.size)) return
     // Only pagehide can overtake a pending save. Either arrival order must leave the latest snapshot on disk.
     const write = uid()
     const query = new URLSearchParams({ version, write, after: writing || unconfirmed })
+    for (const id of released.keys()) {
+      released.set(id, write)
+      query.append('release', String(id))
+    }
     writing = write
     try {
       const result = await request('?' + query, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body, keepalive })
@@ -77,6 +83,9 @@ export function workspaceSave(workspaces: () => typeof ws) {
       unconfirmed = ''
       workspaceSaveError.set('')
       saved = body
+      for (const [id, owner] of released) if (owner === write) released.delete(id)
+      const forgotten = result.res.headers.get('X-Forgotten')?.split(',').map(Number)
+      if (forgotten) ui.hosts = ui.hosts.filter((h) => !forgotten.includes(h.id))
       if (migrating) {
         localStorage.removeItem('jd.tabs')
         migrating = false
@@ -101,7 +110,7 @@ export function workspaceSave(workspaces: () => typeof ws) {
     } finally {
       if (writing === write) {
         writing = ''
-        if (latest !== body) changed(latest)
+        if (latest !== body || (released.size && !unconfirmed)) changed(latest)
       }
     }
   }
@@ -113,13 +122,18 @@ export function workspaceSave(workspaces: () => typeof ws) {
   })
 
   return {
+    release(id: number) {
+      released.set(id, '')
+      changed(latest)
+    },
     async load() {
       clearTimeout(timer)
+      released.clear()
       version = writing = unconfirmed = ''
       workspaceConflict.set(null)
       workspaceSaveError.set('')
       const result = await readState()
-      version = result.version
+      loadedVersion = result.version
       migrating = !result.state.spaces
       return result.state
     },
@@ -130,6 +144,7 @@ export function workspaceSave(workspaces: () => typeof ws) {
       if (!version || latest !== saved || unconfirmed) throw new Error('Resolve workspace saving errors before backing up.')
     },
     ready(pruned: boolean) {
+      version = loadedVersion
       const state = workspaces()
       const body = JSON.stringify(state)
       saved = pruned || (migrating && state.spaces.length) ? '' : body

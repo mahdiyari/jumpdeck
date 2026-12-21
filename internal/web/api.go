@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -171,7 +172,10 @@ func (s *Server) favoriteHost(w http.ResponseWriter, r *http.Request) error {
 	if b.Favorite == nil {
 		return errf(400, "favorite required")
 	}
-	if err := s.st.SetFavorite(id, *b.Favorite); err != nil {
+	s.hostMu.Lock()
+	err = s.st.SetFavorite(id, *b.Favorite)
+	s.hostMu.Unlock()
+	if err != nil {
 		return err
 	}
 	return ok(w)
@@ -269,6 +273,9 @@ func (s *Server) storeHost(h *store.Host) ([]int64, error) {
 		if old, err = s.st.Host(h.ID); err != nil {
 			return nil, err
 		}
+		if h.Temporary && !old.Temporary {
+			return nil, errf(http.StatusConflict, "host already saved elsewhere; reload before editing")
+		}
 	}
 	if _, err := s.hostRoute(h); err != nil {
 		return nil, err
@@ -303,6 +310,18 @@ func (s *Server) deleteHost(w http.ResponseWriter, r *http.Request) error {
 	// would silently turn into a direct connection on deletion (ON DELETE SET NULL).
 	s.hostMu.Lock()
 	defer s.hostMu.Unlock()
+	// Pre-upgrade windows also sent an unqualified DELETE for automatic cleanup.
+	h, err := s.st.Host(id)
+	if err != nil {
+		return err
+	}
+	confirm := "saved"
+	if h.Temporary {
+		confirm = "temporary"
+	}
+	if r.URL.Query().Get("confirm") != confirm {
+		return errf(http.StatusConflict, "reload and confirm host deletion")
+	}
 	users, err := s.st.JumpUsers(id)
 	if err != nil {
 		return err
@@ -395,6 +414,11 @@ func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
+type sessionStarts struct {
+	count   int
+	release bool
+}
+
 func (s *Server) createSession(w http.ResponseWriter, r *http.Request) error {
 	var b struct {
 		HostID     int64 `json:"hostId"`
@@ -404,11 +428,32 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) error {
 	if err := readJSON(r, &b); err != nil {
 		return err
 	}
+	// Reserve the host before dialing, without holding hostMu through SSH setup.
+	s.hostMu.Lock()
 	h, err := s.st.Host(b.HostID)
+	if err == nil && h.Temporary {
+		starts := s.starting[h.ID]
+		if starts == nil {
+			starts = &sessionStarts{}
+			s.starting[h.ID] = starts
+		}
+		starts.count++
+		defer func() {
+			s.hostMu.Lock()
+			defer s.hostMu.Unlock()
+			starts.count--
+			if starts.count == 0 {
+				delete(s.starting, h.ID)
+				if starts.release {
+					s.forgetTemporary(h.ID)
+				}
+			}
+		}()
+	}
+	s.hostMu.Unlock()
 	if err != nil {
 		return err
 	}
-	// Connecting and setting up a host can take a while.
 	return streamSteps(w, r, func(ctx context.Context) (any, error) {
 		info, err := s.terms.Create(ctx, h.ID, h.Name, h.Persist, b.Cols, b.Rows, b.Cwd)
 		return info, upstream(err)
@@ -569,8 +614,39 @@ func (s *Server) putState(w http.ResponseWriter, r *http.Request) error {
 	if next == 0 {
 		return errf(http.StatusConflict, "workspaces changed elsewhere")
 	}
+	// Only an accepted workspace write can release hosts. A window's list of
+	// sessions is never authoritative, even after a successful save.
+	for _, raw := range q["release"] {
+		id, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			continue
+		}
+		s.hostMu.Lock()
+		if s.forgetTemporary(id) {
+			w.Header().Add("X-Forgotten", raw)
+		}
+		s.hostMu.Unlock()
+	}
 	w.Header().Set("X-Version", strconv.FormatInt(next, 10))
 	return ok(w)
+}
+
+// Called with hostMu held. Retry after the last pending start in case it fails.
+func (s *Server) forgetTemporary(id int64) bool {
+	if starts := s.starting[id]; starts != nil {
+		starts.release = true
+		return false
+	}
+	if s.terms.HasHost(id) {
+		return false
+	}
+	deleted, err := s.st.ForgetTemporary(id)
+	if err != nil {
+		slog.Error("forget temporary host", "id", id, "err", err)
+	} else if deleted {
+		s.pool.Close(id)
+	}
+	return deleted
 }
 
 // --- metrics ---

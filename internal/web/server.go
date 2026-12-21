@@ -52,14 +52,16 @@ type Server struct {
 	ids         map[int64]*idNames // per host, see names
 	edits       sync.Map           // host and path currently being saved
 	downloads   sync.Map           // live browser downloads, keyed by one-use ticket
-	hostMu      sync.Mutex         // serialize jump-chain validation and host saves
 	backupMu    sync.Mutex         // only one snapshot or restore in memory at a time
+
+	hostMu   sync.Mutex // host changes and temporary host reservations
+	starting map[int64]*sessionStarts
 }
 
 func New(cfg Config, st *store.Store, v *vault.Vault, pool *sshpool.Pool, terms *term.Manager,
 	tunnels *tunnel.Supervisor, met *metrics.Poller) *Server {
 	return &Server{cfg: cfg, st: st, v: v, pool: pool, terms: terms, tunnels: tunnels, metrics: met,
-		sessions: map[string]authSession{}, fails: map[string][]time.Time{}, ids: map[int64]*idNames{}}
+		sessions: map[string]authSession{}, fails: map[string][]time.Time{}, ids: map[int64]*idNames{}, starting: map[int64]*sessionStarts{}}
 }
 
 func (s *Server) Handler() http.Handler {
