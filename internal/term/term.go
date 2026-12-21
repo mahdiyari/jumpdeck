@@ -125,6 +125,7 @@ type attachment struct {
 	rows   int
 
 	replay    []byte
+	widths    [][2]int
 	alt       bool
 	truncated bool
 	detached  bool  // shell exited before this attachment
@@ -290,7 +291,7 @@ func (s *Session) publish(l *live, data []byte) bool {
 		s.mu.Unlock()
 		return true
 	}
-	s.ring.Write(data)
+	s.ring.Write(data, s.cols)
 	if s.offset >= 0 {
 		s.offset += int64(len(data))
 	}
@@ -508,10 +509,11 @@ func (s *Session) snapshot(a *attachment, offset int64) {
 	if offset >= 0 && offset >= s.rawFrom && offset <= s.offset {
 		if out, ok := s.ring.Since(s.ring.Offset() - (s.offset - offset)); ok {
 			a.replay, a.resumed, a.truncated = out, true, false
+			a.widths = s.ring.RecentWidths(len(out))
 			return
 		}
 	}
-	a.replay, a.alt, a.truncated = s.ring.Replay()
+	a.replay, a.widths, a.alt, a.truncated = s.ring.Replay()
 	a.truncated = a.truncated || s.truncated
 	a.resumed = false
 }
@@ -524,7 +526,12 @@ func (s *Session) startStream(l *live, a *attachment, offset, tail int64) {
 		s.ring = termio.Ring{}
 		s.rawFrom, s.truncated = a.offset-tail, a.truncated
 	}
-	s.ring.Write(a.replay)
+	start, cols := 0, a.cols
+	for _, change := range a.widths {
+		s.ring.Write(a.replay[start:change[0]], cols)
+		start, cols = change[0], change[1]
+	}
+	s.ring.Write(a.replay[start:], cols)
 	s.offset, l.detached = a.offset, a.detached
 	s.stream = l
 	if a.resumed || offset >= 0 && offset >= s.rawFrom && offset <= s.offset {
@@ -950,6 +957,10 @@ func (s *Session) writeReplay(ctx context.Context, c *websocket.Conn, a *attachm
 	}
 	a.replay = nil
 	msg := map[string]any{"type": "replayed", "kind": s.Kind, "truncated": a.truncated, "resumed": a.resumed}
+	if len(a.widths) > 0 {
+		msg["widths"] = a.widths
+		a.widths = nil
+	}
 	if a.offset >= 0 {
 		msg["offset"] = a.offset
 	}

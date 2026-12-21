@@ -21,15 +21,15 @@ pub struct Ring {
 }
 
 impl Ring {
-    pub fn write(&mut self, mut p: &[u8]) {
-        self.recent.write(p);
+    pub fn write(&mut self, mut p: &[u8], cols: u16) {
+        self.recent.write(p, cols);
         while !p.is_empty() {
             let alt = self.live.alt;
             let n = self.live.feed_screen(p);
             if alt {
-                self.alt.write(&p[..n], ALT_SCROLLBACK);
+                self.alt.write(&p[..n], ALT_SCROLLBACK, cols);
             } else {
-                self.main.write(&p[..n], SCROLLBACK);
+                self.main.write(&p[..n], SCROLLBACK, cols);
             }
             if self.live.alt != alt {
                 if !alt {
@@ -37,12 +37,12 @@ impl Ring {
                     self.alt = Buffer { head: self.live, ..Buffer::default() };
                 } else if p[n - 1] == b'c' {
                     // RIS: the reset also clears the normal screen and its scrollback
-                    self.main.write(b"\x1bc", SCROLLBACK);
+                    self.main.write(b"\x1bc", SCROLLBACK, cols);
                     self.alt = Buffer::default();
                 } else {
                     let mut out = Vec::new();
                     self.entry.diff(&mut out, &self.live);
-                    self.main.write(&out, SCROLLBACK);
+                    self.main.write(&out, SCROLLBACK, cols);
                     self.alt = Buffer::default();
                 }
             }
@@ -52,7 +52,7 @@ impl Ring {
 
     /// The position in the output just past the newest byte: what a client has once it got everything.
     pub fn offset(&self) -> u64 {
-        self.recent.end
+        self.recent.widths.end
     }
 
     pub fn alt(&self) -> bool {
@@ -63,7 +63,7 @@ impl Ring {
     /// of it is no longer kept.
     pub fn since(&self, offset: u64) -> Option<Vec<u8>> {
         let t = &self.recent;
-        let n = usize::try_from(t.end.checked_sub(offset)?).ok().filter(|&n| n <= t.buf.len())?;
+        let n = usize::try_from(t.widths.end.checked_sub(offset)?).ok().filter(|&n| n <= t.buf.len())?;
         let (a, b) = (&t.buf[t.pos..], &t.buf[..t.pos]);
         if n <= b.len() {
             return Some(b[b.len() - n..].to_vec());
@@ -87,14 +87,54 @@ impl Ring {
         self.main.clear();
     }
 
-    /// History, alternate screen active, and whether shell history was lost.
-    pub fn replay(&self) -> (Vec<u8>, bool, bool) {
+    pub fn recent_widths(&self, n: usize) -> Vec<u8> {
+        let mut grid = Vec::new();
+        self.recent.widths.span(&mut grid, 0, n);
+        grid
+    }
+
+    /// History, width changes, alternate screen active, and whether shell history was lost.
+    pub fn replay(&self) -> (Vec<u8>, Vec<u8>, bool, bool) {
         let mut out = Vec::with_capacity(self.main.buf.len() + self.alt.buf.len() + 256);
-        let modes = self.main.replay(&mut out, &Modes::default());
+        let mut grid = Vec::new();
+        let modes = self.main.replay(&mut out, &Modes::default(), &mut grid);
         if self.live.alt {
-            self.alt.replay(&mut out, &modes);
+            self.alt.replay(&mut out, &modes, &mut grid);
         }
-        (out, self.live.alt, self.main.wrapped)
+        (out, grid, self.live.alt, self.main.wrapped)
+    }
+}
+
+// Keep raw offsets and split escape sequences intact. Bound expensive reflows during a long pane drag.
+#[derive(Default)]
+struct Widths {
+    end: u64,
+    changes: Vec<(u64, u16)>,
+}
+
+impl Widths {
+    fn advance(&mut self, n: usize, cols: u16) {
+        if n != 0 && self.changes.last().is_none_or(|&(_, c)| c != cols) {
+            if self.changes.len() == 32 {
+                self.changes.remove(0);
+            }
+            self.changes.push((self.end, cols));
+        }
+        self.end += n as u64;
+    }
+
+    fn span(&self, out: &mut Vec<u8>, prefix: usize, n: usize) {
+        if n == 0 {
+            return;
+        }
+        let start = self.end - n as u64;
+        for (i, &(at, cols)) in self.changes.iter().enumerate() {
+            if self.changes.get(i + 1).is_some_and(|&(next, _)| next <= start) {
+                continue;
+            }
+            out.extend_from_slice(&((prefix + at.saturating_sub(start) as usize) as u32).to_be_bytes());
+            out.extend_from_slice(&cols.to_be_bytes());
+        }
     }
 }
 
@@ -103,12 +143,12 @@ impl Ring {
 struct Recent {
     buf: Vec<u8>,
     pos: usize, // next write position once full
-    end: u64,   // offset just past the newest byte
+    widths: Widths,
 }
 
 impl Recent {
-    fn write(&mut self, mut p: &[u8]) {
-        self.end += p.len() as u64;
+    fn write(&mut self, mut p: &[u8], cols: u16) {
+        self.widths.advance(p.len(), cols);
         if p.len() >= RECENT {
             self.buf.clear();
             self.buf.extend_from_slice(&p[p.len() - RECENT..]);
@@ -134,10 +174,12 @@ struct Buffer {
     pos: usize,    // next write position once full
     wrapped: bool, // old output was overwritten
     head: Modes,   // state immediately before the oldest byte
+    widths: Widths,
 }
 
 impl Buffer {
-    fn write(&mut self, mut p: &[u8], size: usize) {
+    fn write(&mut self, mut p: &[u8], size: usize, cols: u16) {
+        self.widths.advance(p.len(), cols);
         if p.len() >= size {
             self.head.feed(&self.buf[self.pos..]);
             self.head.feed(&self.buf[..self.pos]);
@@ -174,7 +216,7 @@ impl Buffer {
 
     /// Appends the buffer for a terminal in state `from` and returns the state after it. Modes are restored
     /// before the bytes: appending escapes could interrupt a split UTF-8 or control sequence.
-    fn replay(&self, out: &mut Vec<u8>, from: &Modes) -> Modes {
+    fn replay(&self, out: &mut Vec<u8>, from: &Modes, grid: &mut Vec<u8>) -> Modes {
         let mut modes = self.head;
         let (mut a, mut b) = (&self.buf[self.pos..], &self.buf[..self.pos]);
         if self.wrapped {
@@ -189,6 +231,7 @@ impl Buffer {
             }
         }
         from.diff(out, &modes);
+        self.widths.span(grid, out.len(), a.len() + b.len());
         out.extend_from_slice(a);
         out.extend_from_slice(b);
         modes.feed(a);

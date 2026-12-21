@@ -31,15 +31,15 @@ type Ring struct {
 	recent recent
 }
 
-func (r *Ring) Write(p []byte) {
-	r.recent.write(p)
+func (r *Ring) Write(p []byte, cols int) {
+	r.recent.write(p, cols)
 	for len(p) > 0 {
 		alt := r.live.Alt
 		n := r.live.feedScreen(p)
 		if alt {
-			r.alt.write(p[:n], AltScrollback)
+			r.alt.write(p[:n], AltScrollback, cols)
 		} else {
-			r.main.write(p[:n], Scrollback)
+			r.main.write(p[:n], Scrollback, cols)
 		}
 		switch {
 		case r.live.Alt == alt:
@@ -47,10 +47,10 @@ func (r *Ring) Write(p []byte) {
 			r.entry = r.live
 			r.alt = ring{head: r.live}
 		case p[n-1] == 'c': // RIS: the reset also clears the normal screen and its scrollback
-			r.main.write([]byte("\x1bc"), Scrollback)
+			r.main.write([]byte("\x1bc"), Scrollback, cols)
 			r.alt = ring{}
 		default:
-			r.main.write(r.entry.diff(nil, r.live), Scrollback)
+			r.main.write(r.entry.diff(nil, r.live), Scrollback, cols)
 			r.alt = ring{}
 		}
 		p = p[n:]
@@ -79,24 +79,65 @@ func (r *Ring) Since(offset int64) ([]byte, bool) {
 // show it. Resuming is unaffected: it only sends output the client has not had.
 func (r *Ring) Clear() { r.main.clear() }
 
-// Replay returns the history, whether the alternate screen is active, and whether shell history was lost.
-func (r *Ring) Replay() ([]byte, bool, bool) {
-	out, m := r.main.replay(make([]byte, 0, len(r.main.buf)+len(r.alt.buf)+256), Modes{})
+// Replay returns history, its [byte position, columns] changes, alternate screen state and truncation.
+func (r *Ring) Replay() ([]byte, [][2]int, bool, bool) {
+	out, m, grid := r.main.replay(make([]byte, 0, len(r.main.buf)+len(r.alt.buf)+256), Modes{}, nil)
 	if r.live.Alt {
-		out, _ = r.alt.replay(out, m)
+		out, _, grid = r.alt.replay(out, m, grid)
 	}
-	return out, r.live.Alt, r.main.wrapped
+	return out, grid, r.live.Alt, r.main.wrapped
+}
+
+func (r *Ring) RecentWidths(n int) [][2]int { return r.recent.span(nil, 0, n) }
+
+// Widths are out-of-band so neither raw offsets nor split escape sequences change.
+// Bound the number of expensive xterm reflows even during a long pane drag.
+const widthLimit = 32
+
+type widths struct {
+	end     int64
+	changes []change
+}
+
+type change struct {
+	at   int64
+	cols int
+}
+
+func (w *widths) advance(n, cols int) {
+	if n != 0 && (len(w.changes) == 0 || w.changes[len(w.changes)-1].cols != cols) {
+		if len(w.changes) == widthLimit {
+			w.changes = w.changes[:copy(w.changes, w.changes[1:])]
+		}
+		w.changes = append(w.changes, change{w.end, cols})
+	}
+	w.end += int64(n)
+}
+
+// Only the retained suffix belongs in a replay. Its first run may start before the cut.
+func (w *widths) span(out [][2]int, prefix, n int) [][2]int {
+	if n == 0 {
+		return out
+	}
+	start := w.end - int64(n)
+	for i, c := range w.changes {
+		if i+1 < len(w.changes) && w.changes[i+1].at <= start {
+			continue
+		}
+		out = append(out, [2]int{prefix + int(max(0, c.at-start)), c.cols})
+	}
+	return out
 }
 
 // recent holds the newest output, up to Recent bytes, as a ring that grows lazily.
 type recent struct {
 	buf []byte
-	pos int   // next write position once full
-	end int64 // offset just past the newest byte
+	pos int // next write position once full
+	widths
 }
 
-func (t *recent) write(p []byte) {
-	t.end += int64(len(p))
+func (t *recent) write(p []byte, cols int) {
+	t.advance(len(p), cols)
 	if len(p) >= Recent {
 		t.buf = append(t.buf[:0], p[len(p)-Recent:]...)
 		t.pos = 0
@@ -120,9 +161,11 @@ type ring struct {
 	pos     int   // next write position once full
 	wrapped bool  // old output was overwritten
 	head    Modes // state immediately before the oldest byte
+	widths
 }
 
-func (r *ring) write(p []byte, size int) {
+func (r *ring) write(p []byte, size, cols int) {
+	r.advance(len(p), cols)
 	if len(p) >= size {
 		r.head.Feed(r.buf[r.pos:])
 		r.head.Feed(r.buf[:r.pos])
@@ -161,7 +204,7 @@ func (r *ring) clear() {
 
 // replay appends the buffer for a terminal in state from and returns the state after it. Modes are restored
 // BEFORE the bytes: appending escapes could interrupt a split UTF-8 or control sequence.
-func (r *ring) replay(out []byte, from Modes) ([]byte, Modes) {
+func (r *ring) replay(out []byte, from Modes, grid [][2]int) ([]byte, Modes, [][2]int) {
 	m := r.head
 	a, b := r.buf[r.pos:], r.buf[:r.pos]
 	if r.wrapped {
@@ -176,10 +219,11 @@ func (r *ring) replay(out []byte, from Modes) ([]byte, Modes) {
 		}
 	}
 	out = from.diff(out, m)
+	grid = r.span(grid, len(out), len(a)+len(b))
 	out = append(append(out, a...), b...)
 	m.Feed(a)
 	m.Feed(b)
-	return out, m
+	return out, m, grid
 }
 
 // decModes are the DEC private modes restored on replay, with their power-on values.
@@ -339,6 +383,7 @@ const (
 	Offset byte = 9  // agent, before Ready: uint64 offset just past the replay, for a later 'r' Hello
 	Clear  byte = 10 // client: drop the shell history up to the line being written ('Clear scrollback')
 	Tail   byte = 11 // agent, before Ready: uint32 length of the full replay's unchanged raw suffix
+	Widths byte = 12 // agent, before Ready: pairs of uint32 replay byte position and uint16 columns
 )
 
 const (
@@ -371,6 +416,21 @@ func ReadFrame(r io.Reader) (byte, []byte, error) {
 	p := make([]byte, n)
 	_, err := io.ReadFull(r, p)
 	return h[0], p, err
+}
+
+func ParseWidths(p []byte, size int) ([][2]int, error) {
+	if len(p)%6 != 0 || len(p) > 2*widthLimit*6 {
+		return nil, errors.New("invalid replay widths")
+	}
+	out := make([][2]int, 0, len(p)/6)
+	for ; len(p) > 0; p = p[6:] {
+		at, cols := int(binary.BigEndian.Uint32(p)), int(binary.BigEndian.Uint16(p[4:]))
+		if at < 0 || at >= size || cols == 0 || len(out) > 0 && at <= out[len(out)-1][0] {
+			return nil, errors.New("invalid replay width change")
+		}
+		out = append(out, [2]int{at, cols})
+	}
+	return out, nil
 }
 
 // Size encodes a terminal size as two uint16: columns, rows.

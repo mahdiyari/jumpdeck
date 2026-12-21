@@ -35,6 +35,7 @@ struct Session {
 struct State {
     pty: Option<Arc<File>>, // dropped when the child exits, before draining its final output
     ring: Ring,
+    cols: u16,
     cur: Option<Client>,
     exit: Option<i32>,
 }
@@ -104,7 +105,7 @@ pub fn run(spec: &[String]) -> ! {
     drop(ready);
 
     let master = Arc::new(master);
-    let state = State { pty: Some(master.clone()), ..State::default() };
+    let state = State { pty: Some(master.clone()), cols, ..State::default() };
     let (finished, finish_rx) = mpsc::channel();
     let s = Arc::new(Session { pid: child.id() as i32, state: Mutex::new(state), finished });
     let (done_tx, done_rx) = mpsc::channel();
@@ -178,7 +179,8 @@ fn pump(s: &Session, mut pty: &File, done: mpsc::Sender<()>) {
             if st.exit.is_some() {
                 break;
             }
-            st.ring.write(&buf[..n]);
+            let cols = st.cols;
+            st.ring.write(&buf[..n], cols);
             st.cur.as_ref().map(|c| c.tx.clone())
         };
         if let Some(tx) = tx {
@@ -222,16 +224,17 @@ fn serve(s: &Session, conn: UnixStream, id: u64) {
     }
     let Ok(handle) = conn.try_clone() else { return };
     let (tx, rx) = mpsc::sync_channel(16);
-    let (replay, alt, flags, offset, tail, pty) = {
+    let (replay, widths, alt, flags, offset, tail, pty) = {
         let mut st = s.state.lock().unwrap();
         if let (Some(pty), Some((cols, rows))) = (&st.pty, frame::parse_size(&hello[1..5])) {
             pty::resize(pty, cols, rows);
+            st.cols = cols;
         }
-        let (replay, alt, mut flags) = match since.and_then(|o| st.ring.since(o)) {
-            Some(delta) => (delta, st.ring.alt(), RESUMED),
+        let (widths, replay, alt, mut flags) = match since.and_then(|o| st.ring.since(o)) {
+            Some(delta) => (st.ring.recent_widths(delta.len()), delta, st.ring.alt(), RESUMED),
             None => {
-                let (replay, alt, truncated) = st.ring.replay();
-                (replay, alt, if truncated { TRUNCATED } else { 0 })
+                let (replay, widths, alt, truncated) = st.ring.replay();
+                (widths, replay, alt, if truncated { TRUNCATED } else { 0 })
             }
         };
         if let Some(code) = st.exit {
@@ -242,13 +245,14 @@ fn serve(s: &Session, conn: UnixStream, id: u64) {
             let _ = old.conn.shutdown(Shutdown::Both);
         }
         let tail = if flags & RESUMED == 0 { st.ring.raw_tail(&replay) } else { 0 };
-        (replay, alt, flags, st.ring.offset(), tail, st.pty.clone())
+        (replay, widths, alt, flags, st.ring.offset(), tail, st.pty.clone())
     };
     thread::scope(|sc| {
         sc.spawn(|| read_input(s, reader, id, pty.as_deref()));
         let w = &conn;
         let ok = frame::write(w, REPLAY, &[flags]).is_ok()
             && replay.chunks(32 << 10).all(|c| frame::write(w, OUTPUT, c).is_ok())
+            && (widths.is_empty() || frame::write(w, frame::WIDTHS, &widths).is_ok())
             && frame::write(w, OFFSET, &offset.to_be_bytes()).is_ok()
             && (tail == 0 || frame::write(w, TAIL, &tail.to_be_bytes()).is_ok())
             && frame::write(w, READY, &[u8::from(alt)]).is_ok();
@@ -285,7 +289,11 @@ fn read_input(s: &Session, mut r: BufReader<UnixStream>, id: u64, pty: Option<&F
             (CLEAR, _) => s.state.lock().unwrap().ring.clear(),
             (RESIZE, Some(pty)) => {
                 if let Some((cols, rows)) = frame::parse_size(&p) {
-                    pty::resize(pty, cols, rows);
+                    let mut st = s.state.lock().unwrap();
+                    if st.cur.as_ref().is_some_and(|c| c.id == id) {
+                        pty::resize(pty, cols, rows);
+                        st.cols = cols;
+                    }
                 }
             }
             _ => {}

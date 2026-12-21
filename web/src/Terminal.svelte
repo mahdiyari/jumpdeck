@@ -173,9 +173,32 @@
     if (s) delete s.activity, delete s.bell, delete s.done
   }
 
+  // xterm reflows the buffer on a width change but leaves a reader at the old physical row number.
+  function resizeGrid(cols: number, rows: number) {
+    const b = term.buffer.active
+    if (cols === term.cols || b.type !== 'normal' || b.viewportY === b.baseY || replaying) return term.resize(cols, rows)
+    let line = b.viewportY
+    while (line > 0 && b.getLine(line)?.isWrapped) line--
+    const offset = Math.floor((b.viewportY - line) * term.cols / cols)
+    const mark = term.registerMarker(line - b.baseY - b.cursorY)
+    term.resize(cols, rows)
+    // xterm syncs the scrollbar's pixel range in its next render, not in resize().
+    requestAnimationFrame(() => {
+      if (!disposed && term.cols === cols && term.buffer.active === b) {
+        term.scrollToTop()
+        term.scrollToLine(mark.isDisposed ? 0 : mark.line + offset)
+      }
+      mark.dispose()
+    })
+  }
+
   function fitNow() {
-    if (!el.clientWidth || !el.clientHeight) return
-    if (!viewing) return fit.fit()
+    if (replaying || !el.clientWidth || !el.clientHeight) return
+    if (!viewing) {
+      const dims = fit.proposeDimensions()
+      if (dims && (term.cols !== dims.cols || term.rows !== dims.rows)) resizeGrid(dims.cols, dims.rows)
+      return
+    }
     // Fit the writer's grid with xterm's own metrics: CSS zoom leaves its mouse and link targets unscaled.
     const screen = overlay.parentElement!
     term.options.fontSize = fontSize
@@ -353,6 +376,7 @@
     ws = null
     old?.close()
     const g = ++gen
+    replaying = false
     status('Attaching')
     notice = { msg: 'Attaching to shell…', action: 'Detach', run: () => detachPane(pane.key) }
     pending = 0
@@ -378,7 +402,8 @@
         } else if (m.type === 'step') {
           notice = { msg: m.message, action: 'Detach', run: () => detachPane(pane.key) }
         } else if (m.type === 'resize' && viewing) {
-          term.resize(m.cols, m.rows)
+          // A resize follows earlier bytes, including queued replay writes.
+          output(new Uint8Array(), g, () => resizeGrid(m.cols, m.rows))
         } else if (m.type === 'clear' && viewing) {
           commands.reset()
           term.clear()
@@ -386,14 +411,14 @@
           held = []
         } else if (m.type === 'replayed' && held) {
           setView(!!m.view)
-          if (viewing) term.resize(m.cols, m.rows)
+          if (viewing) resizeGrid(m.cols, m.rows)
           else {
             fitNow()
             // The pane may have changed size while attaching.
             send({ type: 'resize', cols: term.cols, rows: term.rows })
           }
           // Resumed: only the missed output, which continues the screen as it is (scroll position, selection, folds).
-          // Else RIS + history in one write: the old screen stays until the new one is fully parsed, no half-drawn frame.
+          // Otherwise reset and replay each span at the width used by its cursor movements.
           const lead = m.resumed ? 0 : 2
           const buf = new Uint8Array(held.reduce((n, d) => n + d.length, lead))
           if (lead) buf.set([0x1b, 0x63])
@@ -408,12 +433,23 @@
             commands.reset(true)
             cmdStart = 0
           }
-          output(buf, g, () => {
+          const current = term.cols
+          let start = 0, width = current
+          for (const [at, cols] of m.widths ?? []) {
+            // A remote agent must not be able to request arbitrarily large browser buffers.
+            if (cols === width || cols < 2 || cols > 1024) continue
+            output(buf.subarray(start, lead + at), g, () => term.resize(cols, term.rows))
+            start = lead + at
+            width = cols
+          }
+          output(start ? buf.subarray(start) : buf, g, () => {
+            if (width !== current) term.resize(current, term.rows)
             replaying = false
             commands.replayed()
             if (sock !== ws || ended) return
             status(viewing ? 'View only' : m.truncated ? 'Earlier output expired' : 'Connected', true)
             notice = null
+            fitNow()
             if (m.truncated && visible) toast(`${paneLabel(pane)}: earlier output is no longer in scrollback`)
           })
         } else if (m.type === 'exit') {
@@ -816,6 +852,7 @@
     term.onData(input)
     term.onBinary((d) => ready() && sendBytes(Uint8Array.from(d, (c) => c.charCodeAt(0))))
     term.onResize(({ cols, rows }) => {
+      if (replaying) return
       if (viewing) fitNow()
       else if (ready()) send({ type: 'resize', cols, rows })
       pred.reset()

@@ -200,6 +200,8 @@ func (m *Manager) attachAgent(ctx context.Context, client *ssh.Client, s *Sessio
 			a.offset = int64(binary.BigEndian.Uint64(p))
 		} else if typ == termio.Tail && len(p) == 4 {
 			tail = int64(binary.BigEndian.Uint32(p))
+		} else if typ == termio.Widths {
+			a.widths, err = termio.ParseWidths(p, len(a.replay))
 		} else if typ == termio.Ready {
 			a.alt = len(p) > 0 && p[0] == 1
 			break
