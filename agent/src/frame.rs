@@ -15,6 +15,7 @@ pub const REPLAY: u8 = 7; // agent, before READY: replay flags and support for A
 pub const ACK: u8 = 8; // client: exit delivered, discard the retained session
 pub const OFFSET: u8 = 9; // agent, before READY: u64 offset just past the replay, for a later b'r' HELLO
 pub const CLEAR: u8 = 10; // client: drop the shell history up to the line being written ('Clear scrollback')
+pub const TAIL: u8 = 11; // agent, before READY: u32 length of the full replay's unchanged raw suffix
 
 pub const TRUNCATED: u8 = 1;
 pub const DETACHED: u8 = 2;

@@ -86,6 +86,9 @@ type Session struct {
 	// Run by the first attach to create the session. tmux: the whole command; agent: `new`'s CWD and COMMAND.
 	launch     string
 	ring       termio.Ring
+	offset     int64 // just past the ring in raw output; -1 for tmux and older agents
+	rawFrom    int64 // earliest offset not affected by synthesized replay bytes
+	truncated  bool
 	att        *attachment // writer, if any
 	viewers    map[*attachment]struct{}
 	stream     *live // shared agent or tmux channel, until the last browser leaves
@@ -115,6 +118,7 @@ type attachment struct {
 	kicked atomic.Bool
 	paused atomic.Bool
 	wake   chan struct{}
+	missed int64 // viewer overflow under Session.mu: bytes to catch up, -1 if a control was missed
 	owner  string // the browser terminal that made it
 	view   bool
 	cols   int
@@ -141,12 +145,9 @@ type live struct {
 	exited bool
 	ack    func() // tell a new agent it can discard the delivered exit
 
-	release   func()
-	finish    sync.Once
-	offset    int64 // agent offset just past the initial replay, -1 if unknown
-	initial   int64 // corresponding local ring offset
-	truncated bool
-	detached  bool
+	release  func()
+	finish   sync.Once
+	detached bool
 }
 
 // NewManager loads the agent and tmux sessions saved by earlier runs.
@@ -259,19 +260,21 @@ func (m *Manager) Create(ctx context.Context, hostID int64, title, persist strin
 	return s.info(), nil
 }
 
-// Only the writer can throttle SSH. A lagging viewer reconnects from replay instead of
-// blocking the shell or silently dropping bytes in the middle of a terminal sequence.
+// Only the writer can throttle SSH. Reserve the last viewer slot for a catch-up marker;
+// while it is pending, the shared ring holds the backlog instead of a growing per-viewer queue.
 func (s *Session) notifyViewers(f outputFrame) {
 	for v := range s.viewers {
-		select {
-		case <-v.gone:
-			continue
-		default:
+		if v.missed == 0 {
+			if !v.paused.Load() && len(v.ch) < cap(v.ch)-1 {
+				v.ch <- f
+				continue
+			}
+			v.ch <- outputFrame{}
 		}
-		select {
-		case v.ch <- f:
-		default:
-			v.end()
+		if f.typ != websocket.MessageBinary {
+			v.missed = -1
+		} else if v.missed >= 0 {
+			v.missed += int64(len(f.data))
 		}
 	}
 }
@@ -283,7 +286,14 @@ func (s *Session) publish(l *live, data []byte) bool {
 		s.mu.Unlock()
 		return false
 	}
+	if len(data) == 0 {
+		s.mu.Unlock()
+		return true
+	}
 	s.ring.Write(data)
+	if s.offset >= 0 {
+		s.offset += int64(len(data))
+	}
 	a := s.att
 	if a == nil && len(s.viewers) == 0 {
 		s.mu.Unlock()
@@ -435,9 +445,14 @@ func (m *Manager) janitor() {
 		m.mu.Lock()
 		for _, s := range m.sessions {
 			s.mu.Lock()
-			if s.Kind == kindPlain && s.att == nil && len(s.viewers) == 0 && time.Since(s.detachedAt) > detachedTTL {
-				delete(m.sessions, s.ID)
-				s.ss.Close()
+			if s.att == nil && len(s.viewers) == 0 {
+				if s.Kind == kindPlain && time.Since(s.detachedAt) > detachedTTL {
+					delete(m.sessions, s.ID)
+					s.ss.Close()
+				}
+				if s.Kind == kindAgent && time.Since(s.detachedAt) > time.Minute {
+					s.ring, s.offset = termio.Ring{}, 0
+				}
 			}
 			s.mu.Unlock()
 		}
@@ -483,33 +498,38 @@ func (s *Session) attach(takeover, view bool, owner string, offset int64, cols, 
 		return a, nil
 	}
 	a.detached = a.detached || l.detached
-	local := offset
-	if l.offset >= 0 {
-		a.offset = l.offset + s.ring.Offset() - l.initial
-		if offset >= 0 {
-			local = offset - l.offset + l.initial
-			if local < l.initial {
-				local = -1 // an agent's initial replay may contain synthesized mode changes
-			}
-		}
-	}
-	if out, ok := s.ring.Since(local); ok && a.offset >= 0 {
-		a.replay, a.resumed = out, true
-	} else {
-		a.replay, a.alt, a.truncated = s.ring.Replay()
-		a.truncated = a.truncated || l.truncated
-	}
+	s.snapshot(a, offset)
 	return a, l
 }
 
+// Browser offsets count raw PTY bytes, not the mode changes in a reconstructed replay.
+func (s *Session) snapshot(a *attachment, offset int64) {
+	a.offset, a.cols, a.rows = s.offset, s.cols, s.rows
+	if offset >= 0 && offset >= s.rawFrom && offset <= s.offset {
+		if out, ok := s.ring.Since(s.ring.Offset() - (s.offset - offset)); ok {
+			a.replay, a.resumed, a.truncated = out, true, false
+			return
+		}
+	}
+	a.replay, a.alt, a.truncated = s.ring.Replay()
+	a.truncated = a.truncated || s.truncated
+	a.resumed = false
+}
+
 // Seed the shared replay before the SSH reader can publish its first live byte.
-func (s *Session) startStream(l *live, a *attachment) {
+func (s *Session) startStream(l *live, a *attachment, offset, tail int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !a.resumed {
+		s.ring = termio.Ring{}
+		s.rawFrom, s.truncated = a.offset-tail, a.truncated
+	}
 	s.ring.Write(a.replay)
-	l.offset, l.initial = a.offset, s.ring.Offset()
-	l.truncated, l.detached = a.truncated || a.resumed, a.detached
+	s.offset, l.detached = a.offset, a.detached
 	s.stream = l
+	if a.resumed || offset >= 0 && offset >= s.rawFrom && offset <= s.offset {
+		s.snapshot(a, offset)
+	}
 }
 
 func (s *Session) detach(a *attachment) {
@@ -524,7 +544,10 @@ func (s *Session) detach(a *attachment) {
 		s.detachedAt = time.Now()
 		if s.stream != nil {
 			last, s.stream = s.stream, nil
-			s.ring = termio.Ring{}
+			// Keep a complete ring briefly for incremental agent reattaches.
+			if s.offset <= 0 {
+				s.ring = termio.Ring{}
+			}
 		}
 	}
 	s.mu.Unlock()
@@ -647,7 +670,7 @@ func (m *Manager) attachTmux(ctx context.Context, client *ssh.Client, s *Session
 
 	done := make(chan struct{})
 	l := &live{ss: ss, in: stdin, done: done}
-	s.startStream(l, a)
+	s.startStream(l, a, -1, 0)
 	go func() {
 		defer close(done)
 		buf := make([]byte, chunkSize)
@@ -783,6 +806,7 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 					continue
 				}
 				s.ring.Clear()
+				s.truncated = false
 				s.notifyViewers(outputFrame{websocket.MessageText, []byte(`{"type":"clear"}`)})
 				s.mu.Unlock()
 				if l.clear != nil {
@@ -821,23 +845,7 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 		}
 	}()
 
-	for len(a.replay) > 0 {
-		n := min(len(a.replay), 64<<10)
-		if c.Write(ctx, websocket.MessageBinary, a.replay[:n]) != nil {
-			return
-		}
-		a.replay = a.replay[n:]
-	}
-	a.replay = nil
-	msg := map[string]any{"type": "replayed", "kind": s.Kind, "truncated": a.truncated, "resumed": a.resumed}
-	if a.offset >= 0 {
-		msg["offset"] = a.offset
-	}
-	if a.view {
-		msg["view"], msg["cols"], msg["rows"] = true, a.cols, a.rows
-	}
-	replayed, _ := json.Marshal(msg)
-	if c.Write(ctx, websocket.MessageText, replayed) != nil {
+	if !s.writeReplay(ctx, c, a) {
 		return
 	}
 	if a.alt && !a.detached && !a.resumed && !a.view {
@@ -849,20 +857,31 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 		}()
 	}
 
-	for {
-		if a.paused.Load() {
-			select {
-			case <-a.wake:
-			case <-l.done:
-				a.paused.Store(false)
-			case <-a.gone:
-			case <-ctx.Done():
-				return
-			}
+	write := func(b outputFrame) bool {
+		if b.typ == 0 {
+			return s.catchUp(ctx, c, a, l)
 		}
+		return c.Write(ctx, b.typ, b.data) == nil
+	}
+	for {
 		select {
 		case b := <-a.ch:
-			if c.Write(ctx, b.typ, b.data) != nil {
+			// A pause can arrive while waiting for the next output frame.
+			for a.paused.Load() {
+				select {
+				case <-a.wake:
+				case <-l.done:
+					a.paused.Store(false)
+				case <-a.gone:
+					if a.kicked.Load() {
+						c.Close(closeKicked, "attached elsewhere")
+					}
+					return
+				case <-ctx.Done():
+					return
+				}
+			}
+			if !write(b) {
 				return
 			}
 		case <-a.gone:
@@ -876,8 +895,7 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 				return
 			}
 			for len(a.ch) > 0 {
-				b := <-a.ch
-				if c.Write(ctx, b.typ, b.data) != nil {
+				if !write(<-a.ch) {
 					return
 				}
 			}
@@ -914,6 +932,65 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 		case <-ctx.Done():
 			return
 		}
+	}
+}
+
+func (s *Session) writeReplay(ctx context.Context, c *websocket.Conn, a *attachment) bool {
+	for len(a.replay) > 0 {
+		n := min(len(a.replay), 64<<10)
+		if c.Write(ctx, websocket.MessageBinary, a.replay[:n]) != nil {
+			return false
+		}
+		a.replay = a.replay[n:]
+	}
+	a.replay = nil
+	msg := map[string]any{"type": "replayed", "kind": s.Kind, "truncated": a.truncated, "resumed": a.resumed}
+	if a.offset >= 0 {
+		msg["offset"] = a.offset
+	}
+	if a.view {
+		msg["view"], msg["cols"], msg["rows"] = true, a.cols, a.rows
+	}
+	replayed, _ := json.Marshal(msg)
+	return c.Write(ctx, websocket.MessageText, replayed) == nil
+}
+
+func (s *Session) catchUp(ctx context.Context, c *websocket.Conn, a *attachment, l *live) bool {
+	s.mu.Lock()
+	at := s.ring.Offset()
+	if a.missed > 0 {
+		if out, ok := s.ring.Since(at - a.missed); ok {
+			a.missed = 0
+			s.mu.Unlock()
+			return c.Write(ctx, websocket.MessageBinary, out) == nil
+		}
+	}
+	s.mu.Unlock()
+
+	// A gap or a missed resize/clear needs a fresh screen. Coalesce the burst before
+	// replaying so the viewer doesn't spend the whole command parsing obsolete snapshots.
+	if c.Write(ctx, websocket.MessageText, []byte(`{"type":"catchup"}`)) != nil {
+		return false
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-l.done:
+		case <-time.After(250 * time.Millisecond):
+			s.mu.Lock()
+			now := s.ring.Offset()
+			s.mu.Unlock()
+			if a.paused.Load() || now-at > chunkSize {
+				at = now
+				continue
+			}
+		}
+		s.mu.Lock()
+		s.snapshot(a, -1)
+		a.missed = 0
+		s.mu.Unlock()
+		return s.writeReplay(ctx, c, a)
 	}
 }
 

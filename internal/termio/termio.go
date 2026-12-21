@@ -338,6 +338,7 @@ const (
 	Ack    byte = 8  // client: exit delivered, discard the retained session
 	Offset byte = 9  // agent, before Ready: uint64 offset just past the replay, for a later 'r' Hello
 	Clear  byte = 10 // client: drop the shell history up to the line being written ('Clear scrollback')
+	Tail   byte = 11 // agent, before Ready: uint32 length of the full replay's unchanged raw suffix
 )
 
 const (

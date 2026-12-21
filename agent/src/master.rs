@@ -17,11 +17,12 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use crate::frame::{self, ACK, CLEAR, DETACHED, EXIT, HELLO, INPUT, OFFSET, OUTPUT, READY, REPLAY, RESIZE, RESUMED, TRUNCATED};
+use crate::frame::{self, ACK, CLEAR, DETACHED, EXIT, HELLO, INPUT, OFFSET, OUTPUT, READY, REPLAY, RESIZE, RESUMED, TAIL, TRUNCATED};
 use crate::pty;
 use crate::replay::Ring;
 
 const KILL_GRACE: Duration = Duration::from_secs(5);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const EXIT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 struct Session {
@@ -124,8 +125,8 @@ pub fn run(spec: &[String]) -> ! {
 
     let status = child.wait();
     s.state.lock().unwrap().pty = None;
-    // Background jobs may still hold the terminal open; don't wait on them for long.
-    let _ = done_rx.recv_timeout(Duration::from_secs(1));
+    // Let the pump outlast a stalled write and drain final output, but not wait forever on background jobs.
+    let _ = done_rx.recv_timeout(WRITE_TIMEOUT + Duration::from_secs(1));
     let code = match status {
         Ok(st) => st.code().unwrap_or_else(|| 128 + st.signal().unwrap_or(0)),
         Err(_) => -1,
@@ -215,9 +216,13 @@ fn serve(s: &Session, conn: UnixStream, id: u64) {
         return;
     }
 
+    // A wedged bridge must not fill the queue and stop the PTY pump indefinitely.
+    if conn.set_write_timeout(Some(WRITE_TIMEOUT)).is_err() {
+        return;
+    }
     let Ok(handle) = conn.try_clone() else { return };
     let (tx, rx) = mpsc::sync_channel(16);
-    let (replay, alt, flags, offset, pty) = {
+    let (replay, alt, flags, offset, tail, pty) = {
         let mut st = s.state.lock().unwrap();
         if let (Some(pty), Some((cols, rows))) = (&st.pty, frame::parse_size(&hello[1..5])) {
             pty::resize(pty, cols, rows);
@@ -236,7 +241,8 @@ fn serve(s: &Session, conn: UnixStream, id: u64) {
         if let Some(old) = st.cur.replace(Client { id, tx, conn: handle }) {
             let _ = old.conn.shutdown(Shutdown::Both);
         }
-        (replay, alt, flags, st.ring.offset(), st.pty.clone())
+        let tail = if flags & RESUMED == 0 { st.ring.raw_tail(&replay) } else { 0 };
+        (replay, alt, flags, st.ring.offset(), tail, st.pty.clone())
     };
     thread::scope(|sc| {
         sc.spawn(|| read_input(s, reader, id, pty.as_deref()));
@@ -244,6 +250,7 @@ fn serve(s: &Session, conn: UnixStream, id: u64) {
         let ok = frame::write(w, REPLAY, &[flags]).is_ok()
             && replay.chunks(32 << 10).all(|c| frame::write(w, OUTPUT, c).is_ok())
             && frame::write(w, OFFSET, &offset.to_be_bytes()).is_ok()
+            && (tail == 0 || frame::write(w, TAIL, &tail.to_be_bytes()).is_ok())
             && frame::write(w, READY, &[u8::from(alt)]).is_ok();
         if ok {
             while let Ok((typ, p)) = rx.recv() {
@@ -257,6 +264,7 @@ fn serve(s: &Session, conn: UnixStream, id: u64) {
                 }
             }
         }
+        drop(rx); // release the pump even if read_input is still writing to the PTY
         drop_client(s, id);
     });
 }

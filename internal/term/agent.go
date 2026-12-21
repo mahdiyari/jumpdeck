@@ -128,11 +128,10 @@ func (a *agentInput) Write(p []byte) (int, error) {
 func (a *agentInput) resize(cols, rows int) { a.frame(termio.Resize, termio.Size(cols, rows)) }
 
 // attachAgent opens a shared agent channel and reads the initial replay.
-// The first attach starts the session (s.launch). offset: how far the client has the output,
-// -1 for nothing; only offsets an agent reported are sent, so older agents never see the 'r' Hello.
+// Resume upstream only from our own complete ring. The browser's offset belongs to its screen, not ours.
 func (m *Manager) attachAgent(ctx context.Context, client *ssh.Client, s *Session, a *attachment, cols, rows int, offset int64) (*live, *closeErr) {
 	s.mu.Lock()
-	launch := s.launch
+	launch, cached := s.launch, s.offset
 	s.mu.Unlock()
 	cmd := agentCmd + " attach " + s.ID
 	if launch != "" {
@@ -159,9 +158,9 @@ func (m *Manager) attachAgent(ctx context.Context, client *ssh.Client, s *Sessio
 	in := &agentInput{w: stdin}
 	if err == nil {
 		hello := append([]byte{'a'}, termio.Size(cols, rows)...)
-		if offset >= 0 && launch == "" {
+		if cached > 0 && launch == "" {
 			hello[0] = 'r'
-			hello = binary.BigEndian.AppendUint64(hello, uint64(offset))
+			hello = binary.BigEndian.AppendUint64(hello, uint64(cached))
 		}
 		err = in.frame(termio.Hello, hello)
 	}
@@ -174,6 +173,7 @@ func (m *Manager) attachAgent(ctx context.Context, client *ssh.Client, s *Sessio
 	stop := context.AfterFunc(ctx, func() { ss.Close() })
 	progress.Step(ctx, "Restoring terminal output")
 	var ack func()
+	var tail int64
 	// Frames start after the mark: the login shell's startup files may print before it.
 	for line := ""; err == nil && !strings.HasSuffix(line, agentMark+"\n"); {
 		line, err = br.ReadString('\n')
@@ -198,12 +198,19 @@ func (m *Manager) attachAgent(ctx context.Context, client *ssh.Client, s *Sessio
 			ack = func() { in.frame(termio.Ack, nil) }
 		} else if typ == termio.Offset && len(p) == 8 {
 			a.offset = int64(binary.BigEndian.Uint64(p))
+		} else if typ == termio.Tail && len(p) == 4 {
+			tail = int64(binary.BigEndian.Uint32(p))
 		} else if typ == termio.Ready {
 			a.alt = len(p) > 0 && p[0] == 1
 			break
 		}
 	}
 	stop()
+	if err == nil && (tail > int64(len(a.replay)) || tail > a.offset && tail != 0 ||
+		a.resumed && (cached <= 0 || a.offset != cached+int64(len(a.replay)))) {
+		ss.Close()
+		return nil, unreachable(errors.New("agent returned inconsistent replay offsets"))
+	}
 	if err != nil {
 		if !errors.Is(err, io.EOF) {
 			ss.Close() // malformed stream: the bridge may still be waiting for input
@@ -229,7 +236,7 @@ func (m *Manager) attachAgent(ctx context.Context, client *ssh.Client, s *Sessio
 
 	done := make(chan struct{})
 	l := &live{ss: ss, in: in, resize: in.resize, clear: func() { in.frame(termio.Clear, nil) }, done: done, ack: ack}
-	s.startStream(l, a)
+	s.startStream(l, a, offset, tail)
 	go func() {
 		defer close(done)
 		for {

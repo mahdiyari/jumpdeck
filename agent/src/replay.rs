@@ -74,6 +74,13 @@ impl Ring {
         Some(out)
     }
 
+    /// Only a byte-identical suffix of a reconstructed replay can be addressed by raw output offsets.
+    pub fn raw_tail(&self, replay: &[u8]) -> u32 {
+        let t = &self.recent;
+        let raw = t.buf[t.pos..].iter().chain(&t.buf[..t.pos]);
+        raw.rev().zip(replay.iter().rev()).take_while(|(a, b)| a == b).count() as u32
+    }
+
     /// Drops the shell history up to the line being written, as the browser's clear does, so replays no longer
     /// show it. Resuming is unaffected: it only sends output the client has not had.
     pub fn clear(&mut self) {

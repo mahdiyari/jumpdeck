@@ -83,7 +83,7 @@
   let gen = 0
   let pending = 0
   let paused = false
-  let held: Uint8Array[] | null = null // output received before 'replayed'
+  let held = $state.raw<Uint8Array[] | null>(null) // output received before 'replayed'
   let rtt = 0 // key to confirmed remote echo, including the SSH leg
   let live = false
   let viewing = $state(false)
@@ -370,6 +370,8 @@
         } else if (m.type === 'clear' && viewing) {
           commands.reset()
           term.clear()
+        } else if (m.type === 'catchup' && viewing) {
+          held = []
         } else if (m.type === 'replayed' && held) {
           setView(!!m.view)
           if (viewing) term.resize(m.cols, m.rows)
@@ -1011,7 +1013,7 @@
       </form>
     </Modal>
   {/if}
-  {#if notice || checking || unsent || uploads.length}
+  {#if notice || checking || unsent || uploads.length || (viewing && held)}
     <div class="term-notice" role="status">
       {#if checking}Checking connection…{/if}
       {#if unsent}
@@ -1026,6 +1028,8 @@
       {#if notice}
         {notice.msg}
         <button disabled={!!unsent && !pane.sessionId} onclick={notice.run}>{notice.action}</button>
+      {:else if viewing && held}
+        Catching up when output slows…
       {/if}
     </div>
   {/if}
