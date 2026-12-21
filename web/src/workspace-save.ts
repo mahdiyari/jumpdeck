@@ -1,5 +1,6 @@
 import { get, writable } from 'svelte/store'
 import { ApiError, ask, fail, handleError, toast, ui } from './state.svelte'
+import { transferState } from './transfers.svelte'
 import { uid } from './util'
 import type { ws } from './workspace.svelte'
 
@@ -67,14 +68,17 @@ export function workspaceSave(workspaces: () => typeof ws) {
 
   async function save(keepalive = false) {
     const body = latest
-    if (!version || ui.view !== 'main' || (!writing && !unconfirmed && body === saved && !released.size)) return
+    if (!version || ui.view !== 'main') return
     // Only pagehide can overtake a pending save. Either arrival order must leave the latest snapshot on disk.
     const write = uid()
     const query = new URLSearchParams({ version, write, after: writing || unconfirmed })
     for (const id of released.keys()) {
+      // A transfer (or retry) can start after the last pane closes but before this save.
+      if (transferState.running.some((t) => t.hosts.includes(id))) continue
       released.set(id, write)
       query.append('release', String(id))
     }
+    if (!writing && !unconfirmed && body === saved && !query.has('release')) return
     writing = write
     try {
       const result = await request('?' + query, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body, keepalive })
@@ -125,6 +129,9 @@ export function workspaceSave(workspaces: () => typeof ws) {
     release(id: number) {
       released.set(id, '')
       changed(latest)
+    },
+    retryReleases() {
+      if (released.size && !unconfirmed) changed(latest)
     },
     async load() {
       clearTimeout(timer)

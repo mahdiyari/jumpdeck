@@ -18,7 +18,7 @@
   import Modal from './Modal.svelte'
 
   type Entry = { name: string; size: number; mode: string; perm: string; isDir: boolean; isLink: boolean; target?: string; mtime: number; owner: string; group: string }
-  type Task = { label: string; step?: string; frac?: number; cancel?: () => void }
+  type Task = { label: string; step?: string; frac?: number; item?: string; cancel?: () => void }
 
   let { pane = $bindable(), visible = true, onterminal }: { pane: Pane; visible?: boolean; onterminal: (cwd: string) => void } = $props()
 
@@ -28,7 +28,7 @@
   let path = $state('')
   let input = $state('')
   let entries = $state<Entry[]>([])
-  let loading = $state(false)
+  let loading = $state.raw<{ path: string }>()
   let err = $state('')
   const selected = new SvelteSet<string>()
   let selecting = $state(false)
@@ -55,7 +55,7 @@
   let typed = ''
   let typedAt = 0
 
-  const abs = (name: string) => (path.endsWith('/') ? path : path + '/') + name
+  const abs = (name: string, dir = path) => (dir.endsWith('/') ? dir : dir + '/') + name
   const parent = () => dirOf(path)
   const crumbs = $derived.by(() => {
     const out = [{ name: '/', path: '/' }]
@@ -87,14 +87,16 @@
   })
   $effect(() => {
     const cwd = linked && termStatus[linked]?.cwd
-    if (cwd) untrack(() => cwd !== path && load(cwd))
+    if (cwd) untrack(() => cwd !== (loading?.path ?? path) && load(cwd))
   })
 
   async function load(p: string) {
-    loading = true
+    const request = { path: p }
+    loading = request
     err = ''
     try {
       const r = await api<{ path: string; entries: Entry[] }>('GET', `${base}?path=${encodeURIComponent(p)}`)
+      if (loading !== request) return
       if (r.path !== path) {
         clearSelection()
         menu = null
@@ -108,26 +110,30 @@
       const names = new Set(r.entries.map((e) => e.name))
       for (const n of selected) if (!names.has(n)) selected.delete(n)
     } catch (e) {
+      if (loading !== request) return
       err = (e as Error).message
       input = path
     } finally {
-      loading = false
+      if (loading === request) loading = undefined
     }
   }
-  onMount(() => void load(pane.cwd ?? ''))
+  onMount(() => { if (!loading) void load(pane.cwd ?? '') })
   // Moved from outside (Back on a phone): show that folder.
   $effect(() => {
     const cwd = pane.cwd
-    if (cwd) untrack(() => path && cwd !== path && load(cwd))
+    if (cwd) untrack(() => path && cwd !== (loading?.path ?? path) && load(cwd))
   })
 
   $effect(() => {
     void fsChanged.n
-    untrack(() => fsChanged.hostId === pane.hostId && fsChanged.dirs.includes(path) && load(path))
+    untrack(() => {
+      const dir = loading?.path ?? path
+      if (fsChanged.hostId === pane.hostId && fsChanged.dirs.includes(dir)) load(dir)
+    })
   })
   // Things change on the host behind our back: a pane coming into view shows it as it is now.
   $effect(() => {
-    if (visible) untrack(() => path && load(path))
+    if (visible) untrack(() => path && !loading && load(path))
   })
 
   // The entries an action works on: the clicked row with the rest of the selection when it is part of it.
@@ -186,15 +192,21 @@
   }
 
   async function rename(e: Entry) {
+    const url = `${base}/rename`
+    const dir = path
+    const from = abs(e.name)
     const dot = e.isDir ? -1 : e.name.lastIndexOf('.')
     const n = refocus(await askText(`Rename "${e.name}"`, e.name, 'Rename', [0, dot > 0 ? dot : e.name.length]))
     if (!n || n === e.name) return
-    await act('Renaming', [path], () => api('POST', `${base}/rename`, { from: abs(e.name), to: n.startsWith('/') ? n : abs(n) }))
-    if (!n.includes('/')) pick(n)
+    await act('Renaming', [dir], () => api('POST', url, { from, to: n.startsWith('/') ? n : abs(n, dir) }))
+    if (path === dir && !n.includes('/')) pick(n)
   }
 
   async function del(list: Entry[]) {
     if (!list.length) return
+    const url = `${base}/delete`
+    const dir = path
+    const paths = list.map((e) => abs(e.name))
     const dirs = list.some((e) => e.isDir && !e.isLink)
     const ok = refocus(
       await askOk(
@@ -205,7 +217,7 @@
         list.length > 1 ? list.map((e) => e.name + (e.isDir ? '/' : '')) : undefined,
       ),
     )
-    if (ok) act(`Deleting ${list.length === 1 ? list[0].name : `${list.length} items`}`, [path], () => api('POST', `${base}/delete`, { paths: list.map((e) => abs(e.name)) }))
+    if (ok) act(`Deleting ${list.length === 1 ? list[0].name : `${list.length} items`}`, [dir], () => api('POST', url, { paths }))
   }
 
   function download(list: Entry[]) {
@@ -223,7 +235,7 @@
     else toast(`${move ? 'Cut' : 'Copied'} ${list.length === 1 ? list[0].name : `${list.length} items`}: paste in any Files pane`)
   }
 
-  const canPaste = $derived(clip.paths.length > 0 && (!viewport.mobile || (!!path && !loading && !err)))
+  const canPaste = $derived(clip.paths.length > 0 && !!path && !loading && !err)
   function paste(dir = path) {
     if (canPaste) pasteFiles(pane.key, clip.hostId, clip.root, clip.paths, clip.move, pane.hostId, !!pane.sudo, dir)
   }
@@ -545,7 +557,7 @@
     <button class="icon" title="New folder" aria-label="New folder" onclick={mkdir}><Icon name="folder-plus" /></button>
     <button class="icon" title="New file" aria-label="New file" onclick={newFile}><Icon name="file-plus" /></button>
     <button class="icon" title="Upload files" aria-label="Upload files" onclick={() => picker.click()}><Icon name="upload" /></button>
-    <button class="icon" title="Paste (Ctrl+V)" aria-label="Paste" disabled={!clip.paths.length} onclick={() => paste()}><Icon name="clipboard-paste" /></button>
+    <button class="icon" title="Paste (Ctrl+V)" aria-label="Paste" disabled={!canPaste} onclick={() => paste()}><Icon name="clipboard-paste" /></button>
     <button class="icon" title="Open terminal here" aria-label="Open terminal here" onclick={() => onterminal(path)}><Icon name="terminal" /></button>
     {#if linked || linkable}
       <button
@@ -567,12 +579,14 @@
     <div class="tasks" role="status">
       {#each tasks as t (t)}
         <div class="task">
-          <span class="label">{t.frac === 1 ? 'Finishing…' : t.step || t.label}</span>
+          <span class="label" title={t.step}>{t.frac === 1 ? 'Finishing…' : t.step || t.label}</span>
           {#if t.frac === undefined}
             <progress aria-label={t.label}></progress>
           {:else}
-            <progress aria-label={t.label} value={t.frac} max="1"></progress><span class="pct">{Math.round(t.frac * 100)}%</span>
+            <progress aria-label={t.label} value={t.frac} max="1"></progress>
           {/if}
+          {#if t.item}<span class="pct">{t.item}</span>
+          {:else if t.frac !== undefined}<span class="pct">{Math.round(t.frac * 100)}%</span>{/if}
           {#if t.cancel}<button class="icon" title="Cancel" aria-label="Cancel {t.label}" onclick={t.cancel}><Icon name="x" size={14} /></button>{/if}
         </div>
       {/each}
@@ -773,7 +787,7 @@
   .task { display: flex; gap: 8px; align-items: center; min-width: 0; }
   .task .label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1 auto; }
   .task progress { flex: 1; max-width: 240px; min-width: 60px; }
-  .task .pct { font-variant-numeric: tabular-nums; }
+  .task .pct { font-variant-numeric: tabular-nums; white-space: nowrap; }
   table[role='grid'] { outline: none; user-select: none; }
   th button.sort { background: none; border: 0; padding: 0; color: inherit; font: inherit; }
   th[aria-sort] button.sort::after { content: ' ▴'; }

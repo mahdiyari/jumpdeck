@@ -36,8 +36,10 @@
               {#if t.frac === undefined}
                 <progress aria-label={title}></progress>
               {:else}
-                <progress aria-label={title} value={t.frac} max="1"></progress><span>{Math.round(t.frac * 100)}%</span>
+                <progress aria-label={title} value={t.frac} max="1"></progress>
               {/if}
+              {#if t.item}<span>{t.item}</span>
+              {:else if t.frac !== undefined}<span>{Math.round(t.frac * 100)}%</span>{/if}
             </div>
           {/if}
           <div class="muted">

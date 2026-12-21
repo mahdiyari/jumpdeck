@@ -7,6 +7,7 @@ export const clip = $state({ hostId: 0, root: false, paths: [] as string[], move
 
 type Details = {
   pane: string
+  hosts: number[]
   kind: 'Upload' | 'Download' | 'Copy' | 'Move'
   label: string
   source: string
@@ -16,6 +17,7 @@ type Transfer = Details & {
   status: 'Active' | 'Completed' | 'Cancelled' | 'Failed'
   step: string
   frac?: number
+  item?: string
   error: string
   cancel?: () => void
   run?: (t: Transfer, signal: AbortSignal) => Promise<void>
@@ -56,6 +58,7 @@ export async function retry(t: Transfer) {
   t.status = 'Active'
   t.step = t.error = ''
   t.frac = undefined
+  t.item = undefined
   try {
     await t.run(t, ctl.signal)
     t.run = undefined // release files and path lists as soon as they are no longer needed
@@ -95,7 +98,7 @@ function remote(id: number, root: boolean) {
 export function uploadFiles(pane: string, id: number, root: boolean, dir: string, files: UploadItem[] | ((signal: AbortSignal) => Promise<UploadItem[]>), names?: string[], terminal = false) {
   if (Array.isArray(files) && !files.length) return
   const to = remote(id, root)
-  start({ pane, kind: 'Upload', label: 'Files', source: 'This device', destination: `${to.name}: ${dir || 'home'}` }, async (t, signal) => {
+  start({ pane, hosts: [id], kind: 'Upload', label: 'Files', source: 'This device', destination: `${to.name}: ${dir || 'home'}` }, async (t, signal) => {
     if (typeof files === 'function') {
       t.step = 'Reading files…'
       files = await files(signal)
@@ -138,7 +141,7 @@ export function pasteFiles(pane: string, from: number, fromRoot: boolean, paths:
   let pending = [...paths]
   let target = ''
   let retry = false
-  start({ pane, kind: move ? 'Move' : 'Copy', label, source: `${src.name}: ${path}`, destination: `${dst.name}: ${dir}` }, async (t, signal) => {
+  start({ pane, hosts: [from, to], kind: move ? 'Move' : 'Copy', label, source: `${src.name}: ${path}`, destination: `${dst.name}: ${dir}` }, async (t, signal) => {
     src.check()
     dst.check()
     let done = 0
@@ -148,12 +151,14 @@ export function pasteFiles(pane: string, from: number, fromRoot: boolean, paths:
         if (step === 'done') {
           done++
           target = ''
+          t.item = undefined
           t.frac = (count - pending.length + done) / count
         } else if (step.startsWith('bytes ')) {
           const [, sent, size, name] = /^bytes (\d+) (\d+) (.*)$/s.exec(step)!
-          // No second traversal to size a tree. Show progress for the current file within it.
-          const fraction = +size ? Math.min(1, +sent / +size) : 0
-          t.frac = name.includes('/') ? fraction : (count - pending.length + done + fraction) / count
+          const completed = count - pending.length + done
+          // A nested file has no bearing on how much of its folder is left.
+          if (name.includes('/')) t.item = `Item ${completed + 1} of ${count}`
+          else t.frac = (completed + (+size ? Math.min(1, +sent / +size) : 0)) / count
           t.step = `${fmtBytes(+sent)} of ${fmtBytes(+size)} · ${name}`
         } else if (step.startsWith('target:')) {
           target = step.slice(7)
@@ -182,7 +187,7 @@ export function downloadFiles(pane: string, id: number, root: boolean, paths: st
   const src = remote(id, root)
   const { label, path } = selection(paths)
   const url = `${src.base}/download?${paths.map((p) => `path=${encodeURIComponent(p)}`).join('&')}`
-  start({ pane, kind: 'Download', label: label + (zip ? ' (zip)' : ''), source: `${src.name}: ${path}`, destination: 'Browser downloads' }, async (t, signal) => {
+  start({ pane, hosts: [id], kind: 'Download', label: label + (zip ? ' (zip)' : ''), source: `${src.name}: ${path}`, destination: 'Browser downloads' }, async (t, signal) => {
     src.check()
     t.step = 'Preparing download…'
     const result = await api<{ cancelled: boolean } | null>('GET', url + '&watch=1', undefined, (step) => {

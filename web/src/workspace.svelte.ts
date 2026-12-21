@@ -5,6 +5,7 @@ import { untrack } from 'svelte'
 import { SvelteSet } from 'svelte/reactivity'
 import { viewport, visit, trackPlaces } from './viewport.svelte'
 import { workspaceSave } from './workspace-save'
+import { transferState } from './transfers.svelte'
 import { uid } from './util'
 import { leaves, split, remove, replace, prune, swap, arrange, rects, neighbor, presets, type Node, type Preset, type Split, type Dir } from './layout'
 
@@ -500,6 +501,10 @@ trackPlaces((state) => {
 })
 
 $effect.root(() => {
+  $effect(() => {
+    void transferState.running
+    persistence.retryReleases()
+  })
   $effect(() => {
     if (ui.view !== 'main' || !viewport.handheld) return
     const s = ws.spaces.find((x) => x.key === ws.active)
