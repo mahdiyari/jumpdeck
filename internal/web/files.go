@@ -1126,6 +1126,24 @@ func (c ctxReader) Read(p []byte) (int, error) {
 	return c.r.Read(p)
 }
 
+type copyReader struct {
+	ctxReader
+	name string
+	size int64
+	sent int64
+	last time.Time
+}
+
+func (r *copyReader) Read(p []byte) (int, error) {
+	n, err := r.ctxReader.Read(p)
+	r.sent += int64(n)
+	if n > 0 && time.Since(r.last) > 250*time.Millisecond {
+		progress.Step(r.ctx, "bytes %d %d %s", r.sent, r.size, r.name)
+		r.last = time.Now()
+	}
+	return n, err
+}
+
 // freeName is p with " copy" (then " copy 2", …) before its extension, the first that does not exist.
 func freeName(sc *sftp.Client, p string) string {
 	dir, base := path.Split(p)
@@ -1158,7 +1176,7 @@ func copyTree(ctx context.Context, src, dst *sftp.Client, from, to string, move 
 		mode fs.FileMode
 	}
 	var dirs []dirMode // folder modes go on last, so a read-only folder can still be filled
-	var last time.Time
+	var reader copyReader
 	w := src.Walk(from)
 	for w.Step() {
 		if err := cmp.Or(w.Err(), ctx.Err()); err != nil {
@@ -1185,16 +1203,14 @@ func copyTree(ctx context.Context, src, dst *sftp.Client, from, to string, move 
 				return err
 			}
 		case fi.Mode().IsRegular():
-			if time.Since(last) > 300*time.Millisecond {
-				progress.Step(ctx, "Copying %s", path.Base(from)+rel)
-				last = time.Now()
-			}
 			f, err := src.Open(w.Path())
 			if err != nil {
 				return err
 			}
 			// 1 MiB reads: pkg/sftp spreads them over concurrent requests (see bigReads)
-			err = writeFile(dst, t, ctxReader{ctx, bufio.NewReaderSize(f, 1<<20)}, "")
+			reader.ctxReader = ctxReader{ctx, bufio.NewReaderSize(f, 1<<20)}
+			reader.name, reader.size, reader.sent = path.Base(from)+rel, fi.Size(), 0
+			err = writeFile(dst, t, &reader, "")
 			f.Close()
 			if err == nil {
 				err = dst.Chmod(t, mode)

@@ -149,6 +149,12 @@ export function pasteFiles(pane: string, from: number, fromRoot: boolean, paths:
           done++
           target = ''
           t.frac = (count - pending.length + done) / count
+        } else if (step.startsWith('bytes ')) {
+          const [, sent, size, name] = /^bytes (\d+) (\d+) (.*)$/s.exec(step)!
+          // No second traversal to size a tree. Show progress for the current file within it.
+          const fraction = +size ? Math.min(1, +sent / +size) : 0
+          t.frac = name.includes('/') ? fraction : (count - pending.length + done + fraction) / count
+          t.step = `${fmtBytes(+sent)} of ${fmtBytes(+size)} · ${name}`
         } else if (step.startsWith('target:')) {
           target = step.slice(7)
           if (count === 1) t.destination = `${dst.name}: ${dir.replace(/\/$/, '')}/${target}`

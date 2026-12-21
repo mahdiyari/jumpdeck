@@ -515,6 +515,14 @@
     }
   }
 
+  function splitActions(p: Pane): (Command & { icon: IconName })[] {
+    if (!p.hostId) return []
+    return [
+      { label: 'Split right', icon: 'columns-2', hint: hint('splitRight'), run: () => splitPane(p.key, 'row') },
+      { label: 'Split down', icon: 'rows-2', hint: hint('splitDown'), run: () => splitPane(p.key, 'col') },
+    ]
+  }
+
   function paneMenu(p: Pane, x: number, y: number) {
     const s = spaceOf(p.key)
     if (!s) return
@@ -522,10 +530,7 @@
     const items: MenuItem[] = []
     if (mobile) {
       if (p.type === 'term') items.push({ label: 'Terminal actions…', icon: 'terminal', run: () => terms.get(p.key)?.actions() })
-      if (p.hostId) items.push(
-        { label: 'Split right', icon: 'columns-2', run: () => splitPane(p.key, 'row') },
-        { label: 'Split down', icon: 'rows-2', run: () => splitPane(p.key, 'col') },
-      )
+      items.push(...splitActions(p))
       if (!narrow && shown.length > 1) items.push({ label: s.zoom ? 'Unzoom pane' : 'Zoom pane', run: () => (s.zoom = !s.zoom) })
     }
     items.push(...openItems(p), { label: 'Rename pane', run: () => mobile ? promptRename(p, 'Pane') : (renaming = p.key) })
@@ -562,8 +567,7 @@
     const s = space
     const p = s && paneOf(s.focus)
     if (s && p) {
-      add('Split right', () => splitPane(s.focus, 'row'), hint('splitRight'))
-      add('Split down', () => splitPane(s.focus, 'col'), hint('splitDown'))
+      c.push(...splitActions(p))
       if (p.type === 'term') {
         add('Duplicate terminal in current directory', () => splitPane(p.key))
         add('Find in terminals', () => terms.get(p.key)?.find(), hint('find'))
