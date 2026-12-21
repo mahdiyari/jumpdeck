@@ -40,8 +40,8 @@ const (
 
 type backgroundKey struct{}
 
-// Background marks ctx as automatic work (polling): while the host's retry delay runs, Get fails with the last dial
-// error instead of dialing. Everything else dials right away.
+// Background marks polling and automatic reconnects. During the host's retry delay, new dials
+// return the last error instead. Explicit user actions can still connect immediately.
 func Background(ctx context.Context) context.Context {
 	return context.WithValue(ctx, backgroundKey{}, true)
 }
@@ -83,6 +83,7 @@ type retry struct {
 
 type conn struct {
 	ready  chan struct{} // closed once dialing finished
+	done   chan struct{} // closed when the SSH connection ends
 	err    error
 	client *ssh.Client
 	refs   int
@@ -108,6 +109,15 @@ func (p *Pool) Get(ctx context.Context, hostID int64) (*ssh.Client, func(), erro
 		return nil, nil, err
 	}
 	return c.client, release, nil
+}
+
+// Tunnel also reports when the shared transport ends, so listeners don't need their own SSH waiters.
+func (p *Pool) Tunnel(ctx context.Context, hostID int64) (*ssh.Client, <-chan struct{}, func(), error) {
+	c, release, err := p.get(ctx, hostID, false)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return c.client, c.done, release, nil
 }
 
 // Terminal reserves one SSH session channel until release, including during setup and teardown.
@@ -324,15 +334,31 @@ func startSudo(client *ssh.Client, password string) (*sftp.Client, error) {
 }
 
 func (p *Pool) get(ctx context.Context, hostID int64, terminal bool) (*conn, func(), error) {
+	automatic := ctx.Value(backgroundKey{}) != nil
 	p.mu.Lock()
 	key := connKey{hostID: hostID}
 	c := p.conns[key]
 	// OpenSSH defaults to ten sessions. Leave room for both SFTP clients, metrics and an exec.
 	for terminal && c != nil && c.terms >= 6 {
+		// A workspace restore must not race ahead of a pending login and fail once per slot.
+		if automatic && c.client == nil {
+			p.mu.Unlock()
+			select {
+			case <-c.ready:
+				if c.err != nil {
+					return nil, nil, c.err
+				}
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+			p.mu.Lock()
+			c = p.conns[key]
+			continue
+		}
 		key.slot++
 		c = p.conns[key]
 	}
-	if f, ok := p.fails[hostID]; ok && c == nil && ctx.Value(backgroundKey{}) != nil && time.Now().Before(f.at) {
+	if f, ok := p.fails[hostID]; ok && c == nil && automatic && time.Now().Before(f.at) {
 		p.mu.Unlock()
 		return nil, nil, f.err
 	}
@@ -385,6 +411,7 @@ func (p *Pool) get(ctx context.Context, hostID int64, terminal bool) (*conn, fun
 			f.at, f.err = c.last.Add(f.wait), err
 			p.fails[hostID] = f
 		} else {
+			c.done = make(chan struct{})
 			delete(p.fails, hostID)
 		}
 		p.mu.Unlock()
@@ -408,7 +435,7 @@ func (p *Pool) get(ctx context.Context, hostID int64, terminal bool) (*conn, fun
 }
 
 func (p *Pool) watch(key connKey, c *conn) {
-	done := make(chan struct{})
+	done := c.done
 	go func() {
 		t := time.NewTicker(keepaliveEvery)
 		defer t.Stop()

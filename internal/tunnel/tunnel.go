@@ -4,7 +4,7 @@ package tunnel
 import (
 	"context"
 	"encoding/binary"
-	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -59,6 +59,10 @@ func (s *Supervisor) Status(id int64) (string, string) {
 }
 
 func (s *Supervisor) Start(id int64) error {
+	return s.start(id, true)
+}
+
+func (s *Supervisor) start(id int64, manual bool) error {
 	t, err := s.st.Tunnel(id)
 	if err != nil {
 		return err
@@ -71,7 +75,7 @@ func (s *Supervisor) Start(id int64) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &runner{cancel: cancel, done: make(chan struct{}), status: "retrying", reason: "starting"}
 	s.running[id] = r
-	go s.run(ctx, t, r)
+	go s.run(ctx, t, r, manual)
 	return nil
 }
 
@@ -95,16 +99,21 @@ func (s *Supervisor) StartAutostart() {
 	}
 	for _, t := range ts {
 		if t.Autostart {
-			s.Start(t.ID)
+			s.start(t.ID, false)
 		}
 	}
 }
 
-func (s *Supervisor) run(ctx context.Context, t store.Tunnel, r *runner) {
+func (s *Supervisor) run(ctx context.Context, t store.Tunnel, r *runner, manual bool) {
 	defer close(r.done)
+	retry := sshpool.Background(ctx)
+	if !manual {
+		ctx = retry
+	}
 	backoff := time.Second
 	for {
 		wasUp, err := s.once(ctx, t, r)
+		ctx = retry
 		if ctx.Err() != nil {
 			return
 		}
@@ -123,7 +132,7 @@ func (s *Supervisor) run(ctx context.Context, t store.Tunnel, r *runner) {
 }
 
 func (s *Supervisor) once(ctx context.Context, t store.Tunnel, r *runner) (bool, error) {
-	client, release, err := s.pool.Get(ctx, t.HostID)
+	client, lost, release, err := s.pool.Tunnel(ctx, t.HostID)
 	if err != nil {
 		return false, err
 	}
@@ -139,34 +148,38 @@ func (s *Supervisor) once(ctx context.Context, t store.Tunnel, r *runner) (bool,
 	if err != nil {
 		return false, err
 	}
-	dead := make(chan error, 1)
-	go func() { dead <- client.Wait() }()
-	go func() {
-		select {
-		case <-ctx.Done():
-		case <-dead:
-		}
-		ln.Close()
-	}()
+	defer ln.Close()
 	r.set("up", "")
 	slog.Info("tunnel up", "id", t.ID, "kind", t.Kind, "bind", bind)
-	for {
-		c, err := ln.Accept()
-		if err != nil {
-			if ctx.Err() == nil {
-				err = errors.New("ssh connection lost")
+	failed := make(chan error, 1)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				failed <- err
+				return
 			}
+			switch t.Kind {
+			case "L":
+				go forward(c, func() (net.Conn, error) { return client.Dial("tcp", dest) })
+			case "R":
+				go forward(c, func() (net.Conn, error) { return net.DialTimeout("tcp", dest, 10*time.Second) })
+			case "D":
+				go socks5(c, client.Dial)
+			}
+		}
+	}()
+	select {
+	case <-ctx.Done():
+		return true, ctx.Err()
+	case err := <-failed:
+		// SSH closes remote listeners with EOF when the transport dies, sometimes before lost closes.
+		if t.Kind != "R" || err != io.EOF {
 			return true, err
 		}
-		switch t.Kind {
-		case "L":
-			go forward(c, func() (net.Conn, error) { return client.Dial("tcp", dest) })
-		case "R":
-			go forward(c, func() (net.Conn, error) { return net.DialTimeout("tcp", dest, 10*time.Second) })
-		case "D":
-			go socks5(c, client.Dial)
-		}
+	case <-lost:
 	}
+	return true, fmt.Errorf("ssh connection lost: %w", client.Wait())
 }
 
 func forward(c net.Conn, dial func() (net.Conn, error)) {

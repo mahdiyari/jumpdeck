@@ -67,6 +67,7 @@ export function newPane(type: Pane['type'], hostId: number, extra: Partial<Pane>
   const key = uid()
   let n: number | undefined
   if (type === 'term') {
+    if (extra.sessionId) termStatus[key] = { reattach: true }
     const used = new Set(ws.panes.filter((p) => p.type === 'term' && p.hostId === hostId).map((p) => p.n ?? 1))
     for (n = 1; used.has(n); n++);
   }

@@ -192,6 +192,7 @@
   async function start() {
     notice = null
     ended = false
+    const manual = !pane.sessionId || st().reattach
     if (!pane.sessionId) {
       status('Starting')
       fitNow()
@@ -215,7 +216,7 @@
         return
       }
     }
-    connect()
+    connect(manual ? 'manual' : 'auto')
   }
 
   function restart() {
@@ -335,7 +336,7 @@
     else if (st().connection === 'Offline') connect()
   }
 
-  function connect(takeover = false) {
+  function connect(intent: 'auto' | 'manual' | 'takeover' = 'auto') {
     if (disposed) return
     clearTimeout(timer)
     const old = ws
@@ -349,8 +350,9 @@
     held = []
     fitNow()
     const from = resume && resume.id === pane.sessionId ? `&offset=${resume.offset}` : ''
-    const mode = takeover ? '&takeover=1' : viewing ? '&view=1' : ''
-    const sock = (ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/sessions/${pane.sessionId}?cols=${term.cols}&rows=${term.rows}&owner=${owner}${from}${mode}`))
+    const mode = intent === 'takeover' ? '&takeover=1' : viewing ? '&view=1' : ''
+    const manual = intent === 'manual' ? '&manual=1' : ''
+    const sock = (ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/sessions/${pane.sessionId}?cols=${term.cols}&rows=${term.rows}&owner=${owner}${from}${mode}${manual}`))
     sock.binaryType = 'arraybuffer'
     sock.onmessage = (e) => {
       if (sock !== ws || disposed || ended) return
@@ -440,7 +442,7 @@
       } else {
         status('Offline')
         const delay = Math.min(10000, 1000 * 2 ** attempts++)
-        notice = { msg: `${(e.code === 4502 && e.reason) || 'Disconnected'}, retry in ${delay / 1000}s`, action: 'Reconnect now', run: () => connect() }
+        notice = { msg: `${(e.code === 4502 && e.reason) || 'Disconnected'}, retry in ${delay / 1000}s`, action: 'Reconnect now', run: () => connect('manual') }
         timer = setTimeout(connect, delay)
       }
     }
@@ -1040,7 +1042,7 @@
         <button onclick={() => find.open()}>Find</button>
         <button onclick={() => commands.browse()}>Commands</button>
         {#if viewing}
-          <button class="primary" disabled={!!notice} onclick={() => connect(true)}>Take over</button>
+          <button class="primary" disabled={!!notice} onclick={() => connect('takeover')}>Take over</button>
         {:else}
           <button disabled={!termStatus[pane.key]?.ready} onclick={clipboard}>Paste</button>
           <button class="primary" disabled={!writer || !pane.sessionId} onclick={typeHere}>Type</button>
@@ -1049,7 +1051,7 @@
     {:else if viewing && !notice && !viewport.mobile}
       <div class="viewer" role="status">
         <span>{showViewHint ? 'View only — take over to send input.' : 'View only'}</span>
-        <button class:primary={showViewHint} onclick={() => { connect(true); term.focus() }} title="Move keyboard and resize control to this window">Take over</button>
+        <button class:primary={showViewHint} onclick={() => { connect('takeover'); term.focus() }} title="Move keyboard and resize control to this window">Take over</button>
       </div>
     {:else if !viewing && typing && !searching && termStatus[pane.key]?.ready && viewport.touchUI}
       <TerminalKeys bind:this={keys} {term} hide={hideKeyboard} select={() => { hideKeyboard(); find.selectMode() }} paste={clipboard} actions={() => context(0, 0)} />

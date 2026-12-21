@@ -731,7 +731,8 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 		s.connect.Unlock()
 		return
 	}
-	a, l := s.attach(query.Get("takeover") == "1", query.Get("view") == "1", query.Get("owner"), offset, cols, rows)
+	takeover := query.Get("takeover") == "1"
+	a, l := s.attach(takeover, query.Get("view") == "1", query.Get("owner"), offset, cols, rows)
 	fresh := l == nil
 	if fresh {
 		ctx = progress.With(ctx, func(step string) {
@@ -741,7 +742,11 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 			}
 		})
 		progress.Step(ctx, "Connecting to the host")
-		client, release, err := m.pool.Terminal(ctx, s.HostID)
+		dial := ctx
+		if !takeover && query.Get("manual") != "1" {
+			dial = sshpool.Background(ctx)
+		}
+		client, release, err := m.pool.Terminal(dial, s.HostID)
 		var ce *closeErr
 		if err != nil {
 			ce = unreachable(err)
@@ -903,7 +908,7 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request, id string) {
 			if s.Kind != kindPlain {
 				gone, err := l.exited, error(nil)
 				if s.Kind == kindTmux {
-					gone, err = m.tmuxGone(ctx, s)
+					gone, err = m.tmuxGone(sshpool.Background(ctx), s)
 				}
 				if !gone {
 					if err == nil {

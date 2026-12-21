@@ -53,8 +53,9 @@ export type HostKey = {
   knownFingerprint?: string
 }
 
-// Live per-terminal state, keyed by Pane.key. Written by Terminal.svelte, read by the tab bar. Not persisted.
+// Live per-terminal state, keyed by Pane.key. Not persisted.
 export type TermStatus = {
+  reattach?: boolean // opened explicitly from Detached sessions, not restored with the workspace
   ready?: boolean
   viewOnly?: boolean
   keep?: boolean // a viewer with a local draft or unsent input must stay mounted
