@@ -2,6 +2,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"embed"
 	"encoding/json"
@@ -9,7 +10,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -26,6 +26,10 @@ func Open(dir string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
+	names, err := migrations.ReadDir("migrations")
+	if err != nil {
+		return nil, err
+	}
 	dsn := "file:" + filepath.Join(dir, "jumpdeck.db") +
 		"?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"
 	db, err := sql.Open("sqlite", dsn)
@@ -33,40 +37,37 @@ func Open(dir string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	s := &Store{db}
-	if err := s.migrate(); err != nil {
+	if err := migrate(context.Background(), db, names); err != nil {
 		db.Close()
 		return nil, err
 	}
-	return s, nil
+	return &Store{db}, nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
 
-func (s *Store) migrate() error {
-	names, err := migrations.ReadDir("migrations")
-	if err != nil {
+func migrate(ctx context.Context, db *sql.DB, names []os.DirEntry) error {
+	var version int
+	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return err
 	}
-	sort.Slice(names, func(i, j int) bool { return names[i].Name() < names[j].Name() })
-	var version int
-	if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
-		return err
+	if version < 0 || version > len(names) {
+		return fmt.Errorf("unsupported database version %d", version)
 	}
 	for i := version; i < len(names); i++ {
 		q, err := migrations.ReadFile("migrations/" + names[i].Name())
 		if err != nil {
 			return err
 		}
-		tx, err := s.db.Begin()
+		tx, err := db.BeginTx(ctx, nil)
 		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(string(q)); err != nil {
+		if _, err := tx.ExecContext(ctx, string(q)); err != nil {
 			tx.Rollback()
 			return fmt.Errorf("migration %s: %w", names[i].Name(), err)
 		}
-		if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", i+1)); err != nil {
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", i+1)); err != nil {
 			tx.Rollback()
 			return err
 		}

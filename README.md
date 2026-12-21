@@ -96,7 +96,9 @@ In either case, run `curl http://127.0.0.1:9000` **on the SSH host**.
 
 **In the app:** Settings → Backup & restore → Download backup. Enter your login password to download an encrypted `.jumpdeck` file. It includes hosts, credentials, trusted keys, tunnels, login and two-factor settings, persistent session references, saved workspaces and metrics. Keep the password and authenticator from the time of the backup. Browser preferences, unsaved edits, remote files, running processes and unattended unlock keys are not included.
 
-To recover, use the same Jumpdeck version. On a fresh installation, set a temporary password first. Save open editors, finish transfers, close other Jumpdeck tabs and back up the current installation. Choose **Restore**, select a trusted `.jumpdeck` file and enter both passwords. Confirming replaces all server data and restarts Jumpdeck, ending plain shells and signing everyone out. Log in with the restored credentials. If the unattended key belongs to another vault, move it aside before logging in to recreate it.
+Use the same Jumpdeck version or newer. Jumpdeck checks and upgrades older backups in isolation before replacing your data. If a backup is damaged or needs a newer database version, the restore stops without changing your installation.
+
+On a fresh installation, set a temporary password first. Save open editors, finish transfers, close other Jumpdeck tabs and back up the current installation. Choose **Restore**, select a trusted `.jumpdeck` file and enter both passwords. Confirming replaces all server data and restarts Jumpdeck, ending plain shells and signing everyone out. Log in with the restored credentials. If the unattended key belongs to another vault, move it aside before logging in to recreate it.
 
 Browser backups support up to 128 MiB encrypted and 1 GiB unpacked. Allow the backup size plus multipart overhead on `/api/restore` at your reverse proxy. For larger installations or recovery without the UI use the separate procedures below. Their archives are not `.jumpdeck` files.
 
