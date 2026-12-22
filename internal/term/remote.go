@@ -141,6 +141,9 @@ func (m *Manager) prepare(ctx context.Context, client *ssh.Client, hostID int64,
 	if sh == "" {
 		sh = "/bin/sh"
 	}
+	if persist == "off" { // promises to leave nothing on the host
+		return remote{launch: sh + " -l"}, nil
+	}
 	// Expanded by the remote shell; no single quotes or backslashes so it survives being quoted again for tmux.
 	switch path.Base(sh) {
 	case "bash":
@@ -174,9 +177,6 @@ func (m *Manager) prepare(ctx context.Context, client *ssh.Client, hostID int64,
 		if err := put(ctx, client, dir+"/shell.sum", []byte(stamp), 0o600); err != nil {
 			return remote{}, err
 		}
-	}
-	if persist == "off" {
-		return r, nil
 	}
 	alive := make(map[string]bool, len(f)-7)
 	for _, name := range f[7:] {

@@ -6,6 +6,8 @@
 //   - tmux: Jumpdeck's own tmux server on the host. Survives the same, but tmux filters the output.
 //   - plain: one SSH channel kept here, with a scrollback ring replayed on reattach.
 //
+// All get shell integration (shell/, in ~/.jumpdeck on the host), except with Persist "off", which writes nothing there.
+//
 // Browsers share one upstream channel per session. Only the writer controls the terminal.
 package term
 
@@ -177,7 +179,7 @@ func NewManager(pool *sshpool.Pool, st *store.Store) (*Manager, error) {
 }
 
 // Create starts a login shell on the host. persist (store.Host.Persist) picks the kind: "agent" falls back to
-// tmux, and both fall back to a plain shell when the host can't run them; "off" is always plain.
+// tmux, and both fall back to a plain shell when the host can't run them; "off" is always a plain login shell.
 func (m *Manager) Create(ctx context.Context, hostID int64, title, persist string, cols, rows int, cwd string) (Info, error) {
 	client, release, err := m.pool.Terminal(ctx, hostID)
 	if err != nil {

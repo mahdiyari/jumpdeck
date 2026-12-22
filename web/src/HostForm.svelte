@@ -3,6 +3,7 @@
   import Modal from './Modal.svelte'
   import CredentialForm from './CredentialForm.svelte'
   import { ui, api, askOk, fail, prefs, type Credential, type Host } from './state.svelte'
+  import { MANUAL } from './util'
 
   // from prefills a new host (duplicate, quick connect); quick: a Quick connect host, named by its address.
   let { host, from, quick = false, title, onclose, onsaved }: {
@@ -156,7 +157,7 @@
         <option value="off">Off</option>
       </select>
     </label>
-    <p class="muted" id="persist-hint">
+    <div class="muted" id="persist-hint">
       {#if f.persist === 'agent'}
         Shells survive Jumpdeck restarts and dropped connections. Jumpdeck copies a small program to ~/.jumpdeck on the host
         (Linux); elsewhere it uses tmux, else a plain shell.
@@ -165,8 +166,18 @@
         placeholders.
       {:else}
         Plain shell: survives page reloads (for 30 minutes), but ends when Jumpdeck restarts or the connection drops.
+        Terminals install nothing on the host, so on most hosts you also lose:
+        <ul>
+          <li>command marks, the command list and command history</li>
+          <li>alerts when a long command finishes</li>
+          <li>Files following the terminal, and new panes opening in its folder</li>
+        </ul>
+        {#if host}
+          What earlier terminals installed stays in ~/.jumpdeck.
+          <a href="{MANUAL}#removing-jumpdeck-from-a-server" target="_blank" rel="noreferrer">How to remove it</a>
+        {/if}
       {/if}
-    </p>
+    </div>
     {#if !quick}<label class="check"><input type="checkbox" bind:checked={f.metricsEnabled} /> Collect stats (CPU, memory, disk)</label>{/if}
     <span role="status" class="wrap" class:error={result && !result.ok} style:color={result?.ok ? 'var(--ok)' : undefined}>
       {testing ? 'Testing SSH login…' : result?.text}

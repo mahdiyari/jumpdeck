@@ -79,11 +79,12 @@
     load(path)
   }
 
-  // Following a terminal: its cd's move this pane along. Offered for a terminal of this host in the same workspace.
+  // Following a terminal: its cd's move this pane along. Offered for a terminal of this host in the same workspace that
+  // reports its folder.
   const linked = $derived(pane.link && paneOf(pane.link)?.type === 'term' ? pane.link : '')
   const linkable = $derived.by(() => {
     const s = spaceOf(pane.key)
-    return s ? leaves(s.layout).find((k) => paneOf(k)?.type === 'term' && paneOf(k)?.hostId === pane.hostId) : undefined
+    return s ? leaves(s.layout).find((k) => paneOf(k)?.type === 'term' && paneOf(k)?.hostId === pane.hostId && termStatus[k]?.cwd) : undefined
   })
   $effect(() => {
     const cwd = linked && termStatus[linked]?.cwd
