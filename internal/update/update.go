@@ -38,7 +38,7 @@ import (
 // Strings, so a build can set them with -ldflags -X.
 var (
 	Version   = "dev"
-	publicKey = "" // written by dev/release.sh key
+	publicKey = "EkDrbJr5Xcwn9WdhkZYTNY2tFAf+rGbF+Cwon77W/yI=" // written by dev/release.sh key
 	source    = "https://github.com/mahdiyari/jumpdeck/releases/latest/download/"
 )
 
