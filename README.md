@@ -4,12 +4,38 @@ ssh but in a browser tab. i got tired of typing `ssh`.
 
 ## install
 
-```sh
-docker run -d --name jumpdeck --restart unless-stopped \
-  -p 127.0.0.1:8080:8080 -v jumpdeck-data:/data ghcr.io/mahdiyari/jumpdeck
+put this in a `compose.yaml`:
+
+```yaml
+services:
+  jumpdeck:
+    image: ghcr.io/mahdiyari/jumpdeck
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      - jumpdeck-data:/data
+
+volumes:
+  jumpdeck-data:
 ```
 
-go to http://localhost:8080. pick a password. done.
+```sh
+docker compose up -d
+docker compose logs   # has your setup code
+```
+
+go to `http://your-server:8080`. paste the code. pick a password. done.
+
+server on the public internet? do [https](MANUAL.md#https) first. it's a different file to paste, same effort.
+
+making a file is too much? ok:
+
+```sh
+docker run -d --name jumpdeck --restart unless-stopped \
+  -p 8080:8080 -v jumpdeck-data:/data ghcr.io/mahdiyari/jumpdeck
+docker logs jumpdeck
+```
 
 ## updates
 
@@ -40,7 +66,7 @@ windows version? if enough people ask. also no promises.
 
 ## is it safe
 
-secrets are encrypted. don't put it on the internet without https. use tailscale, it's less typing.
+secrets are encrypted. at home, plain http is probably fine. anywhere else, [https](MANUAL.md#https). pick whichever way is the least typing.
 
 ## don't
 

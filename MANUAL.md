@@ -6,16 +6,60 @@ Terminals also survive Jumpdeck restarts and dropped connections: Jumpdeck copie
 
 ## Run
 
-```sh
-docker run -d --name jumpdeck --restart unless-stopped \
-  -p 127.0.0.1:8080:8080 -v jumpdeck-data:/data ghcr.io/mahdiyari/jumpdeck
+On a server that is reachable from the internet, use the file in [HTTPS](#https) instead. Otherwise save this as `compose.yaml` in a folder of its own:
+
+```yaml
+services:
+  jumpdeck:
+    image: ghcr.io/mahdiyari/jumpdeck
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      - jumpdeck-data:/data
+
+volumes:
+  jumpdeck-data:
 ```
 
-Open http://127.0.0.1:8080 and set the password. It is published on localhost only; for remote access use Tailscale/WireGuard or an HTTPS reverse proxy (set `JUMPDECK_TRUSTED_PROXY`; uploads come in pieces of up to 8 MB, so allow request bodies of 10 MB, e.g. nginx `client_max_body_size 10m;`). Data lives in the `jumpdeck-data` volume (see [Backup and restore](#backup-and-restore)).
+```sh
+docker compose up -d
+docker compose logs
+```
 
-Without Docker, on Linux (amd64 or arm64): download `jumpdeck-linux-…` from the [latest release](https://github.com/mahdiyari/jumpdeck/releases/latest), save it as `/usr/local/bin/jumpdeck`, make it executable and use the systemd unit in `deploy/`.
+Open `http://your-server:8080`, enter the setup code from the log and choose a password. The code makes sure that only someone with access to the server can claim a new installation. It changes on every start until the password is set, so use the last one in the log. Data lives in the `jumpdeck-data` volume (see [Backup and restore](#backup-and-restore)).
 
-From source with Docker: `docker compose -f deploy/compose.yaml up -d --build` in a clone of this repository. The Compose commands below assume this. Without Docker: `cd web && npm ci && npm run build && cd .. && go generate ./internal/term && go build ./cmd/jumpdeck && ./jumpdeck` (systemd unit in `deploy/`). `go generate` builds the host agent with Rust; it needs `rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl arm-unknown-linux-musleabihf`.
+To change ports or settings later, edit `compose.yaml` and run `docker compose up -d` again. This restarts Jumpdeck, which ends plain shells.
+
+Without a file: `docker run -d --name jumpdeck --restart unless-stopped -p 8080:8080 -v jumpdeck-data:/data ghcr.io/mahdiyari/jumpdeck`, then `docker logs jumpdeck`. Compose puts the folder's name before the volume's, so switching to Compose later starts empty; move your data with a backup.
+
+### Without Docker
+
+On Linux with systemd (amd64 or arm64):
+
+```sh
+arch=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
+sudo curl -fL -o /usr/local/bin/jumpdeck https://github.com/mahdiyari/jumpdeck/releases/latest/download/jumpdeck-linux-$arch
+sudo chmod +x /usr/local/bin/jumpdeck
+sudo curl -fL -o /etc/systemd/system/jumpdeck.service https://raw.githubusercontent.com/mahdiyari/jumpdeck/master/deploy/jumpdeck.service
+sudo systemctl enable --now jumpdeck
+sudo journalctl -u jumpdeck   # has your setup code
+```
+
+It listens on `localhost:8080` only. To open it to the network, run `sudo systemctl edit jumpdeck`, add these lines and run `sudo systemctl restart jumpdeck`:
+
+```ini
+[Service]
+Environment=JUMPDECK_ADDR=0.0.0.0:8080
+```
+
+Data lives in `/var/lib/jumpdeck`.
+
+### From source
+
+With Docker: `docker compose -f deploy/compose.yaml up -d --build` in a clone of this repository; add the same `-f deploy/compose.yaml` to the Compose commands below. Without Docker: `cd web && npm ci && npm run build && cd .. && go generate ./internal/term && go build ./cmd/jumpdeck && ./jumpdeck` (systemd unit in `deploy/`). `go generate` builds the host agent with Rust; it needs `rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl arm-unknown-linux-musleabihf`.
+
+### Settings
 
 | Env var | Default | Purpose |
 |---|---|---|
@@ -25,6 +69,66 @@ From source with Docker: `docker compose -f deploy/compose.yaml up -d --build` i
 | `JUMPDECK_TRUSTED_PROXY` | unset | Reverse-proxy CIDR, for real client IPs and `Secure` cookies |
 
 ssh-agent auth uses `SSH_AUTH_SOCK` (mount the socket into the container to use it there).
+
+## HTTPS
+
+Over plain HTTP, your password and everything in your terminals cross the network unencrypted. Browsers also allow notifications, app install, one-tap paste and capturing Ctrl+W only over HTTPS or on `localhost`. On a home network you trust, HTTP may be fine. Anywhere else, use one of these. All of them keep port 8080 off the network. If a server is public, don't rely on `ufw` to block the port: Docker's published ports bypass it.
+
+### With a domain
+
+Point the domain at your server and open ports 80 and 443. Use this `compose.yaml` with your domain in place of `jump.example.com`. [Caddy](https://caddyserver.com) gets the certificate and renews it.
+
+```yaml
+services:
+  jumpdeck:
+    image: ghcr.io/mahdiyari/jumpdeck
+    restart: unless-stopped
+    environment:
+      JUMPDECK_TRUSTED_PROXY: 172.16.0.0/12
+    volumes:
+      - jumpdeck-data:/data
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    command: caddy reverse-proxy --from jump.example.com --to jumpdeck:8080
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - caddy-data:/data
+
+volumes:
+  jumpdeck-data:
+  caddy-data:
+```
+
+Your login page is then on the internet: turn on two-factor in **Settings → Security**.
+
+### With a proxy you already have
+
+Change the port to `"127.0.0.1:8080:8080"` and set `JUMPDECK_TRUSTED_PROXY` to the address range Jumpdeck sees the proxy at: `172.16.0.0/12` when Jumpdeck runs in Docker, `127.0.0.1/32` when it doesn't. The proxy must pass WebSockets and the `Host` header, and allow request bodies of 10 MB, because uploads come in pieces of up to 8 MB. For nginx:
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection upgrade;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_read_timeout 1h;
+    client_max_body_size 10m;
+}
+```
+
+### Without a domain or open ports
+
+Change the port to `"127.0.0.1:8080:8080"`, then use either:
+
+- **An SSH tunnel**, which needs nothing new. On your computer, run `ssh -N -L 8080:127.0.0.1:8080 you@your-server`, keep it running and open `http://localhost:8080`. SSH encrypts the connection, and browsers treat `localhost` like HTTPS. This is awkward on a phone.
+- **Tailscale**, if you use it already. On the server, run `tailscale serve --bg 8080` and open the address it prints on any of your devices, phones included.
 
 ## Updates
 
@@ -84,14 +188,14 @@ These examples assume Jumpdeck runs directly on a machine. If you use Docker, ap
 
 **L and D:** With the default bridge network, binding to `127.0.0.1` inside Jumpdeck makes the tunnel container-only. To use it from the Docker host:
 
-1. In `deploy/compose.yaml`, keep the web port and uncomment just the tunnel mappings you need under `services.jumpdeck.ports`:
+1. In `compose.yaml`, keep the web port and add just the tunnel mappings you need under `services.jumpdeck.ports`:
    ```yaml
    ports:
-     - "127.0.0.1:8080:8080"    # Jumpdeck web UI
+     - "8080:8080"              # Jumpdeck web UI
      - "127.0.0.1:13000:13000"  # L: dashboard
      - "127.0.0.1:1080:1080"    # D: SOCKS5
    ```
-2. Run `docker compose -f deploy/compose.yaml up -d` from the repository root. Recreating Jumpdeck ends plain shells.
+2. Run `docker compose up -d`. Recreating Jumpdeck ends plain shells.
 3. In **Tunnels**, set **Bind address** to `0.0.0.0` and **Bind port** to `13000` for L or `1080` for D. Keep the L destination unchanged. Save and start the tunnel, then try the table’s URL or command **on the Docker host**.
 
 The first port is on the Docker host; the second must match the tunnel’s bind port. For example, `127.0.0.1:8081:13000` changes the dashboard URL to `http://127.0.0.1:8081`. Keep the host address on loopback. The tunnel itself has no authentication, and other containers on the same network can reach it. Don’t bind to `0.0.0.0` on a native or host-networked installation unless you intend to expose the tunnel.
@@ -117,10 +221,10 @@ Browser backups support up to 128 MiB encrypted and 1 GiB unpacked. Allow the ba
 
 Don't copy `jumpdeck.db` alone while Jumpdeck runs. Recent changes can still be in `jumpdeck.db-wal`. Keep backups private and keep the login password and authenticator from the time of the backup. Store any unattended unlock key separately. Backups don't include remote files or running shells.
 
-**Docker Compose**, from the repository root. This stops Jumpdeck briefly, ending plain shells. The archive includes the database and any remaining write-ahead log, not `/data/key`.
+**Docker Compose**, from the folder with `compose.yaml`. This stops Jumpdeck briefly, ending plain shells. The archive includes the database and any remaining write-ahead log, not `/data/key`.
 
 ```sh
-dc() { docker compose -f deploy/compose.yaml "$@"; }
+dc() { docker compose "$@"; }
 backup=$(mktemp ./jumpdeck-backup.XXXXXXXX)
 cid=$(dc ps -q jumpdeck)
 dc stop jumpdeck &&
@@ -136,7 +240,7 @@ dc start jumpdeck
 Restore into a **fresh** volume. Stop the original instance first so the port is free. Use the same image version or newer. This example uses a separate Compose project and leaves the original volume untouched. Set `backup` to the archive path.
 
 ```sh
-restore() { docker compose -p jumpdeck-restore -f deploy/compose.yaml "$@"; }
+restore() { docker compose -p jumpdeck-restore "$@"; }
 restore create jumpdeck &&
   docker run --rm -i --volumes-from "$(restore ps -aq jumpdeck)" alpine:3.22 sh -ec '
     cd /data
