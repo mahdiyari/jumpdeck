@@ -12,6 +12,8 @@ It does wallpapers. The most important feature.
 
 ![the same overview over an anime wallpaper](docs/wallpaper.webp)
 
+![appearance settings: wallpaper, opacity, blur and terminal themes](docs/settings.webp)
+
 ![add host form](docs/add-host.webp)
 
 ## What it does
