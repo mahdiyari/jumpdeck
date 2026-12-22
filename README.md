@@ -1,12 +1,34 @@
 # jumpdeck
 
-ssh but in a browser tab. i got tired of typing `ssh`.
+SSH but in a browser tab. I got tired of typing `ssh`. Other options also respectfully suck. I wanted something intuitive, bug-free, performant, and non-slop. I'll maintain this actively since I use it daily. The only goal of this app is to satisfy my needs which is accessing and monitoring my servers from all of my devices including my phone.
+
+More features will probably be introduced but the overall vibe is going to be K.I.S.S. since I hate overly complicated stuff.
 
 ![six panes: terminals, files and graphs from four servers](docs/tiling.png)
 
-## install
+![overview of six servers with cpu, memory, disk and load](docs/overview.png)
 
-put this in a `compose.yaml`:
+It does wallpapers. The most important feature.
+
+![the same overview over an anime wallpaper](docs/wallpaper.webp)
+
+![add host form](docs/add-host.webp)
+
+## What it does
+
+- Feature rich terminals that keep running when you close the tab or lose the connection
+- Start on your laptop, continue on your phone. Same terminal
+- Tiling, with workspaces that follow you to every browser
+- File manager. Edit files in place, copy between servers, open as root
+- Live stats, 30 days of graphs, and alerts while it's open
+- Tunnels
+- Command history and snippets
+- Jump hosts, and import from your `~/.ssh/config`
+- Encrypted backups, two-factor login, one-click updates
+
+## Install
+
+Make a directory and put this in a `compose.yaml`:
 
 ```yaml
 services:
@@ -27,11 +49,11 @@ docker compose up -d
 docker compose logs   # has your setup code
 ```
 
-go to `http://your-server:8080`. paste the code. pick a password. done.
+Go to `http://your-server:8080` and set a password. Done :)
 
-server on the public internet? do [https](MANUAL.md#https) first. it's a different file to paste, same effort.
+Server on the public internet? setup [https](MANUAL.md#https).
 
-making a file is too much? ok:
+Or you can just start the docker container without compose:
 
 ```sh
 docker run -d --name jumpdeck --restart unless-stopped \
@@ -39,68 +61,46 @@ docker run -d --name jumpdeck --restart unless-stopped \
 docker logs jumpdeck
 ```
 
-## updates
+## Updates
 
-often. click the button.
+Updates are done manually by clicking update on the web panel.
 
-## what it does
+## Docs
 
-- terminals. close the tab, they keep running. so you can go lie down
-- tiling, so you don't have to alt-tab
-- files. drag them around
-- tunnels
-- graphs, so you can look busy
-- works on your phone, so you don't have to get up
+[Sure](MANUAL.md).
 
-## what it doesn't do
+## Is it safe
 
-other users. plugins. ai. sounded like work.
+Safe as it gets (though nothing is truly "safe"). Secrets are encrypted. At home, plain http should be fine. Anywhere else, use [https](MANUAL.md#https). More about [security](SECURITY.md).
 
-more stars, maybe more features. no promises.
+## Don't
 
-windows version? if enough people ask. also no promises.
+Forget the password. There's no reset. Tradeoff of being secure.
 
-## priorities
+## Priorities
 
-1. no bugs. bugs are work
-2. fast. i hate waiting
-3. simple. see 1
+1. No bugs. No "slop". Thoroughly tested and reviewed code.
+2. Performance
+3. Simple and intuitive
 
-## is it safe
+## Maybe later
 
-secrets are encrypted. at home, plain http is probably fine. anywhere else, [https](MANUAL.md#https). pick whichever way is the least typing. the boring details are [here](SECURITY.md).
+Other users. VNC/RDP. Windows version. AI (a way for your agents to interact with jumpdeck).
 
-## don't
+## Made with
 
-forget the password. there's no reset.
-
-## made with
-
-- go. the server. one file
-- svelte and typescript. the part you look at
+- go. the server.
+- svelte and typescript. web panel.
 - rust. half a megabyte that keeps your shells alive
 - sqlite. so there's no database to set up
 
-xterm.js does the terminals and codemirror does the editor. i wasn't going to write those.
+xterm.js does the terminals and codemirror does the editor.
 
-## docs
+## AI
 
-ugh. [fine](MANUAL.md).
+Of course I used AI. And will continue to do so. Engineering and testing is from me and coding from my lovely agent.
 
-## license
+## License
 
-[apache 2.0](LICENSE). do whatever, just keep the credit. i'm not reading it either.
+[Apache 2.0](LICENSE)
 
-## screenshots
-
-there's one at the top. fine, a few more.
-
-![overview of six servers with cpu, memory, disk and load](docs/overview.png)
-
-it does wallpapers. most important feature.
-
-![the same overview over an anime wallpaper](docs/wallpaper.webp)
-
-adding a server. fill this in once, never again.
-
-![add host form](docs/add-host.webp)
