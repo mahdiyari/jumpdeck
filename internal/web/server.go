@@ -50,7 +50,7 @@ type Server struct {
 
 	mu          sync.Mutex
 	setupCode   string // needed to choose the first password; only the log shows it
-	sessions    map[string]authSession
+	sessions    map[string]*authSession
 	loginMu     sync.Mutex // don't issue sessions with old credentials after revocation
 	fails       map[string][]time.Time
 	totpPending []byte
@@ -68,7 +68,7 @@ type Server struct {
 func New(cfg Config, st *store.Store, v *vault.Vault, pool *sshpool.Pool, terms *term.Manager,
 	tunnels *tunnel.Supervisor, met *metrics.Poller) *Server {
 	s := &Server{cfg: cfg, st: st, v: v, pool: pool, terms: terms, tunnels: tunnels, metrics: met, updates: update.New(cfg.DataDir),
-		sessions: map[string]authSession{}, fails: map[string][]time.Time{}, ids: map[int64]*idNames{}, starting: map[int64]*sessionStarts{}}
+		sessions: map[string]*authSession{}, fails: map[string][]time.Time{}, ids: map[int64]*idNames{}, starting: map[int64]*sessionStarts{}}
 	if _, err := st.User(); err != nil {
 		s.setupCode = rand.Text()[:12]
 		slog.Info("first run: open Jumpdeck in a browser and enter this setup code", "code", s.setupCode)
@@ -93,6 +93,9 @@ func (s *Server) Handler() http.Handler {
 	open("POST /api/auth/login", s.login)
 	open("POST /api/auth/logout", s.logout)
 	authed("POST /api/auth/password", s.changePassword)
+	authed("GET /api/auth/logins", s.listLogins)
+	authed("DELETE /api/auth/logins", s.deleteOtherLogins)
+	authed("DELETE /api/auth/logins/{id}", s.deleteLogin)
 	authed("POST /api/auth/totp/setup", s.totpSetup)
 	authed("POST /api/auth/totp/enable", s.totpEnable)
 	authed("POST /api/auth/totp/disable", s.totpDisable)

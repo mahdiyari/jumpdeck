@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -35,8 +36,12 @@ const (
 )
 
 type authSession struct {
-	ctx    context.Context
-	cancel context.CancelFunc
+	ctx       context.Context
+	cancel    context.CancelFunc
+	id        string // names the login in the API; the token must stay in its cookie
+	userAgent string
+	ip        string // of the last request, like used
+	used      time.Time
 }
 
 func sessionToken(r *http.Request) string {
@@ -50,11 +55,12 @@ func sessionToken(r *http.Request) string {
 func (s *Server) session(r *http.Request) context.Context {
 	token := sessionToken(r)
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	login, ok := s.sessions[token]
-	s.mu.Unlock()
 	if !ok || login.ctx.Err() != nil {
 		return nil
 	}
+	login.ip, login.used = s.clientIP(r), time.Now()
 	return login.ctx
 }
 
@@ -72,7 +78,8 @@ func (s *Server) startSession(w http.ResponseWriter, r *http.Request) {
 	token := hex.EncodeToString(b)
 	ctx, cancel := context.WithTimeout(context.Background(), sessionTTL)
 	s.mu.Lock()
-	s.sessions[token] = authSession{ctx, cancel}
+	s.sessions[token] = &authSession{ctx: ctx, cancel: cancel, id: rand.Text(),
+		userAgent: r.UserAgent(), ip: s.clientIP(r), used: time.Now()}
 	s.mu.Unlock()
 	context.AfterFunc(ctx, func() {
 		s.mu.Lock()
@@ -91,6 +98,44 @@ func (s *Server) revokeOthers(keep string) {
 			login.cancel()
 		}
 	}
+}
+
+func (s *Server) listLogins(w http.ResponseWriter, r *http.Request) error {
+	type row struct {
+		ID        string `json:"id"`
+		UserAgent string `json:"userAgent"`
+		IP        string `json:"ip"`
+		Used      int64  `json:"used"` // Unix milliseconds
+		Current   bool   `json:"current"`
+	}
+	rows := []row{}
+	s.mu.Lock()
+	for token, l := range s.sessions {
+		if l.ctx.Err() == nil {
+			rows = append(rows, row{l.id, l.userAgent, l.ip, l.used.UnixMilli(), token == sessionToken(r)})
+		}
+	}
+	s.mu.Unlock()
+	slices.SortFunc(rows, func(a, b row) int { return int(b.Used - a.Used) })
+	writeJSON(w, 200, rows)
+	return nil
+}
+
+// deleteLogin also closes the terminals of the browser it signs out.
+func (s *Server) deleteLogin(w http.ResponseWriter, r *http.Request) error {
+	s.mu.Lock()
+	for _, l := range s.sessions {
+		if l.id == r.PathValue("id") {
+			l.cancel()
+		}
+	}
+	s.mu.Unlock()
+	return ok(w)
+}
+
+func (s *Server) deleteOtherLogins(w http.ResponseWriter, r *http.Request) error {
+	s.revokeOthers(sessionToken(r))
+	return ok(w)
 }
 
 func (s *Server) fromTrustedProxy(r *http.Request) bool {
@@ -245,7 +290,9 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 	s.Unlock(dek)
-	s.startSession(w, r)
+	if s.session(r) == nil { // else another tab of this browser logged in first
+		s.startSession(w, r)
+	}
 	return ok(w)
 }
 

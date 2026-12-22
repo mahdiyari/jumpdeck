@@ -1,3 +1,13 @@
+// First match wins: Edge and Opera also say Chrome, everything says Safari, iPhones say Mac OS, Android says Linux.
+const browsers = { Edg: 'Edge', OPR: 'Opera', SamsungBrowser: 'Samsung Internet', Firefox: 'Firefox', FxiOS: 'Firefox', Chrome: 'Chrome', CriOS: 'Chrome', Safari: 'Safari' }
+const systems = { Android: 'Android', iPhone: 'iPhone', iPad: 'iPad', Windows: 'Windows', 'Mac OS': 'macOS', CrOS: 'ChromeOS', Linux: 'Linux' }
+
+export function browserName(ua: string) {
+  const find = (names: Record<string, string>) => Object.entries(names).find(([k]) => ua.includes(k))?.[1]
+  const os = find(systems)
+  return (find(browsers) ?? 'Unknown browser') + (os ? ` on ${os}` : '')
+}
+
 export function fmtUptime(sec: number) {
   const d = Math.floor(sec / 86400)
   const h = Math.floor((sec % 86400) / 3600)

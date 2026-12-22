@@ -13,7 +13,7 @@
   import { chime, copyText, fontStack } from './util'
   import { wallpaper, setWallpaper, removeWallpaper } from './wallpaper.svelte'
   import { notify } from './notify'
-  import { HTTPS_GUIDE } from './util'
+  import { browserName, HTTPS_GUIDE } from './util'
   import { checkUpdate, installUpdate, update } from './update.svelte'
   import { fonts, selectedFont, terminalFont } from './fonts.svelte'
   import { actions, hint, rebind, shortcutGroups, type Action } from './term/shortcuts'
@@ -61,6 +61,7 @@
   let totpSetup = $state<{ secret: string; uri: string } | null>(null)
   let totpCode = $state('')
   let totpPw = $state('')
+  let logins = $state<{ id: string; userAgent: string; ip: string; used: number; current: boolean }[]>([])
   let cf = $state<{ cred?: Credential } | null>(null) // the credential form: editing cred, else adding
   let notifyPerm = $state(typeof Notification === 'undefined' ? 'denied' : Notification.permission)
   let recording = $state<Action | null>(null)
@@ -115,12 +116,20 @@
 
   const loadCreds = () => api<Credential[]>('GET', '/api/credentials').then((r) => (creds = r), fail)
   const loadKnown = () => api<Known[]>('GET', '/api/known_hosts').then((r) => (known = r), fail)
+  const loadLogins = () => api<typeof logins>('GET', '/api/auth/logins').then((r) => (logins = r), fail)
 
   onMount(() => {
     api<{ totp: boolean }>('GET', '/api/auth/state').then((s) => (totp = ui.totp = s.totp), fail)
     loadCreds()
     loadKnown()
+    loadLogins()
   })
+
+  async function signOut(title: string, path: string) {
+    if (!await askOk(title, 'Terminals open there disconnect. Agent and tmux sessions keep running.', 'Sign out', true)) return
+    await api('DELETE', path).then(() => toast('Signed out'), fail)
+    loadLogins()
+  }
 
   async function changePassword(e: SubmitEvent) {
     e.preventDefault()
@@ -129,6 +138,7 @@
       await api('POST', '/api/auth/password', { old: pw.old, new: pw.new })
       pw = { old: '', new: '', confirm: '' }
       toast('Password changed')
+      loadLogins()
     } catch (e) {
       fail(e)
     }
@@ -586,6 +596,22 @@
             </div>
           {/if}
         </div>
+
+        <h4>Signed-in browsers</h4>
+        <ul class="list">
+          {#each logins as l (l.id)}
+            {@const name = browserName(l.userAgent)}
+            <li>
+              <div class="info">
+                <strong title={l.userAgent}>{name}</strong>
+                <span class="muted">{l.ip} · last used {new Date(l.used).toLocaleString()}</span>
+              </div>
+              {#if l.current}<span class="pill ok">This browser</span>
+              {:else}<button class="danger" aria-label="Sign out {name}, {l.ip}" onclick={() => signOut(`Sign out ${name}?`, `/api/auth/logins/${l.id}`)}>Sign out</button>{/if}
+            </li>
+          {/each}
+        </ul>
+        {#if logins.length > 1}<div class="foot"><button onclick={() => signOut('Sign out all other browsers?', '/api/auth/logins')}>Sign out all others</button></div>{/if}
       {:else if section === 'backup'}
         <div class="head">
           <h3>Backup & restore</h3>

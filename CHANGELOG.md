@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1
+
+- See which browsers are signed in, and sign out one or all others, in Settings → Security.
+
 ## 0.1.0
 
 The first release.
