@@ -49,6 +49,10 @@ forget the password. there's no reset.
 
 ugh. [fine](MANUAL.md).
 
+## license
+
+[apache 2.0](LICENSE). do whatever, just keep the credit. i'm not reading it either.
+
 ## screenshots
 
 later
