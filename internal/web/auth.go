@@ -248,16 +248,24 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) error {
 	return ok(w)
 }
 
-func (s *Server) checkPassword(pw string) ([]byte, store.User, error) {
+// checkPassword confirms the password of a signed-in browser, under the login's limit on guesses.
+func (s *Server) checkPassword(r *http.Request, pw string) ([]byte, error) {
+	s.loginMu.Lock() // one at a time: parallel guesses would all pass the limit
+	defer s.loginMu.Unlock()
+	ip := s.clientIP(r)
+	if s.limited(ip) {
+		return nil, errf(http.StatusTooManyRequests, "too many attempts; wait a minute")
+	}
 	u, err := s.st.User()
 	if err != nil {
-		return nil, u, err
+		return nil, err
 	}
 	dek, err := vault.Unwrap(pw, u.KDFSalt, u.WrappedDEK)
 	if err != nil {
-		return nil, u, errf(401, "bad password")
+		s.fail(ip)
+		return nil, errf(http.StatusForbidden, "incorrect current password")
 	}
-	return dek, u, nil
+	return dek, nil
 }
 
 func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) error {
@@ -273,7 +281,7 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) error {
 	if len(b.New) < minPassword {
 		return errf(400, "password must be at least %d characters", minPassword)
 	}
-	dek, _, err := s.checkPassword(b.Old)
+	dek, err := s.checkPassword(r, b.Old)
 	if err != nil {
 		return err
 	}
@@ -359,7 +367,7 @@ func (s *Server) totpDisable(w http.ResponseWriter, r *http.Request) error {
 	if err := readJSON(r, &b); err != nil {
 		return err
 	}
-	if _, _, err := s.checkPassword(b.Password); err != nil {
+	if _, err := s.checkPassword(r, b.Password); err != nil {
 		return err
 	}
 	if err := s.st.SetTOTP(nil); err != nil {

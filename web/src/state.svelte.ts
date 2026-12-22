@@ -238,7 +238,7 @@ export function fail(e: unknown) {
 }
 
 // 401 on these means "wrong password", not "session expired".
-const credPaths = ['/api/auth/login', '/api/auth/setup', '/api/auth/password', '/api/auth/totp/disable']
+const credPaths = ['/api/auth/login', '/api/auth/setup']
 
 const prompts = new Map<string, Promise<boolean>>()
 

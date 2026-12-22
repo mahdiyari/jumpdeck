@@ -34,22 +34,6 @@ func (b *compressedBackup) Write(p []byte) (int, error) {
 	return b.Buffer.Write(p)
 }
 
-func (s *Server) backupPassword(r *http.Request, password string) error {
-	ip := s.clientIP(r)
-	if s.limited(ip) {
-		return errf(429, "too many attempts; wait a minute")
-	}
-	if _, _, err := s.checkPassword(password); err != nil {
-		var he httpError
-		if errors.As(err, &he) && he.code == 401 {
-			s.fail(ip)
-			return errf(403, "incorrect current password")
-		}
-		return err
-	}
-	return nil
-}
-
 func (s *Server) backup(w http.ResponseWriter, r *http.Request) error {
 	var b passwordBody
 	if err := readJSON(r, &b); err != nil {
@@ -59,7 +43,7 @@ func (s *Server) backup(w http.ResponseWriter, r *http.Request) error {
 		return errf(409, "a backup or restore is already in progress")
 	}
 	defer s.backupMu.Unlock()
-	if err := s.backupPassword(r, b.Password); err != nil {
+	if _, err := s.checkPassword(r, b.Password); err != nil {
 		return err
 	}
 	dir, err := os.MkdirTemp(s.cfg.DataDir, ".backup-")
@@ -127,7 +111,7 @@ func (s *Server) restore(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if err := s.backupPassword(r, string(current)); err != nil {
+	if _, err := s.checkPassword(r, string(current)); err != nil {
 		return err
 	}
 	password, err := read("backupPassword", 16<<10)
