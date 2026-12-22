@@ -635,7 +635,9 @@ func resolveTarget(sc *sftp.Client, name string) (string, error) {
 	return name, nil
 }
 
-func partName(name, id string) string { return path.Join(path.Dir(name), "."+path.Base(name)+".jdpart-"+id) }
+func partName(name, id string) string {
+	return path.Join(path.Dir(name), "."+path.Base(name)+".jdpart-"+id)
+}
 
 // startWrite opens a temp file next to name (named by id) that already has an existing file's owner and mode. Where
 // that can't work (no write access to the folder, an owner the temp file can't take), f is nil: only overwriting name

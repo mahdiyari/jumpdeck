@@ -45,13 +45,13 @@ const (
 )
 
 const (
-	detachedTTL = 30 * time.Minute
-	chunkSize   = 32 << 10
-	pingEvery   = 20 * time.Second
-	killTimeout = 30 * time.Second // ending sessions, dialing the host included
+	detachedTTL     = 30 * time.Minute
+	chunkSize       = 32 << 10
+	pingEvery       = 20 * time.Second
+	killTimeout     = 30 * time.Second // ending sessions, dialing the host included
 	setupTimeout    = 20 * time.Second // one command on a host, which a dead network home can hang
 	transferTimeout = time.Minute      // uploading the agent, reading a session's replay
-	writerStall = 3 * time.Second  // less than the agent's WRITE_TIMEOUT, which hangs up
+	writerStall     = 3 * time.Second  // less than the agent's WRITE_TIMEOUT, which hangs up
 )
 
 // Close codes of the session WebSocket.
