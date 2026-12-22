@@ -7,12 +7,15 @@ Terminals also survive Jumpdeck restarts and dropped connections: Jumpdeck copie
 ## Run
 
 ```sh
-docker compose -f deploy/compose.yaml up -d --build
+docker run -d --name jumpdeck --restart unless-stopped \
+  -p 127.0.0.1:8080:8080 -v jumpdeck-data:/data ghcr.io/mahdiyari/jumpdeck
 ```
 
 Open http://127.0.0.1:8080 and set the password. It is published on localhost only; for remote access use Tailscale/WireGuard or an HTTPS reverse proxy (set `JUMPDECK_TRUSTED_PROXY`; uploads come in pieces of up to 8 MB, so allow request bodies of 10 MB, e.g. nginx `client_max_body_size 10m;`). Data lives in the `jumpdeck-data` volume (see [Backup and restore](#backup-and-restore)).
 
-Without Docker: `cd web && npm ci && npm run build && cd .. && go generate ./internal/term && go build ./cmd/jumpdeck && ./jumpdeck` (systemd unit in `deploy/`). `go generate` builds the host agent with Rust; it needs `rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl arm-unknown-linux-musleabihf`.
+Without Docker, on Linux (amd64 or arm64): download `jumpdeck-linux-…` from the [latest release](https://github.com/mahdiyari/jumpdeck/releases/latest), save it as `/usr/local/bin/jumpdeck`, make it executable and use the systemd unit in `deploy/`.
+
+From source with Docker: `docker compose -f deploy/compose.yaml up -d --build` in a clone of this repository. The Compose commands below assume this. Without Docker: `cd web && npm ci && npm run build && cd .. && go generate ./internal/term && go build ./cmd/jumpdeck && ./jumpdeck` (systemd unit in `deploy/`). `go generate` builds the host agent with Rust; it needs `rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl arm-unknown-linux-musleabihf`.
 
 | Env var | Default | Purpose |
 |---|---|---|
@@ -22,6 +25,14 @@ Without Docker: `cd web && npm ci && npm run build && cd .. && go generate ./int
 | `JUMPDECK_TRUSTED_PROXY` | unset | Reverse-proxy CIDR, for real client IPs and `Secure` cookies |
 
 ssh-agent auth uses `SSH_AUTH_SOCK` (mount the socket into the container to use it there).
+
+## Updates
+
+Jumpdeck asks GitHub once a day, while it is open in a browser, whether there is a new release. Turn that off in **Settings → Updates**. When there is one, **Update** downloads it, checks its signature and restarts Jumpdeck. You log in again. Plain shells end; agent and tmux sessions keep running.
+
+If the new version doesn't start, Jumpdeck goes back to the previous one, with the database as it was before the update. After a crash that takes a restart, which Docker's restart policy and the systemd unit do by themselves.
+
+Updates are kept in `update/` in the data directory, and the installed binary or image starts them from there, so that directory must allow running programs. The systemd unit needs its `ExecPaths` line for this; add it if yours is older. Pulling a newer image works too: the newer of the two runs. Builds from source don't update themselves.
 
 ## Managing hosts and transfers
 

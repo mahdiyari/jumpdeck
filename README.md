@@ -5,16 +5,15 @@ ssh but in a browser tab. i got tired of typing `ssh`.
 ## install
 
 ```sh
-git clone https://github.com/mahdiyari/jumpdeck
-cd jumpdeck
-docker compose -f deploy/compose.yaml up -d --build
+docker run -d --name jumpdeck --restart unless-stopped \
+  -p 127.0.0.1:8080:8080 -v jumpdeck-data:/data ghcr.io/mahdiyari/jumpdeck
 ```
 
 go to http://localhost:8080. pick a password. done.
 
 ## updates
 
-often. it's the one thing i'm not lazy about. `git pull`, then run the docker line again.
+often. click the button.
 
 ## what it does
 
