@@ -174,8 +174,12 @@ type passwordBody struct {
 	TOTP     string `json:"totp"`
 }
 
+// setup asks for the code from the log even on localhost: behind a reverse proxy, every visitor looks local.
 func (s *Server) setup(w http.ResponseWriter, r *http.Request) error {
-	var b passwordBody
+	var b struct {
+		passwordBody
+		Code string `json:"code"`
+	}
 	if err := readJSON(r, &b); err != nil {
 		return err
 	}
@@ -186,6 +190,14 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) error {
 	defer s.loginMu.Unlock()
 	if _, err := s.st.User(); err == nil {
 		return errf(409, "already set up")
+	}
+	ip := s.clientIP(r)
+	if s.limited(ip) {
+		return errf(http.StatusTooManyRequests, "too many attempts")
+	}
+	if subtle.ConstantTimeCompare([]byte(strings.ToUpper(strings.TrimSpace(b.Code))), []byte(s.setupCode)) != 1 {
+		s.fail(ip)
+		return errf(401, "wrong setup code; use the last one in Jumpdeck's log")
 	}
 	dek, wr := vault.Create(b.Password)
 	if err := s.st.CreateUser(store.User{KDFSalt: wr.Salt, WrappedDEK: wr.WrappedDEK, DEKCheck: wr.DEKCheck}); err != nil {

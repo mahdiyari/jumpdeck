@@ -2,11 +2,13 @@
   import { tick } from 'svelte'
   import { ui, api, ApiError } from './state.svelte'
   import { viewport } from './viewport.svelte'
+  import { HTTPS_GUIDE } from './util'
 
   const setup = ui.view === 'setup'
   let password = $state('')
   let confirm = $state('')
   let code = $state('')
+  let setupCode = $state('')
   let err = $state('')
   let busy = $state(false)
   let needTotp = $state(ui.totp)
@@ -19,7 +21,7 @@
     if (setup && password !== confirm) return (err = 'Passwords do not match')
     busy = true
     try {
-      if (setup) await api('POST', '/api/auth/setup', { password })
+      if (setup) await api('POST', '/api/auth/setup', { password, code: setupCode })
       else await api('POST', '/api/auth/login', needTotp && code ? { password, totp: code } : { password })
       ui.view = 'main'
     } catch (e) {
@@ -41,13 +43,22 @@
     <h1>Jumpdeck</h1>
     <!-- The vault has one account; give password managers a stable name across setup and login. -->
     <input hidden name="username" autocomplete="username" value="Jumpdeck" />
-    {#if setup}<p class="muted">First run: choose the password that protects this workspace. To recover an installation, set a temporary password here, then open Settings → Backup & restore.</p>{/if}
+    {#if !isSecureContext}<p class="warning">This page isn't using HTTPS. On a network you don't trust, others could read your password. <a href={HTTPS_GUIDE} target="_blank" rel="noreferrer">Set up HTTPS</a></p>{/if}
+    {#if setup}
+      <p class="muted">First run: enter the setup code from Jumpdeck's log and choose the password that protects this workspace. To recover an installation, set a temporary password here, then open Settings → Backup & restore.</p>
+      <label>
+        Setup code
+        <!-- svelte-ignore a11y_autofocus -->
+        <input class="mono" name="setup-code" bind:value={setupCode} required autocomplete="off" autocapitalize="characters" spellcheck="false" enterkeyhint="next" autofocus={!viewport.handheld} />
+        <span>Shown by <code>docker compose logs</code>, <code>docker logs jumpdeck</code> or <code>journalctl -u jumpdeck</code>.</span>
+      </label>
+    {/if}
     {#if ui.view === 'reauth'}<p class="muted">Session expired. Log in to continue. Unsaved edits are still open; save them after logging in.</p>{/if}
     <label>
       Password
       <!-- svelte-ignore a11y_autofocus -->
       <input type="password" name="password" bind:value={password} required minlength={setup ? 8 : undefined}
-        autocomplete={setup ? 'new-password' : 'current-password'} enterkeyhint={setup || needTotp ? 'next' : 'go'} autofocus={!viewport.handheld} />
+        autocomplete={setup ? 'new-password' : 'current-password'} enterkeyhint={setup || needTotp ? 'next' : 'go'} autofocus={!setup && !viewport.handheld} />
     </label>
     {#if setup}
       <label>Confirm password <input type="password" name="confirm-password" bind:value={confirm} required autocomplete="new-password" enterkeyhint="go" /></label>

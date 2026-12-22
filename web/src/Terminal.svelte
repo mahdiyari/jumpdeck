@@ -1070,7 +1070,7 @@
   {#if pasteField}
     <Modal title="Paste into {paneLabel(pane)}" onclose={() => { pasteField = false; pasteText = '' }}>
       <form class="form" onsubmit={pasteFromField}>
-        <p class="muted">This browser doesn't let Jumpdeck read the clipboard. Paste here, then send it to the terminal.</p>
+        <p class="muted">{isSecureContext ? "This browser doesn't let Jumpdeck read the clipboard." : 'Browsers allow reading the clipboard only over HTTPS.'} Paste here, then send it to the terminal.</p>
         <!-- svelte-ignore a11y_autofocus (the dialog's only field, opened by the user's own action) -->
         <textarea bind:value={pasteText} rows="5" aria-label="Text to paste" spellcheck="false" autocomplete="off" autocapitalize="off" autofocus></textarea>
         <div class="row end">

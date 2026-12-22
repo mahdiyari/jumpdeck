@@ -4,6 +4,7 @@ package web
 import (
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -48,6 +49,7 @@ type Server struct {
 	updates *update.Updater
 
 	mu          sync.Mutex
+	setupCode   string // needed to choose the first password; only the log shows it
 	sessions    map[string]authSession
 	loginMu     sync.Mutex // don't issue sessions with old credentials after revocation
 	fails       map[string][]time.Time
@@ -65,8 +67,13 @@ type Server struct {
 
 func New(cfg Config, st *store.Store, v *vault.Vault, pool *sshpool.Pool, terms *term.Manager,
 	tunnels *tunnel.Supervisor, met *metrics.Poller) *Server {
-	return &Server{cfg: cfg, st: st, v: v, pool: pool, terms: terms, tunnels: tunnels, metrics: met, updates: update.New(cfg.DataDir),
+	s := &Server{cfg: cfg, st: st, v: v, pool: pool, terms: terms, tunnels: tunnels, metrics: met, updates: update.New(cfg.DataDir),
 		sessions: map[string]authSession{}, fails: map[string][]time.Time{}, ids: map[int64]*idNames{}, starting: map[int64]*sessionStarts{}}
+	if _, err := st.User(); err != nil {
+		s.setupCode = rand.Text()[:12]
+		slog.Info("first run: open Jumpdeck in a browser and enter this setup code", "code", s.setupCode)
+	}
+	return s
 }
 
 func (s *Server) Handler() http.Handler {

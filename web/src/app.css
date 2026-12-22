@@ -79,6 +79,7 @@ h1 { font-size: 20px; }
 h2 { font-size: 14px; }
 h3 { font-size: 13px; margin: 0 0 8px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
 code, .mono { font-family: var(--mono); font-size: 12px; }
+a { color: var(--accent); }
 .muted { color: var(--muted); }
 .error { color: var(--bad); }
 .warning { color: var(--warn); border-left: 3px solid var(--warn); padding: 4px 8px; margin: 0; background: color-mix(in srgb, var(--warn) 8%, transparent); }

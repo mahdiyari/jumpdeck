@@ -8,7 +8,8 @@ trap 'rm -f "$jar"' EXIT
 api() { curl -sS -b "$jar" -c "$jar" -H 'Content-Type: application/json' -X "$1" "$URL$2" ${3:+-d "$3"}; }
 
 for _ in $(seq 50); do curl -fs "$URL/api/auth/state" >/dev/null && break; sleep 0.2; done
-api POST /api/auth/setup "{\"password\":\"$PASS\"}" >/dev/null || true
+code=$(docker compose -f "$(dirname "$0")/compose.yaml" logs jumpdeck | sed -n 's/.*setup code code=//p' | tail -1)
+api POST /api/auth/setup "{\"password\":\"$PASS\",\"code\":\"$code\"}" >/dev/null || true
 api POST /api/auth/login "{\"password\":\"$PASS\"}" >/dev/null
 cred=$(api GET /api/credentials | jq -r 'map(select(.name == "dev"))[0].id // empty')
 [ -n "$cred" ] || cred=$(api POST /api/credentials '{"name":"dev","kind":"password","secret":"dev"}' | jq -r .id)

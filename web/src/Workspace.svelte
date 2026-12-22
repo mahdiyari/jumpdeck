@@ -219,7 +219,7 @@
     function unavailable() {
       if (!document.fullscreenElement) return
       const key = hint('sendCtrlW')
-      toast(`Browser shortcuts not captured.${key ? ` Use ${key} for Ctrl+W.` : ''}`)
+      toast(`Browser shortcuts not captured${isSecureContext ? '' : ': this needs HTTPS'}.${key ? ` Use ${key} for Ctrl+W.` : ''}`)
     }
     if (!keyboard?.lock) return untrack(unavailable)
     keyboard.lock(['KeyW', 'KeyT', 'KeyN']).catch(unavailable)

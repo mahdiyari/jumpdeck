@@ -13,6 +13,7 @@
   import { chime, copyText, fontStack } from './util'
   import { wallpaper, setWallpaper, removeWallpaper } from './wallpaper.svelte'
   import { notify } from './notify'
+  import { HTTPS_GUIDE } from './util'
   import { checkUpdate, installUpdate, update } from './update.svelte'
   import { fonts, selectedFont, terminalFont } from './fonts.svelte'
   import { actions, hint, rebind, shortcutGroups, type Action } from './term/shortcuts'
@@ -428,7 +429,8 @@
             <div class="text">
               <strong>Notify when long commands finish</strong>
               <span class="muted">A desktop notification when a command running 10 s or more finishes while Jumpdeck is in the background.</span>
-              {#if notifyPerm === 'denied'}<span class="warn-text">Notifications are blocked for this site; allow them in the browser's site settings.</span>{/if}
+              {#if !isSecureContext}<span class="warn-text">Browsers allow notifications only over HTTPS. <a href={HTTPS_GUIDE} target="_blank" rel="noreferrer">Set up HTTPS</a></span>
+              {:else if notifyPerm === 'denied'}<span class="warn-text">Notifications are blocked for this site; allow them in the browser's site settings.</span>{/if}
             </div>
             <div class="ctl">
               <button aria-label="Test notification" onclick={testNotify} disabled={notifyPerm === 'denied'} title={notifyPerm === 'denied' ? 'Notifications are blocked for this site' : undefined}>Test</button>
@@ -730,7 +732,6 @@
   button.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--bad) 12%, transparent); border-color: var(--bad); }
 
   .notes { white-space: pre-wrap; overflow-wrap: anywhere; }
-  a { color: var(--accent); }
   .binding { padding-block: 8px; }
   .binding button { font-family: var(--mono); min-width: 160px; }
   .preview { border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; margin-bottom: 16px; overflow: hidden; }
