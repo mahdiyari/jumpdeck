@@ -1,0 +1,113 @@
+# Jumpdeck with six small VMs to film: `dev/demo/up.sh`, then http://demo.localhost:18081 (password: dev-password-123).
+# Needs /dev/kvm and about 9 GB of free memory. The first start downloads 2.6 GB of system images.
+# Pause with `docker compose -f dev/demo/compose.yaml stop`, continue with up.sh, delete everything with `down -v`
+# (without -v the downloaded images stay). To pick up code changes: `down`, `build`, then up.sh.
+# demo.localhost keeps its login cookie apart from a Jumpdeck on localhost.
+name: jumpdeck-demo
+
+x-vm: &vm
+  build: vm
+  image: jumpdeck-demo-vm
+  devices: [/dev/kvm]
+  volumes: ["images:/images", "./guest:/guest:ro"]
+  healthcheck:
+    test: grep -q demo-ready /vm/console.log
+    interval: 5s
+    start_period: 20m
+
+services:
+  jumpdeck:
+    build:
+      context: ../..
+      dockerfile: deploy/Dockerfile
+    image: jumpdeck:dev
+    ports: ["127.0.0.1:18081:8080"]
+
+  # Visitors of the shop: hermes proxies them to zeus, whose load follows their number.
+  traffic:
+    build: vm
+    image: jumpdeck-demo-vm
+    entrypoint: [python3, -u, /guest/traffic.py]
+    volumes: ["./guest:/guest:ro"]
+    init: true
+
+  olympus: # jump host, the only one on hades's network
+    <<: *vm
+    environment:
+      NAME: olympus
+      IMAGE: &debian https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2
+      CPU: Intel(R) Xeon(R) E-2388G # no "CPU @ …GHz" in these names: btop would show only "@"
+      SMP: 1
+      MEM: 1024
+      DISK: 40G
+    networks:
+      default: { aliases: [olympus.lan] }
+      vault:
+
+  zeus:
+    <<: *vm
+    environment:
+      NAME: zeus
+      IMAGE: https://cloud-images.ubuntu.com/resolute/current/resolute-server-cloudimg-amd64.img
+      CPU: Intel(R) Xeon(R) Platinum 8488C
+      SMP: 2
+      MEM: 2048
+      DISK: 80G
+      PORTS: 22 8080
+    networks:
+      default: { aliases: [zeus.lan] }
+
+  athena:
+    <<: *vm
+    environment:
+      NAME: athena
+      IMAGE: https://dl.fedoraproject.org/pub/fedora/linux/releases/44/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-44-1.7.x86_64.qcow2
+      CPU: Intel(R) Xeon(R) Gold 6338
+      SMP: 2
+      MEM: 2048
+      DISK: 120G
+    networks:
+      default: { aliases: [athena.lan] }
+
+  hermes:
+    <<: *vm
+    environment:
+      NAME: hermes
+      IMAGE: https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/cloud/alpine-3.25.1-x86_64-cloudinit-r0.qcow2
+      CPU: Intel(R) Xeon(R) Silver 4314
+      SMP: 1
+      MEM: 768
+      DISK: 20G
+      PORTS: 22 80
+    networks:
+      default: { aliases: [hermes.lan] }
+
+  poseidon:
+    <<: *vm
+    environment:
+      NAME: poseidon
+      IMAGE: https://dl.rockylinux.org/pub/rocky/9/images/x86_64/Rocky-9-GenericCloud-Base.latest.x86_64.qcow2
+      CPU: Intel(R) Xeon(R) Platinum 8375C
+      SMP: 2
+      MEM: 2048
+      DISK: 200G
+    networks:
+      default: { aliases: [poseidon.lan] }
+
+  hades:
+    <<: *vm
+    environment:
+      NAME: hades
+      IMAGE: *debian
+      CPU: Intel(R) Xeon(R) Bronze 3408U
+      SMP: 1
+      MEM: 1024
+      DISK: 500G
+    networks:
+      vault: { aliases: [hades.lan] }
+
+networks:
+  vault:
+
+volumes:
+  images:

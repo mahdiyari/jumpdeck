@@ -1,0 +1,43 @@
+#!/usr/bin/python3
+"""Shop API: products, cart and checkout as JSON."""
+import hashlib
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+PRODUCTS = [
+    {"id": i, "name": name, "price": price, "stock": (i * 37) % 90, "text": f"{name}, made on Olympus. " * 40}
+    for i, (name, price) in enumerate(
+        [("Winged sandals", 129), ("Aegis shield", 899), ("Bronze trident", 450), ("Lightning bolt", 999),
+         ("Golden fleece", 640), ("Amphora", 75), ("Laurel wreath", 35), ("Owl figurine", 28)], 1)
+]
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self):
+        if self.path != "/health":
+            hashlib.pbkdf2_hmac("sha256", b"session", b"shop", 60_000)  # check the signed session
+        part = self.path.strip("/").split("/")
+        if part[0] in ("", "products") and len(part) == 1:
+            self.reply(200, PRODUCTS)
+        elif part[0] == "products" and part[1].isdigit() and 1 <= int(part[1]) <= len(PRODUCTS):
+            self.reply(200, PRODUCTS[int(part[1]) - 1])
+        elif part[0] in ("cart", "checkout", "health"):
+            self.reply(200, {"ok": True})
+        else:
+            self.reply(404, {"error": "not found"})
+
+    def reply(self, status, body):
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *args):
+        pass  # nginx on hermes keeps the access log
+
+
+ThreadingHTTPServer(("", 8080), Handler).serve_forever()
