@@ -59,7 +59,7 @@
 </div>
 
 <style>
-  .overview { overflow: auto; padding: 16px; background: var(--bg); display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 250px), 1fr)); gap: 12px; align-content: start; }
+  .overview { overflow: auto; padding: 16px; background: var(--pane-bg); display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 250px), 1fr)); gap: 12px; align-content: start; }
   /* A button sizes to its content, not its grid cell: width 100% holds it to the cell so long text gets an ellipsis. */
   .card { width: 100%; min-width: 0; display: flex; flex-direction: column; gap: 6px; padding: 12px 14px; text-align: left; white-space: normal; background: var(--bg2); border: 1px solid var(--line); border-radius: 8px; }
   .card:hover:not(:disabled) { background: var(--bg2); border-color: var(--muted); }

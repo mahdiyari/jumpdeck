@@ -15,6 +15,7 @@
   import { Terminal } from '@xterm/xterm'
   import { FitAddon } from '@xterm/addon-fit'
   import { WebglAddon } from '@xterm/addon-webgl'
+  import { wallpaper } from './wallpaper.svelte'
   import { WebLinksAddon } from '@xterm/addon-web-links'
   import { UnicodeGraphemesAddon } from '@xterm/addon-unicode-graphemes'
   import { ClipboardAddon } from '@xterm/addon-clipboard'
@@ -74,6 +75,8 @@
   let keyHeight = $state(0)
   let lastTyped = -Infinity
   const theme = $derived(termTheme())
+  // Over a wallpaper .term-wrap paints the translucent background; xterm painting it too would double it.
+  const xtermTheme = $derived(wallpaper.url ? { ...theme, background: `${theme.background}00` } : theme)
 
   let term = $state.raw<Terminal>()!
   let fit: FitAddon
@@ -687,7 +690,8 @@
     letterSpacing: prefs.letterSpacing,
     minimumContrastRatio: prefs.minimumContrastRatio,
     screenReaderMode: prefs.screenReaderMode,
-    theme,
+    allowTransparency: !!wallpaper.url,
+    theme: xtermTheme,
     cursorStyle: prefs.cursorStyle,
     cursorBlink: prefs.cursorBlink && !viewport.reducedMotion,
     scrollback: prefs.scrollback,
@@ -1044,7 +1048,7 @@
 
 </script>
 
-<div class="term-wrap" class:measuring class:sync={!!peers} class:mobile={viewport.mobile} style:background={theme.background} style:--pred-bg={theme.background} style:--pred-fg={theme.foreground} style:--keys-height="{keyHeight}px">
+<div class="term-wrap" class:measuring class:sync={!!peers} class:mobile={viewport.mobile} style:background="color-mix(in srgb, {theme.background} var(--pane-opacity), transparent)" style:--pred-bg={theme.background} style:--pred-fg={theme.foreground} style:--keys-height="{keyHeight}px">
   <div class="term" class:viewing bind:this={el} role="region" aria-label="Terminal on {paneLabel(pane)}, {viewing ? 'view only' : 'drop files to upload'}" ondragover={dragover} ondrop={drop}>
     {#if viewing && viewport.mobile}
       <div class="drawn"><p>Shown at the size of the window typing into it.<br>Take over to fit this screen.</p></div>

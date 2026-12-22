@@ -11,6 +11,7 @@
   import CredentialForm from './CredentialForm.svelte'
   import { ui, api, askOk, fail, toast, prefs, defaultPrefs, systemFont, themes, termTheme, type Credential, type TermPrefs } from './state.svelte'
   import { chime, copyText, fontStack } from './util'
+  import { wallpaper, setWallpaper, removeWallpaper } from './wallpaper.svelte'
   import { notify } from './notify'
   import { fonts, selectedFont, terminalFont } from './fonts.svelte'
   import { actions, hint, rebind, shortcutGroups, type Action } from './term/shortcuts'
@@ -74,6 +75,7 @@
   const palette = (k: ThemeKey) => ({ ...ansi, ...termTheme(k) })
 
   const isCustom = () => prefs.fontFamily !== systemFont && !selectedFont(prefs.fontFamily)
+  let picker = $state<HTMLInputElement>()!
   let customFont = $state(isCustom())
   const p = $derived(palette(prefs.theme))
   const filteredKnown = $derived(known.filter((k) => `${k.host}:${k.port} ${k.keyType} ${k.fingerprint}`.toLowerCase().includes(knownFilter.toLowerCase())))
@@ -214,6 +216,38 @@
           </div>
         </div>
 
+        <h4>Wallpaper</h4>
+        <div class="box">
+          <div class="item">
+            <div class="text"><strong>Image</strong><span class="muted">Shown behind see-through panes. Kept in this browser only, not in backups. Easiest to read with a dark image on a dark theme, or a light one on a light theme.</span></div>
+            <div class="ctl">
+              {#if wallpaper.url}<button onclick={() => removeWallpaper().catch(fail)}>Remove</button>{/if}
+              <button onclick={() => picker.click()}>{wallpaper.url ? 'Change…' : 'Choose image…'}</button>
+              <input type="file" accept="image/*" hidden bind:this={picker} onchange={() => {
+                const f = picker.files?.[0]
+                picker.value = ''
+                if (f) setWallpaper(f).catch(fail)
+              }} />
+            </div>
+          </div>
+          {#if wallpaper.url}
+            <div class="item">
+              <div class="text"><strong>Pane opacity</strong><span class="muted">Lower shows more of the image.</span></div>
+              <div class="ctl">
+                <input type="range" min="60" max="100" aria-label="Pane opacity" bind:value={prefs.paneOpacity} />
+                <span class="val">{prefs.paneOpacity}%</span>
+              </div>
+            </div>
+            <div class="item">
+              <div class="text"><strong>Blur</strong></div>
+              <div class="ctl">
+                <input type="range" min="0" max="40" aria-label="Wallpaper blur" bind:value={prefs.wallpaperBlur} />
+                <span class="val">{prefs.wallpaperBlur}px</span>
+              </div>
+            </div>
+          {/if}
+        </div>
+
         <h4>Terminal</h4>
 
         <div
@@ -334,7 +368,7 @@
           </div>
         </div>
         <div class="foot">
-          <button onclick={() => reset(['uiTheme', 'theme', 'fontFamily', 'fontSize', 'fontWeight', 'lineHeight', 'letterSpacing', 'minimumContrastRatio', 'cursorStyle', 'cursorBlink', 'ligatures'])}>Reset appearance</button>
+          <button onclick={() => reset(['uiTheme', 'theme', 'paneOpacity', 'wallpaperBlur', 'fontFamily', 'fontSize', 'fontWeight', 'lineHeight', 'letterSpacing', 'minimumContrastRatio', 'cursorStyle', 'cursorBlink', 'ligatures'])}>Reset appearance</button>
         </div>
       {:else if section === 'terminal'}
         <div class="head"><h3>Terminal</h3><p class="muted">Behavior of terminals in this browser.</p></div>

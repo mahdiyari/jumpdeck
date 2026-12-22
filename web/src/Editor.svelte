@@ -92,7 +92,7 @@
     ])
     const mix = (v: string, pct: number) => `color-mix(in srgb, var(${v}) ${pct}%, transparent)`
     const theme = EditorView.theme({
-      '&': { height: '100%', color: 'var(--fg)', backgroundColor: 'var(--bg)' },
+      '&': { height: '100%', color: 'var(--fg)', backgroundColor: 'transparent' },
       '.cm-scroller': { fontFamily: 'var(--mono)', lineHeight: '1.45' },
       '.cm-content': { caretColor: 'var(--fg)' },
       '.cm-cursor, .cm-dropCursor': { borderLeftColor: 'var(--fg)' },
@@ -380,7 +380,7 @@
 </div>
 
 <style>
-  .editor { display: flex; flex-direction: column; background: var(--bg); }
+  .editor { display: flex; flex-direction: column; background: var(--pane-bg); }
   :global([data-cramped]) .mobile .toolbar, :global([data-cramped]) .edit-tools { display: none; }
   .toolbar { flex-wrap: nowrap; }
   .path { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: 12px; }

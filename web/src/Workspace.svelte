@@ -2,6 +2,7 @@
   import { onMount, tick, untrack } from 'svelte'
   import { ui, api, fail, toast, hostName, termStatus, dirOf, prefs, askOk, askText, ApiError, type Host, type HostMetrics, type Session, type TermStatus } from './state.svelte'
   import { workspaceConflict, workspaceSaveError, resolveConflict } from './workspace-save'
+  import { wallpaper } from './wallpaper.svelte'
   import { hint, shortcut } from './term/shortcuts'
   import { terms } from './term/registry'
   import { forgetWindow } from './term/history'
@@ -847,7 +848,10 @@
     {/if}
   </div>
 {:else}
-<div class="layout">
+<div class="layout" style:--pane-opacity={wallpaper.url ? `${prefs.paneOpacity}%` : null}>
+  {#if wallpaper.url}
+    <div class="wallpaper" style:background-image="url({wallpaper.url})" style:--blur="{prefs.wallpaperBlur}px"></div>
+  {/if}
   {#snippet hostBrowser()}
   <aside class="sidebar" class:mobile-hosts={mobile} inert={loggingOut}>
     {#if !mobile}

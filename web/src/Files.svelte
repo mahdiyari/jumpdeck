@@ -845,7 +845,7 @@
   .paste { display: flex; align-items: center; gap: 6px; padding: 4px 8px; border-top: 1px solid var(--line); background: var(--bg2); }
   .paste span { flex: 1; min-width: 0; overflow-wrap: anywhere; max-height: 4.5em; overflow: auto; }
   .paste button { flex: none; }
-  .status { display: flex; gap: 6px; padding: 2px 10px; border-top: 1px solid var(--line); font-size: 12px; background: var(--bg2); white-space: nowrap; overflow: hidden; }
+  .status { display: flex; gap: 6px; padding: 2px 10px; border-top: 1px solid var(--line); font-size: 12px; background: var(--bar-bg); white-space: nowrap; overflow: hidden; }
   .perms { width: auto; margin-bottom: 8px; }
   .perms td, .perms th { text-align: center; border: 0; position: static; background: none; }
   .perms th[scope='row'] { text-align: left; }

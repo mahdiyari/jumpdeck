@@ -84,6 +84,8 @@ export type TermPrefs = {
   shortcutScheme: ShortcutScheme
   shortcuts: Record<ShortcutScheme, Partial<Record<Action, string>>>
   theme: keyof typeof themes | 'auto' // auto: jumpdeck with the dark UI, light with the light one
+  paneOpacity: number // with a wallpaper (wallpaper.svelte.ts), percent
+  wallpaperBlur: number
   cursorStyle: 'block' | 'bar' | 'underline'
   cursorBlink: boolean
   ligatures: boolean
@@ -130,6 +132,8 @@ export const defaultPrefs: TermPrefs = {
   shortcutScheme: 'classic',
   shortcuts: { classic: {}, browser: {} },
   theme: 'auto',
+  paneOpacity: 80,
+  wallpaperBlur: 0,
   cursorStyle: 'block',
   cursorBlink: true,
   ligatures: false,
