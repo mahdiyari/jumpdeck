@@ -1,53 +1,23 @@
 # Security
 
-Jumpdeck holds the logins to your servers. This page says what it stores, what it puts on servers, and what it can't protect you from.
+Found a problem? [Report it privately](https://github.com/mahdiyari/jumpdeck/security/advisories/new), please, not in a public issue.
 
-## Reporting a problem
+## How your logins are protected
 
-Please don't open a public issue. Use [Report a vulnerability](https://github.com/mahdiyari/jumpdeck/security/advisories/new) on GitHub, which only the maintainer can read. Only the latest release gets fixes.
+- **Encrypted at rest.** Passwords, private keys, snippets and saved history use XChaCha20-Poly1305. The key is locked with your login password (Argon2id) and otherwise kept only in memory, so a stolen database doesn't give up your secrets without the password. Host names, usernames and stats are not encrypted.
+- **Never shown again.** Jumpdeck uses saved passwords and private keys, but never sends them back to the browser.
+- **Guarded login.** Limited password attempts, optional two-factor, and a list of signed-in browsers you can sign out. A new installation can only be claimed with the code from its log.
+- **Checked servers.** You confirm a server's key the first time. If it changes, Jumpdeck refuses to connect.
+- **Signed updates.** The Update button only installs releases signed with a key that isn't kept on GitHub.
+- **No telemetry.** Jumpdeck contacts your servers, and GitHub once a day for updates, which you can turn off.
 
-## How it was made
+## On your servers
 
-Jumpdeck is made by one person, with most of the code written by AI tools. AI reviewers have checked it too. No independent security professional has audited it, and it has no automated tests yet. Weigh that before you give it access to servers that matter.
+Terminals add a small agent and shell files to `~/.jumpdeck`. It runs as your user and opens no ports. Set **Keep terminals alive** to **Off** to install nothing, or [remove it](MANUAL.md#removing-jumpdeck-from-a-server) anytime.
 
-## What it stores
+## Your part
 
-Everything is in one SQLite database in the data directory.
-
-| Encrypted | Not encrypted |
-|---|---|
-| Passwords and private keys | Host names, addresses, ports and usernames |
-| The two-factor secret | Public keys and trusted host keys |
-| Snippets and saved command history | Tunnels, workspaces and stats |
-
-- Secrets are encrypted with XChaCha20-Poly1305 and a random key. That key is encrypted with one derived from your login password (Argon2id), and is otherwise only in memory. After a restart, nothing can be decrypted until you log in.
-- **The exception is `JUMPDECK_KEY_FILE`.** It writes the key to a file, so tunnels and stats work after a restart without a login. Anyone who can read that file and the database can read your secrets.
-- Backups made in the app are encrypted with your login password. Copies of the database are not: the right column above is readable in them.
-- After an update, the database from before it stays in the data directory until the next update. It opens with the password you had then.
-
-## Logging in
-
-- One password of at least 8 characters, and optional two-factor codes. The first password needs a code from the log.
-- Five wrong attempts per minute from one address, or 30 in total, block further attempts for up to a minute.
-- Logins last 7 days, or until Jumpdeck restarts. Settings → Security lists them and signs them out.
-- Two-factor protects the login page, not the database: someone with the database and the password doesn't need the code.
-- Over plain HTTP, others on the network can read your password and terminals. Use [HTTPS](MANUAL.md#https).
-
-## What it puts on your servers
-
-- Terminals install a small agent, shell integration and a tmux configuration in `~/.jumpdeck`, as the user you log in as. Nothing runs as root unless you log in as root, and no port is opened. The agent listens on a Unix socket only that user can reach.
-- With **Keep terminals alive** set to **Off**, terminals install nothing.
-- Stats and file operations run ordinary commands over SSH. Opening files as root uses `sudo`; the sudo password is kept in memory only.
-- [Removing Jumpdeck from a server](MANUAL.md#removing-jumpdeck-from-a-server) explains the cleanup.
-
-## What it can't protect you from
-
-- **Someone in an unlocked Jumpdeck.** A signed-in browser can open a shell on every host and read or change its files. Jumpdeck never shows stored passwords and private keys, but whoever controls the session can use them.
-- **Someone with root on the machine Jumpdeck runs on.** They can read the key from memory, or replace the program.
-- **A server that was already compromised when you first trusted it.** Jumpdeck shows the host key's fingerprint the first time and refuses to connect if it changes later. Checking the first one is up to you.
-
-## What it contacts
-
-Your servers, and GitHub once a day to look for a new release. You can turn that off in Settings → Updates. There is no telemetry.
-
-Updates are installed only when you click, and only if they are signed with the maintainer's release key, which isn't kept on GitHub. The Docker image is built by GitHub and is not signed with that key.
+- Use [HTTPS](MANUAL.md#https) outside a network you trust.
+- Use a strong password, and two-factor if the login page is on the internet.
+- Sign out browsers you don't use. A signed-in browser can reach all your servers.
+- `JUMPDECK_KEY_FILE` is optional and unlocks Jumpdeck after a restart without a login. Keep that file private: with the database, it opens your secrets.
