@@ -304,32 +304,45 @@ func (s *Server) deleteHost(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	// Reserve the host through session teardown: a newly added jump reference
-	// would silently turn into a direct connection on deletion (ON DELETE SET NULL).
-	s.hostMu.Lock()
-	defer s.hostMu.Unlock()
-	// Pre-upgrade windows also sent an unqualified DELETE for automatic cleanup.
-	h, err := s.st.Host(id)
-	if err != nil {
+	deletable := func() error {
+		// Pre-upgrade windows also sent an unqualified DELETE for automatic cleanup.
+		h, err := s.st.Host(id)
+		if err != nil {
+			return err
+		}
+		confirm := "saved"
+		if h.Temporary {
+			confirm = "temporary"
+		}
+		if r.URL.Query().Get("confirm") != confirm {
+			return errf(http.StatusConflict, "reload and confirm host deletion")
+		}
+		users, err := s.st.JumpUsers(id)
+		if err != nil {
+			return err
+		}
+		if len(users) > 0 {
+			return errf(http.StatusConflict, "it is the jump host of %s: change theirs first", strings.Join(users, ", "))
+		}
+		return nil
+	}
+	if err := deletable(); err != nil {
 		return err
 	}
-	confirm := "saved"
-	if h.Temporary {
-		confirm = "temporary"
-	}
-	if r.URL.Query().Get("confirm") != confirm {
-		return errf(http.StatusConflict, "reload and confirm host deletion")
-	}
-	users, err := s.st.JumpUsers(id)
-	if err != nil {
-		return err
-	}
-	if len(users) > 0 {
-		return errf(http.StatusConflict, "it is the jump host of %s: change theirs first", strings.Join(users, ", "))
-	}
+	// Not under hostMu: dialing an unreachable host takes a while, and every new terminal needs the lock.
 	// 502 when the host can't be reached to end its sessions; ?force=1 deletes it anyway.
 	if err := s.terms.CloseHost(r.Context(), id, r.URL.Query().Get("force") == "1"); err != nil {
 		return errf(http.StatusBadGateway, "can't reach the host to end its sessions (%v)", err)
+	}
+	s.hostMu.Lock()
+	defer s.hostMu.Unlock()
+	// Check again: a jump reference added meanwhile would silently turn into a direct connection
+	// (ON DELETE SET NULL), and a new session would keep running unseen.
+	if err := deletable(); err != nil {
+		return err
+	}
+	if s.terms.HasHost(id) {
+		return errf(http.StatusConflict, "a terminal was opened on it meanwhile; delete it again")
 	}
 	ts, err := s.st.Tunnels()
 	if err != nil {
