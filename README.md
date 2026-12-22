@@ -1,6 +1,6 @@
 # jumpdeck
 
-SSH but in a browser tab. I got tired of typing `ssh`. Other options also respectfully suck. I wanted something intuitive, bug-free, performant, and non-slop. I'll maintain this actively since I use it daily. The only goal of this app is to satisfy my needs which is accessing and monitoring my servers from all of my devices including my phone.
+SSH but in a browser tab. I got tired of typing `ssh`. I didn't like the other options. I wanted something intuitive, bug-free, performant, and non-slop. I'll maintain this actively since I use it daily. The only goal of this app is to satisfy my needs which is accessing and monitoring my servers from all of my devices including my phone.
 
 More features will probably be introduced but the overall vibe is going to be K.I.S.S. since I hate overly complicated stuff.
 
