@@ -74,6 +74,15 @@ secrets are encrypted. at home, plain http is probably fine. anywhere else, [htt
 
 forget the password. there's no reset.
 
+## made with
+
+- go. the server. one file
+- svelte and typescript. the part you look at
+- rust. half a megabyte that keeps your shells alive
+- sqlite. so there's no database to set up
+
+xterm.js does the terminals and codemirror does the editor. i wasn't going to write those.
+
 ## docs
 
 ugh. [fine](MANUAL.md).
