@@ -64,7 +64,7 @@
 
   export function reset(replaying = false) {
     replay = replaying
-    started = undefined
+    if (replaying) started = undefined // cleared scrollback doesn't end the running command
     commands.forEach(dispose)
     commands.length = 0
     if (recent.length) recent = []
@@ -246,7 +246,7 @@
   }
 
   function insertCommand(command: string) {
-    if (replay || !normal() || commands.at(-1)?.output) return 'Return to a shell prompt before inserting a command.'
+    if (replay || !normal() || started !== undefined || commands.at(-1)?.output) return 'Return to a shell prompt before inserting a command.'
     const error = insert(command)
     if (!error && composing) close()
     return error

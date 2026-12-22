@@ -101,7 +101,8 @@ export function resize(n: Node, path: number[], i: number, delta: number): Node 
   return update(n, path, (s) => {
     const a = s.sizes[i]
     const b = s.sizes[i + 1]
-    const d = Math.max(MIN - a, Math.min(b - MIN, delta))
+    // A pane already under MIN (many splits) can grow but not shrink; it must not jump.
+    const d = Math.max(Math.min(0, MIN - a), Math.min(Math.max(0, b - MIN), delta))
     const sizes = [...s.sizes]
     sizes[i] = a + d
     sizes[i + 1] = b - d
