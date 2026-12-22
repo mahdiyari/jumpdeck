@@ -2,6 +2,8 @@
 
 ssh but in a browser tab. i got tired of typing `ssh`.
 
+![six panes: terminals, files and graphs from four servers](docs/tiling.png)
+
 ## install
 
 put this in a `compose.yaml`:
@@ -82,4 +84,14 @@ ugh. [fine](MANUAL.md).
 
 ## screenshots
 
-later
+there's one at the top. fine, a few more.
+
+![overview of six servers with cpu, memory, disk and load](docs/overview.png)
+
+it does wallpapers. most important feature.
+
+![the same overview over an anime wallpaper](docs/wallpaper.webp)
+
+adding a server. fill this in once, never again.
+
+![add host form](docs/add-host.webp)
