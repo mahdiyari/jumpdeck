@@ -1174,6 +1174,14 @@ func freeName(sc *sftp.Client, p string) string {
 	}
 }
 
+func createPrivate(sc *sftp.Client, name string) error {
+	f, err := sc.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+	if err != nil {
+		return err
+	}
+	return cmp.Or(f.Chmod(0o600), f.Close())
+}
+
 // copyTree copies between SFTP clients. A move removes only copied entries, after the whole copy succeeds.
 func copyTree(ctx context.Context, src, dst *sftp.Client, from, to string, move bool, publish func() error) error {
 	type original struct {
@@ -1203,6 +1211,16 @@ func copyTree(ctx context.Context, src, dst *sftp.Client, from, to string, move 
 			if err := dst.Mkdir(t); err != nil {
 				return err
 			}
+			if rel == "" {
+				// Nobody else gets in until the copy has its real modes. Keeps the setgid bit inherited from the parent.
+				st, err := dst.Stat(t)
+				if err == nil {
+					err = dst.Chmod(t, st.Mode()&^0o077)
+				}
+				if err != nil {
+					return err
+				}
+			}
 			dirs = append(dirs, dirMode{t, mode})
 		case fi.Mode()&fs.ModeSymlink != 0:
 			var err error
@@ -1214,6 +1232,12 @@ func copyTree(ctx context.Context, src, dst *sftp.Client, from, to string, move 
 				return err
 			}
 		case fi.Mode().IsRegular():
+			if rel == "" {
+				// writeFile keeps an existing file's mode, so the content is never readable by others.
+				if err := createPrivate(dst, t); err != nil {
+					return err
+				}
+			}
 			f, err := src.Open(w.Path())
 			if err != nil {
 				return err
