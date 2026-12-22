@@ -1,0 +1,141 @@
+# Jumpdeck manual
+
+Self-hosted, single-user web workspace for your own servers: host list, terminals that survive reloads, SFTP file browser, tunnels (L/R/SOCKS), live stats with 30 days of history, processes and alerts.
+
+Terminals also survive Jumpdeck restarts and dropped connections: Jumpdeck copies a small agent to `~/.jumpdeck` on Linux hosts, or uses tmux. Pick per host ("Keep terminals alive").
+
+## Run
+
+```sh
+docker compose -f deploy/compose.yaml up -d --build
+```
+
+Open http://127.0.0.1:8080 and set the password. It is published on localhost only; for remote access use Tailscale/WireGuard or an HTTPS reverse proxy (set `JUMPDECK_TRUSTED_PROXY`; uploads come in pieces of up to 8 MB, so allow request bodies of 10 MB, e.g. nginx `client_max_body_size 10m;`). Data lives in the `jumpdeck-data` volume (see [Backup and restore](#backup-and-restore)).
+
+Without Docker: `cd web && npm ci && npm run build && cd .. && go generate ./internal/term && go build ./cmd/jumpdeck && ./jumpdeck` (systemd unit in `deploy/`). `go generate` builds the host agent with Rust; it needs `rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl arm-unknown-linux-musleabihf`.
+
+| Env var | Default | Purpose |
+|---|---|---|
+| `JUMPDECK_ADDR` | `127.0.0.1:8080` | Listen address |
+| `JUMPDECK_DATA` | `./data` | SQLite directory |
+| `JUMPDECK_KEY_FILE` | unset | Unattended vault unlock after restart (written at next login; anyone who can read it can read your secrets) |
+| `JUMPDECK_TRUSTED_PROXY` | unset | Reverse-proxy CIDR, for real client IPs and `Secure` cookies |
+
+ssh-agent auth uses `SSH_AUTH_SOCK` (mount the socket into the container to use it there).
+
+## Managing hosts and transfers
+
+- **Import SSH** reads a local `~/.ssh/config` or pasted text. Review concrete aliases, wildcard defaults, users, ports and jump hosts before importing. Existing names are skipped. Choose the SSH agent or a saved credential; `IdentityFile` is a hint, not a key upload. Include files and Match rules aren't evaluated. Use a single alias for `ProxyJump`; replace unsupported proxy commands with explicit jump hosts.
+- **Test connection** in Add or Edit checks the proposed SSH login, including each jump, without saving the host or starting a shell. Verify new fingerprints before trusting them. Trust decisions are saved separately.
+- Search by name, address, port, user, group or tag. Star a host to pin it above the groups across browsers.
+- **Quick connect** opens a temporary host from search or the command palette. Save or star it to keep it. Closing its last pane forgets it unless a session or saved item (such as a tunnel, snippet, history entry or layout) still uses it. **Upgrading?** Older versions could mark a saved host as temporary, so existing Quick Connect entries are kept as saved hosts. Reload open windows before deleting any you no longer need.
+- **Transfers** tracks uploads, downloads and copies or moves across workspaces in this window. You can close the originating pane. Keep the page open to finish, cancel or retry transfers; reloading or logging out clears the list. Check both folders if a move was interrupted after its destination appeared.
+
+## Viewing a session in another browser
+
+Open a terminal that’s active in another window to follow its live output in **View only** mode. You can scroll, search and copy without sending input or resizing the shell. **Take over** moves control to this window; the previous window keeps watching.
+
+When closing a pane, **Detach** leaves the shell running under **Detached sessions** in the sidebar. Plain shells expire 30 minutes after the last window detaches. **End session** stops the shell and its jobs for every window, even when chosen from a viewer.
+
+## Working from a phone
+
+Tap the title to switch panes or swipe across it to cycle through a workspace. Restored terminals open **View only**. **Take over** moves control to the phone; **Type** opens the keyboard. After a connection check fails, review the count of unsent keys and choose **Send** or **Discard**. Nothing already sent is retried.
+
+**Commands** shows recent shell commands, failures, history and snippets. Use **Read output** to wrap and search a wide session without resizing it, or **Compose** to edit a draft locally before inserting it. Without command marks, use **Find** or long-press to select text. Search across terminals lists unloaded sessions separately.
+
+Tap a `path:line` reference to open the editor. Choose **Edit** to type, **Save** to write the file, then use Android Back to return to the terminal. In Files, long-press or tap **Select** to copy or cut several items, then choose **Paste here** in the destination folder.
+
+## Terminal shortcuts
+
+Press **Ctrl+Alt+W** to send **Ctrl+W** without closing the browser tab (for example, to search in nano). Change it in **Settings → Shortcuts → Send Ctrl+W**.
+
+To use **Ctrl+W**, **Ctrl+T** and **Ctrl+N** directly, choose **Enter fullscreen** in the toolbar or command palette, not the browser’s F11 shortcut. Jumpdeck requests those keys in browsers that support Keyboard Lock over HTTPS or localhost. If capture is unavailable, Jumpdeck warns you and the browser may still handle those shortcuts. Press **Esc** or choose **Exit fullscreen** to release them.
+
+## History and snippets
+
+Press **Alt+Shift+H** in a terminal or choose **History and snippets** from its menu. Search by command or snippet name, filter by host, then use ↑/↓ and Enter to insert at the cursor without running. **Save as snippet** also works from a command’s gutter menu. Snippets are encrypted on the server and can be shared across hosts or limited to one. Use unquoted `{{service}}` in `journalctl -fu {{service}}` to fill in an argument before inserting.
+
+Jumpdeck remembers single-line commands from shell integration (Bash, Zsh and Fish) in this window until reload or logout. Start a line with a space to skip it. **Save history** opts this browser into saving future commands encrypted on the server (500 most recent across hosts). Commands can contain secrets. **Stop saving** leaves existing entries intact; **Clear history** removes them without changing your shell’s own history. Deleting a host removes its saved history and host-only snippets.
+
+## Tunnels
+
+Open **Tunnels → + New tunnel**, select the SSH host and choose a kind. **Bind** is where your client connects. **Destination** is the service at the other end. Enter the address and port in separate fields. Click **Save**, then **Start**. “Listening” means the port is open, not that the destination is reachable.
+
+These examples assume Jumpdeck runs directly on a machine. If you use Docker, apply the [Compose adjustments](#tunnels-with-docker-compose) below. Jumpdeck’s machine is not necessarily the device running your browser.
+
+| Kind | Bind address : port | Destination host : port | Try it |
+|---|---|---|---|
+| **L · Local** — open a dashboard running on the SSH host | `127.0.0.1:13000` on Jumpdeck | `127.0.0.1:3000` on the SSH host | On Jumpdeck’s machine, open `http://127.0.0.1:13000`. |
+| **R · Remote** — let the SSH host reach a development server running beside Jumpdeck | `127.0.0.1:9000` on the SSH host | `127.0.0.1:3000` on Jumpdeck’s machine | On the SSH host, run `curl http://127.0.0.1:9000`. |
+| **D · Dynamic** — browse through the SSH host | `127.0.0.1:1080` on Jumpdeck | The SOCKS5 client chooses each destination | On Jumpdeck’s machine, run `curl --proxy socks5h://127.0.0.1:1080 https://example.com`. `socks5h` sends hostnames through SSH for lookup. |
+
+### Tunnels with Docker Compose
+
+**L and D:** With the default bridge network, binding to `127.0.0.1` inside Jumpdeck makes the tunnel container-only. To use it from the Docker host:
+
+1. In `deploy/compose.yaml`, keep the web port and uncomment just the tunnel mappings you need under `services.jumpdeck.ports`:
+   ```yaml
+   ports:
+     - "127.0.0.1:8080:8080"    # Jumpdeck web UI
+     - "127.0.0.1:13000:13000"  # L: dashboard
+     - "127.0.0.1:1080:1080"    # D: SOCKS5
+   ```
+2. Run `docker compose -f deploy/compose.yaml up -d` from the repository root. Recreating Jumpdeck ends plain shells.
+3. In **Tunnels**, set **Bind address** to `0.0.0.0` and **Bind port** to `13000` for L or `1080` for D. Keep the L destination unchanged. Save and start the tunnel, then try the table’s URL or command **on the Docker host**.
+
+The first port is on the Docker host; the second must match the tunnel’s bind port. For example, `127.0.0.1:8081:13000` changes the dashboard URL to `http://127.0.0.1:8081`. Keep the host address on loopback. The tunnel itself has no authentication, and other containers on the same network can reach it. Don’t bind to `0.0.0.0` on a native or host-networked installation unless you intend to expose the tunnel.
+
+**R:** Keep the SSH-side bind at `127.0.0.1:9000`. No Docker port mapping is needed. The destination is reached from inside Jumpdeck, so `127.0.0.1` means the Jumpdeck container, not the Docker host.
+
+- **Another container:** For a Compose service named `app` on the same network, set **Destination host** to `app` and **Destination port** to `3000` (its container port).
+- **Docker host:** Use `host.docker.internal` and port `3000`. On Linux Docker Engine, add `extra_hosts: ["host.docker.internal:host-gateway"]` under `services.jumpdeck` and recreate the container. The app must accept connections from the bridge network; a Linux service bound only to `127.0.0.1` won’t work.
+
+In either case, run `curl http://127.0.0.1:9000` **on the SSH host**.
+
+## Backup and restore
+
+**In the app:** Settings → Backup & restore → Download backup. Enter your login password to download an encrypted `.jumpdeck` file. It includes hosts, credentials, trusted keys, tunnels, login and two-factor settings, persistent session references, saved workspaces and metrics. Keep the password and authenticator from the time of the backup. Browser preferences, unsaved edits, remote files, running processes and unattended unlock keys are not included.
+
+Use the same Jumpdeck version or newer. Jumpdeck checks and upgrades older backups in isolation before replacing your data. If a backup is damaged or needs a newer database version, the restore stops without changing your installation.
+
+On a fresh installation, set a temporary password first. Save open editors, finish transfers, close other Jumpdeck tabs and back up the current installation. Choose **Restore**, select a trusted `.jumpdeck` file and enter both passwords. Confirming replaces all server data and restarts Jumpdeck, ending plain shells and signing everyone out. Log in with the restored credentials. If the unattended key belongs to another vault, move it aside before logging in to recreate it.
+
+Browser backups support up to 128 MiB encrypted and 1 GiB unpacked. Allow the backup size plus multipart overhead on `/api/restore` at your reverse proxy. For larger installations or recovery without the UI use the separate procedures below. Their archives are not `.jumpdeck` files.
+
+### Offline and SQLite backups
+
+Don't copy `jumpdeck.db` alone while Jumpdeck runs. Recent changes can still be in `jumpdeck.db-wal`. Keep backups private and keep the login password and authenticator from the time of the backup. Store any unattended unlock key separately. Backups don't include remote files or running shells.
+
+**Docker Compose**, from the repository root. This stops Jumpdeck briefly, ending plain shells. The archive includes the database and any remaining write-ahead log, not `/data/key`.
+
+```sh
+dc() { docker compose -f deploy/compose.yaml "$@"; }
+backup=$(mktemp ./jumpdeck-backup.XXXXXXXX)
+cid=$(dc ps -q jumpdeck)
+dc stop jumpdeck &&
+  docker run --rm --volumes-from "$cid":ro alpine:3.22 sh -ec '
+    cd /data
+    set -- jumpdeck.db
+    if test -f jumpdeck.db-wal; then set -- "$@" jumpdeck.db-wal; fi
+    tar -cf - "$@"
+  ' > "$backup" && tar -tf "$backup" && echo "Backup: $backup"
+dc start jumpdeck
+```
+
+Restore into a **fresh** volume. Stop the original instance first so the port is free. Use the same image version or newer. This example uses a separate Compose project and leaves the original volume untouched. Set `backup` to the archive path.
+
+```sh
+restore() { docker compose -p jumpdeck-restore -f deploy/compose.yaml "$@"; }
+restore create jumpdeck &&
+  docker run --rm -i --volumes-from "$(restore ps -aq jumpdeck)" alpine:3.22 sh -ec '
+    cd /data
+    test -z "$(ls -A)" || { echo "Data directory is not empty" >&2; exit 1; }
+    tar -xf -
+    test -s jumpdeck.db
+  ' < "$backup" &&
+  restore start jumpdeck
+```
+
+Log in and verify hosts, credentials and layouts before retiring the old volume. Keep using `-p jumpdeck-restore` for the restored instance.
+
+**Without Docker**, use SQLite's online backup while Jumpdeck runs: `sqlite3 /path/to/jumpdeck.db ".backup 'jumpdeck-backup.db'"`. Check that `sqlite3 jumpdeck-backup.db 'PRAGMA integrity_check'` returns `ok`. To restore, stop Jumpdeck and copy the backup as `jumpdeck.db` into an empty `JUMPDECK_DATA` directory writable by the service user, with that user as file owner. Start Jumpdeck and verify the restored data.
