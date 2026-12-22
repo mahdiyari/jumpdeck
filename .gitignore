@@ -1,3 +1,4 @@
 /data
 /jumpdeck
 /internal/term/agents/jumpdeck-agent-*
+/dist
