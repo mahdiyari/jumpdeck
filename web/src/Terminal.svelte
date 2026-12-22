@@ -493,12 +493,28 @@
         setView(true)
         connect()
       } else {
-        status('Offline')
-        const delay = Math.min(10000, 1000 * 2 ** attempts++)
-        notice = { msg: `${(e.code === 4502 && e.reason) || 'Disconnected'} · Retrying automatically`, action: 'Reconnect now', run: () => connect('manual') }
-        timer = setTimeout(connect, delay)
+        offline((e.code === 4502 && e.reason) || 'Disconnected')
       }
     }
+  }
+
+  function offline(reason: string) {
+    status('Offline')
+    const delay = Math.min(10000, 1000 * 2 ** attempts++)
+    notice = { msg: `${reason} · Retrying automatically`, action: 'Reconnect now', run: reconnect }
+    timer = setTimeout(connect, delay)
+  }
+
+  // Through the API first: unlike the socket, it can ask about an unknown host key.
+  async function reconnect() {
+    clearTimeout(timer)
+    const g = ++gen
+    status('Attaching')
+    notice = { msg: 'Connecting to the host…', action: 'Detach', run: () => detachPane(pane.key) }
+    const err = await api('POST', `/api/hosts/${pane.hostId}/connect`).then(() => null, (e: Error) => e)
+    if (disposed || g !== gen) return
+    if (err) offline(err.message)
+    else connect('manual')
   }
 
   function hintTakeover() {
