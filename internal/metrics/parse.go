@@ -206,9 +206,10 @@ func parseDiskstats(s string, disks map[string]bool, r *raw) {
 var pseudoFS = map[string]bool{"tmpfs": true, "devtmpfs": true, "udev": true, "none": true, "overlay": true,
 	"shm": true, "run": true, "efivarfs": true, "cgroup": true, "proc": true, "sysfs": true}
 
-// noise skips what isn't a disk anyone manages: snap images (always full), files Docker binds into a container.
+// noise skips what isn't a disk anyone manages: snap images and CDs (always full), files Docker binds into a container.
 func noise(fs, mount string) bool {
-	return pseudoFS[fs] || strings.HasPrefix(fs, "/dev/loop") || strings.HasPrefix(mount, "/snap/") || strings.HasPrefix(mount, "/etc/")
+	return pseudoFS[fs] || strings.HasPrefix(fs, "/dev/loop") || strings.HasPrefix(fs, "/dev/sr") ||
+		strings.HasPrefix(mount, "/snap/") || strings.HasPrefix(mount, "/etc/")
 }
 
 func parseDF(s string) []Disk {
