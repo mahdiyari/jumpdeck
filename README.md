@@ -68,7 +68,7 @@ windows version? if enough people ask. also no promises.
 
 ## is it safe
 
-secrets are encrypted. at home, plain http is probably fine. anywhere else, [https](MANUAL.md#https). pick whichever way is the least typing.
+secrets are encrypted. at home, plain http is probably fine. anywhere else, [https](MANUAL.md#https). pick whichever way is the least typing. the boring details are [here](SECURITY.md).
 
 ## don't
 

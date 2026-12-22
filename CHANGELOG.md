@@ -9,6 +9,9 @@
 - A server that stops answering no longer holds up terminals and files forever, and its stats say so.
 - Ending a tmux session says when it couldn't be ended.
 - Turning on two-factor login asks for your password.
+- "Keep terminals alive: Off" now installs nothing on the server. Hosts already set to Off lose command marks, command alerts and Files following the terminal; the host form says so.
+- A command turns off two-factor login if you lose your authenticator. See the manual.
+- The version before an update is kept until the next one, and a command goes back to it. See the manual.
 
 ## 0.1.0
 

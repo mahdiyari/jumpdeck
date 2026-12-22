@@ -2,7 +2,7 @@
 
 Self-hosted, single-user web workspace for your own servers: host list, terminals that survive reloads, SFTP file browser, tunnels (L/R/SOCKS), live stats with 30 days of history, processes and alerts.
 
-Terminals also survive Jumpdeck restarts and dropped connections: Jumpdeck copies a small agent to `~/.jumpdeck` on Linux hosts, or uses tmux. Pick per host ("Keep terminals alive").
+Terminals also survive Jumpdeck restarts and dropped connections: Jumpdeck copies a small agent to `~/.jumpdeck` on Linux hosts, or uses tmux. Pick per host ("Keep terminals alive"). **Off** installs nothing on the host.
 
 ## Run
 
@@ -136,7 +136,45 @@ Jumpdeck asks GitHub once a day, while it is open in a browser, whether there is
 
 If the new version doesn't start, Jumpdeck goes back to the previous one, with the database as it was before the update. After a crash that takes a restart, which Docker's restart policy and the systemd unit do by themselves.
 
+### Going back to the previous version
+
+If an update starts but something else is broken, you can go back. Jumpdeck keeps the version before the last update, and its database from that moment, until the next update.
+
+**Everything you changed in Jumpdeck since the update is lost**, such as new hosts and credentials, and the login password is the one from before. Agent and tmux terminals opened since then keep running on their hosts, but Jumpdeck no longer lists them, so end them first.
+
+```sh
+# Docker Compose
+docker compose run --rm jumpdeck rollback && docker compose restart jumpdeck
+
+# docker run
+docker exec jumpdeck /jumpdeck rollback && docker restart jumpdeck
+
+# systemd
+sudo JUMPDECK_DATA=/var/lib/jumpdeck /usr/local/bin/jumpdeck rollback && sudo systemctl restart jumpdeck
+```
+
+This needs Jumpdeck 0.1.1 or later, and works for updates installed with **Update**. If you pulled a newer image instead, there is nothing to go back to: restore a backup into the older image.
+
+### Where updates are kept
+
 Updates are kept in `update/` in the data directory, and the installed binary or image starts them from there, so that directory must allow running programs. The systemd unit needs its `ExecPaths` line for this; add it if yours is older. Pulling a newer image works too: the newer of the two runs. Builds from source don't update themselves.
+
+## Lost authenticator
+
+If two-factor login is on and you can't get a code, turn it off on the machine Jumpdeck runs on. Jumpdeck keeps running, and you still need your password. This needs Jumpdeck 0.1.1 or later.
+
+```sh
+# Docker Compose
+docker compose run --rm jumpdeck disable-two-factor
+
+# docker run
+docker exec jumpdeck /jumpdeck disable-two-factor
+
+# systemd
+sudo JUMPDECK_DATA=/var/lib/jumpdeck /usr/local/bin/jumpdeck disable-two-factor
+```
+
+Reload the login page, log in and set two-factor up again in **Settings → Security**. If someone else may have your authenticator, change your password too. There is no way back in without the password: it unlocks your stored keys.
 
 ## Managing hosts and transfers
 
@@ -145,6 +183,21 @@ Updates are kept in `update/` in the data directory, and the installed binary or
 - Search by name, address, port, user, group or tag. Star a host to pin it above the groups across browsers.
 - **Quick connect** opens a temporary host from search or the command palette. Save or star it to keep it. Closing its last pane forgets it unless a session or saved item (such as a tunnel, snippet, history entry or layout) still uses it. **Upgrading?** Older versions could mark a saved host as temporary, so existing Quick Connect entries are kept as saved hosts. Reload open windows before deleting any you no longer need.
 - **Transfers** tracks uploads, downloads and copies or moves across workspaces in this window. You can close the originating pane. Keep the page open to finish, cancel or retry transfers; reloading or logging out clears the list. Check both folders if a move was interrupted after its destination appeared.
+
+## Removing Jumpdeck from a server
+
+Terminals put a few files in `~/.jumpdeck` on the server, in the home of the user Jumpdeck logs in as: the agent, shell integration and a tmux configuration. Nothing else is installed, and your own shell files aren't changed.
+
+1. In Jumpdeck, end the host's sessions and delete the host. To keep it, set **Keep terminals alive** to **Off**, or the next terminal installs the files again.
+2. Log in to the server with a normal SSH client, as the same user, and run:
+
+```sh
+pkill -f '[.]jumpdeck/jumpdeck-agent'
+tmux -L jumpdeck kill-server
+rm -rf ~/.jumpdeck
+```
+
+The first two lines end every terminal Jumpdeck still keeps running there; they complain if there are none. If you added a key for Jumpdeck to `~/.ssh/authorized_keys`, remove that line too.
 
 ## Viewing a session in another browser
 
