@@ -77,7 +77,7 @@ Safe as it gets (though nothing is truly "safe"). Secrets are encrypted. At home
 
 ## Don't
 
-Forget the password. There's no reset. Tradeoff of being secure.
+forget the password. There's no password reset. Tradeoff of being secure.
 
 ## Priorities
 
