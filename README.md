@@ -31,6 +31,8 @@ other users. plugins. ai. sounded like work.
 
 more stars, maybe more features. no promises.
 
+windows version? if enough people ask. also no promises.
+
 ## priorities
 
 1. no bugs. bugs are work
