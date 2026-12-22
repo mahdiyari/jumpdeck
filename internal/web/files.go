@@ -256,47 +256,54 @@ func attachment(w http.ResponseWriter, name string) {
 }
 
 // The browser still downloads the attachment directly (including large files and zips).
-// A parallel progress stream owns a one-use ticket for exactly that URL and can stop it.
+// A parallel progress stream takes the paths (too many for a URL), owns a one-use ticket for them and can stop it.
 type downloadWatch struct {
 	ctx     context.Context
+	paths   []string
 	started chan struct{}
 	done    chan error
 }
 
+func (s *Server) fsWatchDownload(w http.ResponseWriter, r *http.Request) error {
+	var b struct{ Paths []string }
+	if err := readJSON(r, &b); err != nil {
+		return err
+	}
+	if len(b.Paths) == 0 {
+		return errf(http.StatusBadRequest, "nothing to download")
+	}
+	return streamSteps(w, r, func(ctx context.Context) (any, error) {
+		d := &downloadWatch{ctx, b.Paths, make(chan struct{}), make(chan error, 1)}
+		id := rand.Text()
+		key := r.URL.Path + "?" + id
+		s.downloads.Store(key, d)
+		defer s.downloads.Delete(key)
+		progress.Step(ctx, "download %s", id)
+		select {
+		case <-ctx.Done():
+			return nil, nil
+		case <-time.After(30 * time.Second):
+			return nil, errf(http.StatusRequestTimeout, "download did not start; check the browser's download permissions")
+		case <-d.started:
+		}
+		select {
+		case <-ctx.Done():
+			return nil, nil
+		case err := <-d.done:
+			if errors.Is(err, context.Canceled) {
+				return map[string]bool{"cancelled": true}, nil
+			}
+			return nil, err
+		}
+	})
+}
+
 func (s *Server) fsDownload(w http.ResponseWriter, r *http.Request) error {
 	q := r.URL.Query()
-	if q.Get("watch") == "1" {
-		return streamSteps(w, r, func(ctx context.Context) (any, error) {
-			d := &downloadWatch{ctx, make(chan struct{}), make(chan error, 1)}
-			id := rand.Text()
-			q.Del("watch")
-			q.Set("ticket", id)
-			key := r.URL.Path + "?" + q.Encode()
-			s.downloads.Store(key, d)
-			defer s.downloads.Delete(key)
-			progress.Step(ctx, "download %s", id)
-			select {
-			case <-ctx.Done():
-				return nil, nil
-			case <-time.After(30 * time.Second):
-				return nil, errf(http.StatusRequestTimeout, "download did not start; check the browser's download permissions")
-			case <-d.started:
-			}
-			select {
-			case <-ctx.Done():
-				return nil, nil
-			case err := <-d.done:
-				if errors.Is(err, context.Canceled) {
-					return map[string]bool{"cancelled": true}, nil
-				}
-				return nil, err
-			}
-		})
-	}
 	if !q.Has("ticket") {
-		return s.sendDownload(w, r)
+		return errf(http.StatusGone, "Jumpdeck was updated; reload the page to download")
 	}
-	value, found := s.downloads.LoadAndDelete(r.URL.Path + "?" + q.Encode())
+	value, found := s.downloads.LoadAndDelete(r.URL.Path + "?" + q.Get("ticket"))
 	if !found {
 		return ok(w) // cancelled or expired: even an automatic Range retry must not restart it
 	}
@@ -314,9 +321,9 @@ func (s *Server) fsDownload(w http.ResponseWriter, r *http.Request) error {
 		close(interrupted)
 	})
 	out := &downloadWriter{ResponseWriter: w, ctx: ctx}
-	err := s.sendDownload(out, r.WithContext(ctx))
+	err := s.sendDownload(out, r.WithContext(ctx), d.paths)
 	if err == nil {
-		err = cmp.Or(ctx.Err(), out.err)
+		err = out.err
 	}
 	if err == nil && out.size != "" && out.size != strconv.FormatInt(out.sent, 10) {
 		err = io.ErrUnexpectedEOF // ServeContent does not return copy errors
@@ -327,7 +334,7 @@ func (s *Server) fsDownload(w http.ResponseWriter, r *http.Request) error {
 	if !stop() {
 		<-interrupted
 	}
-	if ctx.Err() != nil {
+	if err != nil && ctx.Err() != nil { // a client may hang up as soon as it has everything
 		err = ctx.Err()
 	}
 	out.report()
@@ -383,17 +390,13 @@ func (w *downloadWriter) report() {
 	w.last = time.Now()
 }
 
-// sendDownload streams a file, or a folder or several ?path= as zip. Nothing is buffered whole.
-func (s *Server) sendDownload(w http.ResponseWriter, r *http.Request) error {
+// sendDownload streams a file, or a folder or several paths as zip. Nothing is buffered whole.
+func (s *Server) sendDownload(w http.ResponseWriter, r *http.Request, paths []string) error {
 	sc, release, err := s.sftpFor(r)
 	if err != nil {
 		return err
 	}
 	defer release()
-	paths := r.URL.Query()["path"]
-	if len(paths) == 0 {
-		paths = []string{""}
-	}
 	for i, q := range paths {
 		if paths[i], err = absPath(sc, q); err != nil {
 			return err

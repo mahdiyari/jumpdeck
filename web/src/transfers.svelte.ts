@@ -186,16 +186,16 @@ export function pasteFiles(pane: string, from: number, fromRoot: boolean, paths:
 export function downloadFiles(pane: string, id: number, root: boolean, paths: string[], zip: boolean) {
   const src = remote(id, root)
   const { label, path } = selection(paths)
-  const url = `${src.base}/download?${paths.map((p) => `path=${encodeURIComponent(p)}`).join('&')}`
+  const url = `${src.base}/download`
   start({ pane, hosts: [id], kind: 'Download', label: label + (zip ? ' (zip)' : ''), source: `${src.name}: ${path}`, destination: 'Browser downloads' }, async (t, signal) => {
     src.check()
     t.step = 'Preparing download…'
-    const result = await api<{ cancelled: boolean } | null>('GET', url + '&watch=1', undefined, (step) => {
+    const result = await api<{ cancelled: boolean } | null>('POST', url, { paths }, (step) => {
       signal.throwIfAborted()
       if (step.startsWith('download ')) {
         // The browser writes the attachment to disk. Only the small progress stream passes through JS.
         const a = document.createElement('a')
-        a.href = `${url}&ticket=${encodeURIComponent(step.slice(9))}`
+        a.href = `${url}?ticket=${encodeURIComponent(step.slice(9))}`
         a.download = ''
         a.click()
         t.step = 'Waiting for browser…'

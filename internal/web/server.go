@@ -111,6 +111,7 @@ func (s *Server) Handler() http.Handler {
 	for _, kind := range []string{"/fs", "/rootfs"} {
 		p := "/api/hosts/{id}" + kind
 		authed("GET "+p, s.fsList)
+		authed("POST "+p+"/download", s.fsWatchDownload)
 		authed("GET "+p+"/download", s.fsDownload)
 		authed("POST "+p+"/upload", s.fsUpload)
 		authed("POST "+p+"/chunk", s.fsUploadChunk)
