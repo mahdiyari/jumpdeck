@@ -20,6 +20,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/mahdiyari/jumpdeck/internal/progress"
+	"github.com/mahdiyari/jumpdeck/internal/sshpool"
 )
 
 //go:embed all:shell
@@ -114,7 +115,7 @@ func (m *Manager) prepare(ctx context.Context, client *ssh.Client, hostID int64,
 		script += sessionProbe
 	}
 	started := time.Now()
-	out, err := output(client, "sh -c "+ShellQuote(script))
+	out, err := output(ctx, client, "sh -c "+ShellQuote(script))
 	if err != nil {
 		return remote{}, fmt.Errorf("probe: %w", err)
 	}
@@ -158,19 +159,19 @@ func (m *Manager) prepare(ctx context.Context, client *ssh.Client, hostID int64,
 	stamp := shellSum + ":" + term
 	if f[6] != stamp {
 		progress.Step(ctx, "Installing shell integration")
-		if _, err := output(client, "sh -c "+ShellQuote("mkdir -p "+ShellQuote(dir+"/zsh")+" && chmod 700 "+ShellQuote(dir))); err != nil {
+		if _, err := output(ctx, client, "sh -c "+ShellQuote("mkdir -p "+ShellQuote(dir+"/zsh")+" && chmod 700 "+ShellQuote(dir))); err != nil {
 			return remote{}, err
 		}
 		for _, file := range integration {
-			var src io.Reader = bytes.NewReader(file.data)
+			data := file.data
 			if file.name == "tmux.conf" {
-				src = io.MultiReader(src, strings.NewReader("set -gq default-terminal "+term+"\n"))
+				data = fmt.Appendf(bytes.Clone(data), "set -gq default-terminal %s\n", term)
 			}
-			if err := put(client, dir+"/"+file.name, src, 0o644); err != nil {
+			if err := put(ctx, client, dir+"/"+file.name, data, 0o644); err != nil {
 				return remote{}, err
 			}
 		}
-		if err := put(client, dir+"/shell.sum", strings.NewReader(stamp), 0o600); err != nil {
+		if err := put(ctx, client, dir+"/shell.sum", []byte(stamp), 0o600); err != nil {
 			return remote{}, err
 		}
 	}
@@ -202,39 +203,38 @@ func (m *Manager) prepare(ctx context.Context, client *ssh.Client, hostID int64,
 
 // put replaces name atomically, so a shell starting concurrently never reads half a file and a running agent
 // keeps its old binary. A plain command, not SFTP: Dropbear (OpenWrt) usually has no SFTP server.
-func put(client *ssh.Client, name string, r io.Reader, mode os.FileMode) error {
-	ss, err := client.NewSession()
-	if err != nil {
-		return err
-	}
-	defer ss.Close()
-	var stderr bytes.Buffer
-	ss.Stdin, ss.Stderr = r, &stderr
+func put(ctx context.Context, client *ssh.Client, name string, data []byte, mode os.FileMode) error {
 	tmp := ShellQuote(name + ".tmp-" + newID()[:8])
-	script := fmt.Sprintf("umask 077 && cat > %[1]s && chmod %[2]o %[1]s && mv -f %[1]s %[3]s || { rm -f %[1]s; exit 1; }", tmp, mode, ShellQuote(name))
-	if err := ss.Run("sh -c " + ShellQuote(script)); err != nil {
-		if msg := strings.TrimSpace(stderr.String()); msg != "" {
-			return fmt.Errorf("%s: %w", msg, err)
-		}
-		return err
-	}
-	return nil
+	// To cat, a connection that breaks off looks like the end of the file: check the size.
+	script := fmt.Sprintf("umask 077 && cat > %[1]s && [ $(wc -c < %[1]s) -eq %[4]d ] && chmod %[2]o %[1]s && mv -f %[1]s %[3]s || { rm -f %[1]s; exit 1; }",
+		tmp, mode, ShellQuote(name), len(data))
+	_, err := runCmd(ctx, transferTimeout, client, "sh -c "+ShellQuote(script), bytes.NewReader(data))
+	return err
 }
 
 // output runs cmd on its own channel. *ssh.ExitError means it ran and failed.
-func output(client *ssh.Client, cmd string) ([]byte, error) {
-	ss, err := client.NewSession()
-	if err != nil {
-		return nil, err
-	}
-	defer ss.Close()
-	var stderr bytes.Buffer
-	ss.Stderr = &stderr
-	out, err := ss.Output(cmd)
-	if err != nil && stderr.Len() != 0 {
-		err = fmt.Errorf("%s: %w", strings.TrimSpace(stderr.String()), err)
-	}
-	return out, err
+func output(ctx context.Context, client *ssh.Client, cmd string) ([]byte, error) {
+	return runCmd(ctx, setupTimeout, client, cmd, nil)
+}
+
+func runCmd(ctx context.Context, timeout time.Duration, client *ssh.Client, cmd string, stdin io.Reader) ([]byte, error) {
+	ctx, cancel := context.WithTimeoutCause(ctx, timeout, sshpool.ErrSlow)
+	defer cancel()
+	return sshpool.Await(ctx, func() ([]byte, error) {
+		ss, err := client.NewSession()
+		if err != nil {
+			return nil, err
+		}
+		defer ss.Close()
+		defer context.AfterFunc(ctx, func() { ss.Close() })()
+		var stderr bytes.Buffer
+		ss.Stdin, ss.Stderr = stdin, &stderr
+		out, err := ss.Output(cmd)
+		if err != nil && stderr.Len() != 0 {
+			err = fmt.Errorf("%s: %w", strings.TrimSpace(stderr.String()), err)
+		}
+		return out, err
+	})
 }
 
 // run is output on the host's pooled connection.
@@ -244,7 +244,7 @@ func (m *Manager) run(ctx context.Context, hostID int64, cmd string) ([]byte, er
 		return nil, err
 	}
 	defer release()
-	return output(client, cmd)
+	return output(ctx, client, cmd)
 }
 
 func tmuxName(id string) string { return "jd-" + id }
@@ -286,22 +286,30 @@ func (m *Manager) prune(hostID int64, started time.Time, alive map[string]bool) 
 	}
 }
 
-// kill ends agent and tmux sessions on a host. An error means the host could not be asked.
+// kill ends agent and tmux sessions on a host. An error means the host, or its tmux server, could not be asked.
 func (m *Manager) kill(ctx context.Context, hostID int64, ss ...*Session) error {
-	var b strings.Builder
+	var tmux strings.Builder
 	var ids []string
 	for _, s := range ss {
 		if s.Kind == kindAgent {
 			ids = append(ids, s.ID)
 			continue
 		}
-		b.WriteString(tmuxCmd + " kill-session -t " + tmuxName(s.ID) + " 2>/dev/null; ")
+		tmux.WriteString(tmuxCmd + " kill-session -t " + tmuxName(s.ID) + " 2>/dev/null; ")
 	}
+	script := ""
 	if len(ids) > 0 {
-		b.WriteString(agentCmd + " kill " + strings.Join(ids, " ") + " 2>/dev/null; ")
+		script = agentCmd + " kill " + strings.Join(ids, " ") + " 2>/dev/null; "
 	}
-	_, err := m.run(ctx, hostID, "sh -c "+ShellQuote(b.String()))
-	if _, ran := errors.AsType[*ssh.ExitError](err); ran {
+	if tmux.Len() > 0 {
+		// kill-session fails the same way for a session that is gone and a server that doesn't answer; the list tells.
+		script += tmuxList + " >/dev/null || exit 2; " + tmux.String()
+	}
+	_, err := m.run(ctx, hostID, "sh -c "+ShellQuote(script))
+	if ee, ran := errors.AsType[*ssh.ExitError](err); ran {
+		if tmux.Len() > 0 && ee.ExitStatus() == 2 {
+			return errTmuxStuck
+		}
 		return nil // a session that was gone already
 	}
 	return err

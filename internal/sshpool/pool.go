@@ -58,6 +58,30 @@ func (e *HostKeyError) Error() string {
 	return fmt.Sprintf("host key %s for %s:%d (%s)", e.Kind, e.Host, e.Port, e.Fingerprint)
 }
 
+// ErrSlow is what the user reads instead of "context deadline exceeded".
+var ErrSlow = errors.New("the host did not answer in time")
+
+// Await returns fn's result, or the cause of ctx's end if that comes first. Closing an SSH channel only asks the host
+// to end it, so a command stuck there would hold its caller. fn is then left behind until the host or connection ends.
+func Await[T any](ctx context.Context, fn func() (T, error)) (T, error) {
+	type result struct {
+		v   T
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		v, err := fn()
+		ch <- result{v, err}
+	}()
+	select {
+	case r := <-ch:
+		return r.v, r.err
+	case <-ctx.Done():
+		var none T
+		return none, context.Cause(ctx)
+	}
+}
+
 type Pool struct {
 	st *store.Store
 	v  *vault.Vault
@@ -155,7 +179,9 @@ func (p *Pool) SFTP(ctx context.Context, hostID int64) (*sftp.Client, func(), er
 	c.sftpMu.Lock()
 	defer c.sftpMu.Unlock()
 	if c.sftp == nil {
-		c.sftp, err = sftp.NewClient(c.client, sftp.UseConcurrentWrites(true))
+		c.sftp, err = startSFTP(ctx, func() (*sftp.Client, error) {
+			return sftp.NewClient(c.client, sftp.UseConcurrentWrites(true))
+		})
 		if err != nil {
 			slog.Info("sftp did not start", "host", hostID, "err", err)
 			switch {
@@ -180,6 +206,20 @@ func (p *Pool) SFTP(ctx context.Context, hostID int64) (*sftp.Client, func(), er
 		go c.forget(&c.sftp, c.sftp)
 	}
 	return c.sftp, release, nil
+}
+
+// startSFTP bounds the SFTP handshake: every file request for the host waits behind it.
+func startSFTP(ctx context.Context, start func() (*sftp.Client, error)) (*sftp.Client, error) {
+	ctx, cancel := context.WithTimeoutCause(ctx, dialTimeout, ErrSlow)
+	defer cancel()
+	return Await(ctx, func() (*sftp.Client, error) {
+		sc, err := start()
+		if err == nil && ctx.Err() != nil { // too late, nobody will use it
+			sc.Close()
+			return nil, context.Cause(ctx)
+		}
+		return sc, err
+	})
 }
 
 // forget drops an SFTP client once its server exits, so the next request starts a new one.
@@ -210,7 +250,7 @@ func (p *Pool) SudoSFTP(ctx context.Context, hostID int64, password string) (*sf
 	if password == "" {
 		password = c.sudoPass
 	}
-	sc, err := startSudo(c.client, password)
+	sc, err := startSudo(ctx, c.client, password)
 	if err != nil {
 		release()
 		return nil, nil, err
@@ -229,15 +269,21 @@ func (p *Pool) Sudo(hostID int64) (prefix, stdin string) {
 	c := p.conns[connKey{hostID: hostID}]
 	p.mu.Unlock()
 	if c == nil {
-		return "sudo -n -- ", ""
+		return sudoCmd, ""
 	}
 	c.sftpMu.Lock()
 	defer c.sftpMu.Unlock()
 	if c.sudoPass == "" {
-		return "sudo -n -- ", ""
+		return sudoCmd, ""
 	}
-	return "sudo -S -p '' -- ", c.sudoPass + "\n"
+	return sudoPassCmd, c.sudoPass + "\n"
 }
+
+// English messages whatever the host's language: startSudo reads them.
+const (
+	sudoCmd     = "env LC_ALL=C sudo -n -- "
+	sudoPassCmd = "env LC_ALL=C sudo -S -p '' -- "
+)
 
 // sftpServer finds and runs the host's sftp-server, saying sftpReady first so the caller knows sudo let it through.
 const sftpServer = `for p in /usr/lib/openssh/sftp-server /usr/libexec/openssh/sftp-server /usr/lib/ssh/sftp-server ` +
@@ -246,7 +292,7 @@ const sftpServer = `for p in /usr/lib/openssh/sftp-server /usr/libexec/openssh/s
 
 const sftpReady = "jumpdeck-sftp"
 
-func startSudo(client *ssh.Client, password string) (*sftp.Client, error) {
+func startSudo(ctx context.Context, client *ssh.Client, password string) (*sftp.Client, error) {
 	ss, err := client.NewSession()
 	if err != nil {
 		return nil, err
@@ -266,9 +312,9 @@ func startSudo(client *ssh.Client, password string) (*sftp.Client, error) {
 		ss.Close()
 		return nil, err
 	}
-	sudo := "sudo -n -- "
+	sudo := sudoCmd
 	if password != "" {
-		sudo = "sudo -S -p '' -- "
+		sudo = sudoPassCmd
 	}
 	if err := ss.Start(sudo + "sh -c '" + sftpServer + "'"); err != nil {
 		ss.Close()
@@ -298,7 +344,8 @@ func startSudo(client *ssh.Client, password string) (*sftp.Client, error) {
 	var msg strings.Builder
 	errDone := make(chan struct{})
 	wantsPassword := func(l string) bool {
-		return strings.Contains(l, "password is required") || strings.Contains(l, "try again") || strings.Contains(l, "incorrect password")
+		return strings.Contains(l, "password is required") || strings.Contains(l, "try again") || strings.Contains(l, "incorrect password") ||
+			strings.Contains(l, "authentication is required") // sudo-rs, Ubuntu's sudo since 25.10
 	}
 	go func() {
 		defer close(errDone)
@@ -339,7 +386,7 @@ func startSudo(client *ssh.Client, password string) (*sftp.Client, error) {
 		}
 		return nil, fmt.Errorf("sudo: %w", err)
 	}
-	sc, err := sftp.NewClientPipe(out, stdin)
+	sc, err := startSFTP(ctx, func() (*sftp.Client, error) { return sftp.NewClientPipe(out, stdin) })
 	if err != nil {
 		ss.Close()
 		return nil, fmt.Errorf("sudo sftp: %w", err)

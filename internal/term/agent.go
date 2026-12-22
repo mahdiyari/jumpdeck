@@ -18,6 +18,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/mahdiyari/jumpdeck/internal/progress"
+	"github.com/mahdiyari/jumpdeck/internal/sshpool"
 	"github.com/mahdiyari/jumpdeck/internal/termio"
 )
 
@@ -81,24 +82,19 @@ func (m *Manager) installAgent(ctx context.Context, client *ssh.Client, hostID i
 		}
 		return nil
 	}
-	f, err := agents.Open(name)
+	data, err := agents.ReadFile(name)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
+	progress.Step(ctx, "Installing the Jumpdeck agent in ~/.jumpdeck (%.1f MB, first time and after Jumpdeck updates)", float64(len(data))/1e6)
+	if err := put(ctx, client, dir+"/jumpdeck-agent", data, 0o755); err != nil {
 		return err
 	}
-	progress.Step(ctx, "Installing the Jumpdeck agent in ~/.jumpdeck (%.1f MB, first time and after Jumpdeck updates)", float64(st.Size())/1e6)
-	if err := put(client, dir+"/jumpdeck-agent", f, 0o755); err != nil {
-		return err
-	}
-	if err := put(client, dir+"/jumpdeck-agent.sum", strings.NewReader(sum), 0o600); err != nil {
+	if err := put(ctx, client, dir+"/jumpdeck-agent.sum", []byte(sum), 0o600); err != nil {
 		return err
 	}
 	progress.Step(ctx, "Checking that the agent runs")
-	if _, err := output(client, agentCmd+" ls"); err != nil {
+	if _, err := output(ctx, client, agentCmd+" ls"); err != nil {
 		return fmt.Errorf("agent does not run: %w", err)
 	}
 	return nil
@@ -127,9 +123,57 @@ func (a *agentInput) Write(p []byte) (int, error) {
 
 func (a *agentInput) resize(cols, rows int) { a.frame(termio.Resize, termio.Size(cols, rows)) }
 
-// attachAgent opens a shared agent channel and reads the initial replay.
-// Resume upstream only from our own complete ring. The browser's offset belongs to its screen, not ours.
+// agentStream is an agent channel whose replay has been read; live output follows on br.
+type agentStream struct {
+	ss   *ssh.Session
+	in   *agentInput
+	br   *bufio.Reader
+	ack  func()
+	tail int64
+	restored
+}
+
+// attachAgent opens a shared agent channel and starts its live output.
 func (m *Manager) attachAgent(ctx context.Context, client *ssh.Client, s *Session, a *attachment, cols, rows int, offset int64) (*live, *closeErr) {
+	ctx, cancel := context.WithTimeoutCause(ctx, transferTimeout, sshpool.ErrSlow)
+	defer cancel()
+	c, err := sshpool.Await(ctx, func() (*agentStream, error) { return m.openAgent(ctx, client, s, cols, rows) })
+	if ce, ok := errors.AsType[*closeErr](err); ok {
+		return nil, ce
+	} else if err != nil {
+		return nil, unreachable(err)
+	}
+	a.restored = c.restored
+
+	done := make(chan struct{})
+	l := &live{ss: c.ss, in: c.in, resize: c.in.resize, clear: func() { c.in.frame(termio.Clear, nil) }, done: done, ack: c.ack}
+	s.startStream(l, a, offset, c.tail)
+	go func() {
+		defer close(done)
+		for {
+			typ, p, err := termio.ReadFrame(c.br)
+			if err != nil {
+				return
+			}
+			switch typ {
+			case termio.Output:
+				if !s.publish(l, p) {
+					return
+				}
+			case termio.Exit:
+				if len(p) == 4 {
+					l.exit, l.exited = int(int32(binary.BigEndian.Uint32(p))), true
+					return
+				}
+			}
+		}
+	}()
+	return l, nil
+}
+
+// openAgent starts or attaches the agent session and reads its replay. It may outlive ctx (see sshpool.Await).
+// Resume upstream only from our own complete ring. The browser's offset belongs to its screen, not ours.
+func (m *Manager) openAgent(ctx context.Context, client *ssh.Client, s *Session, cols, rows int) (*agentStream, error) {
 	s.mu.Lock()
 	launch, cached := s.launch, s.offset
 	s.mu.Unlock()
@@ -172,8 +216,7 @@ func (m *Manager) attachAgent(ctx context.Context, client *ssh.Client, s *Sessio
 	br := bufio.NewReaderSize(stdout, 64<<10)
 	stop := context.AfterFunc(ctx, func() { ss.Close() })
 	progress.Step(ctx, "Restoring terminal output")
-	var ack func()
-	var tail int64
+	a := &agentStream{ss: ss, in: in, br: br, restored: restored{offset: -1}}
 	// Frames start after the mark: the login shell's startup files may print before it.
 	for line := ""; err == nil && !strings.HasSuffix(line, agentMark+"\n"); {
 		line, err = br.ReadString('\n')
@@ -195,11 +238,11 @@ func (m *Manager) attachAgent(ctx context.Context, client *ssh.Client, s *Sessio
 			a.truncated = p[0]&termio.Truncated != 0
 			a.detached = p[0]&termio.Detached != 0
 			a.resumed = p[0]&termio.Resumed != 0
-			ack = func() { in.frame(termio.Ack, nil) }
+			a.ack = func() { in.frame(termio.Ack, nil) }
 		} else if typ == termio.Offset && len(p) == 8 {
 			a.offset = int64(binary.BigEndian.Uint64(p))
 		} else if typ == termio.Tail && len(p) == 4 {
-			tail = int64(binary.BigEndian.Uint32(p))
+			a.tail = int64(binary.BigEndian.Uint32(p))
 		} else if typ == termio.Widths {
 			a.widths, err = termio.ParseWidths(p, len(a.replay))
 		} else if typ == termio.Ready {
@@ -207,8 +250,10 @@ func (m *Manager) attachAgent(ctx context.Context, client *ssh.Client, s *Sessio
 			break
 		}
 	}
-	stop()
-	if err == nil && (tail > int64(len(a.replay)) || tail > a.offset && tail != 0 ||
+	if !stop() && err == nil {
+		err = context.Cause(ctx)
+	}
+	if err == nil && (a.tail > int64(len(a.replay)) || a.tail > a.offset && a.tail != 0 ||
 		a.resumed && (cached <= 0 || a.offset != cached+int64(len(a.replay)))) {
 		ss.Close()
 		return nil, unreachable(errors.New("agent returned inconsistent replay offsets"))
@@ -235,29 +280,5 @@ func (m *Manager) attachAgent(ctx context.Context, client *ssh.Client, s *Sessio
 		s.launch = ""
 	}
 	s.mu.Unlock()
-
-	done := make(chan struct{})
-	l := &live{ss: ss, in: in, resize: in.resize, clear: func() { in.frame(termio.Clear, nil) }, done: done, ack: ack}
-	s.startStream(l, a, offset, tail)
-	go func() {
-		defer close(done)
-		for {
-			typ, p, err := termio.ReadFrame(br)
-			if err != nil {
-				return
-			}
-			switch typ {
-			case termio.Output:
-				if !s.publish(l, p) {
-					return
-				}
-			case termio.Exit:
-				if len(p) == 4 {
-					l.exit, l.exited = int(int32(binary.BigEndian.Uint32(p))), true
-					return
-				}
-			}
-		}
-	}()
-	return l, nil
+	return a, nil
 }

@@ -272,7 +272,19 @@ func (p *Poller) probe(ctx context.Context, h store.Host) {
 func (p *Poller) poll(ctx context.Context, id int64) {
 	ctx, cancel := context.WithTimeout(sshpool.Background(ctx), pollTimeout)
 	defer cancel()
-	out, err := p.run(ctx, id, Command)
+	// A stuck command (a dead mount) is reported at pollTimeout, but polling stays set until it ends: each new one would
+	// take another of the connection's sessions.
+	done := make(chan struct{})
+	defer func() {
+		<-done
+		p.mu.Lock()
+		p.state(id).polling = false
+		p.mu.Unlock()
+	}()
+	out, err := sshpool.Await(ctx, func() ([]byte, error) {
+		defer close(done)
+		return p.run(ctx, id, Command)
+	})
 	if re, remote := errors.AsType[*RemoteError](err); remote || err == nil {
 		err = nil // a non-zero exit is expected when /proc is missing
 		if !bytes.Contains(out, []byte("@@\n")) {
@@ -287,13 +299,15 @@ func (p *Poller) poll(ctx context.Context, id int64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	s := p.state(id)
-	s.polling = false
 	switch {
 	case errors.Is(err, ErrUnsupported):
 		s.status, s.err, s.reach = "unsupported", "", "up"
 		return
 	case errors.Is(err, context.DeadlineExceeded): // also net timeouts (dial, handshake)
-		s.status, s.err, s.reach = "error", "the host did not answer in time", "down"
+		s.status, s.err = "error", sshpool.ErrSlow.Error()
+		if p.pool.State(id) != "connected" { // else only the command is stuck
+			s.reach = "down"
+		}
 		return
 	case err != nil:
 		s.status, s.err = "error", err.Error()

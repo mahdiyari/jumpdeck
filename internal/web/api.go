@@ -477,7 +477,7 @@ func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request) error {
 		return store.ErrNotFound
 	}
 	if err != nil {
-		return upstream(fmt.Errorf("can't reach the host to end the session, so it keeps running (%w)", err))
+		return upstream(fmt.Errorf("couldn't end the session, so it keeps running (%w)", err))
 	}
 	return ok(w)
 }

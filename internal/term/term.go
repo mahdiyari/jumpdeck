@@ -49,6 +49,8 @@ const (
 	chunkSize   = 32 << 10
 	pingEvery   = 20 * time.Second
 	killTimeout = 30 * time.Second // ending sessions, dialing the host included
+	setupTimeout    = 20 * time.Second // one command on a host, which a dead network home can hang
+	transferTimeout = time.Minute      // uploading the agent, reading a session's replay
 	writerStall = 3 * time.Second  // less than the agent's WRITE_TIMEOUT, which hangs up
 )
 
@@ -127,6 +129,11 @@ type attachment struct {
 	cols   int
 	rows   int
 
+	restored
+}
+
+// restored is what an attachment starts from.
+type restored struct {
 	replay    []byte
 	widths    [][2]int
 	alt       bool
@@ -177,7 +184,7 @@ func (m *Manager) Create(ctx context.Context, hostID int64, title, persist strin
 		return Info{}, err
 	}
 	progress.Step(ctx, "Checking the host")
-	r, perr := m.prepare(ctx, client, hostID, persist)
+	r, perr := m.prepare(context.WithoutCancel(ctx), client, hostID, persist) // finish installing even if the browser leaves
 	if perr != nil {
 		slog.Warn("shell integration unavailable", "host", hostID, "err", perr)
 	}
@@ -519,7 +526,7 @@ func (s *Session) attach(takeover, view bool, owner string, offset int64, cols, 
 			view = true
 		}
 	}
-	a := &attachment{ch: make(chan outputFrame, 16), gone: make(chan struct{}), wake: make(chan struct{}, 1), owner: owner, offset: -1, view: view}
+	a := &attachment{ch: make(chan outputFrame, 16), gone: make(chan struct{}), wake: make(chan struct{}, 1), owner: owner, restored: restored{offset: -1}, view: view}
 	if s.cols == 0 || (!view && s.Kind != kindPlain && s.stream == nil) {
 		s.setSize(cols, rows)
 	}
@@ -672,7 +679,7 @@ func (m *Manager) attachTmux(ctx context.Context, client *ssh.Client, s *Session
 		// Directory names may include newlines. NUL separates metadata from the captured scrollback.
 		capture := tmuxHas(target) + `; printf "%s\n" ` + tmuxMark + `; ` + tmuxCmd + ` display-message -p -t ` + target +
 			` "#{history_size}:#{pane_current_path}" && printf "\0" && ` + tmuxCmd + " capture-pane -p -e -J -S -3000 -E -1 -t " + target
-		out, err := output(client, "sh -c "+ShellQuote(capture))
+		out, err := output(ctx, client, "sh -c "+ShellQuote(capture))
 		if ee, ok := errors.AsType[*ssh.ExitError](err); ok && ee.ExitStatus() == 1 {
 			m.forget(s)
 			return nil, &closeErr{closeNotFound, "The tmux session no longer exists"}
