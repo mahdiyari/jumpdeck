@@ -1,15 +1,17 @@
-// Command jumpdeck is a self-hosted web workspace for your SSH servers.
+// Command jumpdeck is a self-hosted web workspace for your SSH servers. Without arguments it serves; see command.
 package main
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -62,6 +64,16 @@ func run() error {
 	cfg.SPA = dist
 
 	if err := update.Start(cfg.DataDir); err != nil {
+		return err
+	}
+	if len(os.Args) > 1 { // after Start: only the newest version knows the database
+		if err := command(os.Args[1], cfg.DataDir); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return nil
+	}
+	if err := update.GoBack(cfg.DataDir); err != nil {
 		return err
 	}
 	st, err := store.Open(cfg.DataDir)
@@ -117,6 +129,39 @@ func run() error {
 		st.Close()
 		return update.Restart()
 	}
+	return nil
+}
+
+// command runs beside a serving Jumpdeck, so it must not replace the database.
+func command(name, dataDir string) error {
+	if name != "disable-two-factor" && name != "rollback" {
+		return fmt.Errorf("unknown command %q; there are disable-two-factor and rollback", name)
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "jumpdeck.db")); err != nil {
+		return fmt.Errorf("no Jumpdeck data here, set JUMPDECK_DATA to its folder (%w)", err)
+	}
+	if name == "rollback" {
+		version, copied, err := update.AskBack(dataDir)
+		if err != nil {
+			return err
+		}
+		if version == "" {
+			version = "the installed version"
+		}
+		fmt.Printf("The next start goes back to %s, with the data from %s. Restart Jumpdeck now.\n", version, copied.Format("2006-01-02 15:04 MST"))
+		return nil
+	}
+	st, err := store.Open(dataDir)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	if err := st.SetTOTP(nil); errors.Is(err, store.ErrNotFound) {
+		return errors.New("Jumpdeck has no password yet")
+	} else if err != nil {
+		return err
+	}
+	fmt.Println("Two-factor login is off. Reload the login page and log in with your password.")
 	return nil
 }
 

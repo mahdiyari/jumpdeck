@@ -47,7 +47,8 @@ export function chime(ok = true) {
 export const NERD_SYMBOLS = 'Symbols Nerd Font Mono'
 export const fontStack = (family: string) => `${family}, "${NERD_SYMBOLS}"`
 
-export const HTTPS_GUIDE = 'https://github.com/mahdiyari/jumpdeck/blob/master/MANUAL.md#https'
+export const MANUAL = 'https://github.com/mahdiyari/jumpdeck/blob/master/MANUAL.md'
+export const HTTPS_GUIDE = MANUAL + '#https'
 
 // navigator.clipboard only exists in secure contexts (plain http on a LAN IP) and may refuse: fall back to execCommand.
 // Resolves whether the text reached the clipboard.

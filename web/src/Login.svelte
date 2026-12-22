@@ -2,7 +2,7 @@
   import { tick } from 'svelte'
   import { ui, api, ApiError } from './state.svelte'
   import { viewport } from './viewport.svelte'
-  import { HTTPS_GUIDE } from './util'
+  import { HTTPS_GUIDE, MANUAL } from './util'
 
   const setup = ui.view === 'setup'
   let password = $state('')
@@ -67,6 +67,7 @@
       <label>
         Authenticator code
         <input name="totp" bind:this={codeField} bind:value={code} inputmode="numeric" autocomplete="one-time-code" enterkeyhint="go" pattern={'[0-9]{6}'} maxlength="6" required />
+        <span><a href="{MANUAL}#lost-authenticator" target="_blank" rel="noreferrer">Lost your authenticator?</a></span>
       </label>
     {/if}
     {#if err}<p class="error" role="alert">{err}</p>{/if}

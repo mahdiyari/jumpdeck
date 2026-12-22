@@ -3,12 +3,15 @@
 // The installed binary (in the Docker image, or /usr/local/bin) can't overwrite itself, so updates live in the data
 // directory and the installed binary starts them:
 //
-//	update/next     downloaded; on its first start it also holds a copy of the database
-//	update/current  the update in use
-//	update/failed   release.json of an update that didn't start
-//	update/off      exists when looking for updates is turned off
+//	update/next      downloaded; on its first start it also holds a copy of the database
+//	update/current   the update in use
+//	update/previous  what current replaced: the database from before it, and the update in use then, if any
+//	update/back      exists when the next start should return to previous
+//	update/failed    release.json of an update that didn't start
+//	update/off       exists when looking for updates is turned off
 //
-// next and current hold the binary and the signed release.json with its version and hash, checked before every start.
+// next, current and previous hold the binary and the signed release.json with its version and hash, checked before
+// every start. The installed binary may be older than the update it starts: keep what it does with next and current.
 package update
 
 import (
@@ -149,7 +152,10 @@ func Start(dataDir string) error {
 	if r, err := load(current); err == nil && newer(r.Version, Version) {
 		version, updated = r.Version, true
 	} else if err == nil {
-		os.RemoveAll(current) // the installed binary caught up
+		// The installed binary caught up.
+		for _, name := range []string{"current", "previous", "back"} {
+			os.RemoveAll(filepath.Join(dir, name))
+		}
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		slog.Error("cannot use the installed update", "err", err)
 	}
@@ -183,22 +189,70 @@ func run(dir string) error {
 	return syscall.Exec(filepath.Join(dir, binary), os.Args, os.Environ())
 }
 
-// Started keeps the update this process is: it opened the database and listens.
+// Started keeps the update this process is: it opened the database and listens. What it replaced stays in previous.
 func Started(dataDir string) {
 	dir := filepath.Join(dataDir, "update")
-	next, current := filepath.Join(dir, "next"), filepath.Join(dir, "current")
+	next, current, previous := filepath.Join(dir, "next"), filepath.Join(dir, "current"), filepath.Join(dir, "previous")
 	if !isUpdate() || !exists(filepath.Join(next, tried)) {
 		return
 	}
-	// A crash in between only repeats the first start.
-	for _, name := range []string{tried, database, database + "-wal"} {
-		os.Remove(filepath.Join(next, name))
-	}
+	os.RemoveAll(previous)
 	os.RemoveAll(filepath.Join(dir, "failed"))
-	os.RemoveAll(current)
-	if err := os.Rename(next, current); err != nil {
+	// A crash from here on only repeats the first start.
+	os.Remove(filepath.Join(next, tried))
+	err := os.Rename(current, previous)
+	if errors.Is(err, fs.ErrNotExist) { // the installed binary ran before
+		err = os.Mkdir(previous, 0o700)
+	}
+	for _, name := range []string{database, database + "-wal"} {
+		if e := os.Rename(filepath.Join(next, name), filepath.Join(previous, name)); !errors.Is(e, fs.ErrNotExist) {
+			err = errors.Join(err, e)
+		}
+	}
+	if err = errors.Join(err, os.Rename(next, current)); err != nil {
 		slog.Error("keep the update", "err", err)
 	}
+}
+
+// AskBack makes the next start return to what the update in use replaced. It returns that version, empty for the
+// installed binary, and when its database was copied.
+func AskBack(dataDir string) (version string, copied time.Time, err error) {
+	dir := filepath.Join(dataDir, "update")
+	st, err := os.Stat(filepath.Join(dir, "previous", database))
+	if !isUpdate() || errors.Is(err, fs.ErrNotExist) {
+		return "", copied, errors.New("there is no earlier version to go back to")
+	} else if err != nil {
+		return "", copied, err
+	}
+	r, err := load(filepath.Join(dir, "previous"))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return "", copied, fmt.Errorf("cannot use the earlier version: %w", err)
+	}
+	return r.Version, st.ModTime(), os.WriteFile(filepath.Join(dir, "back"), nil, 0o600)
+}
+
+// GoBack does what AskBack asked for. Call it before opening the database. It returns nil when there is nothing to do.
+func GoBack(dataDir string) error {
+	dir := filepath.Join(dataDir, "update")
+	back, current, previous := filepath.Join(dir, "back"), filepath.Join(dir, "current"), filepath.Join(dir, "previous")
+	if !isUpdate() || !exists(back) {
+		return nil
+	}
+	slog.Info("going back to the version before this update")
+	if err := restore(previous, dataDir); err != nil {
+		return err
+	}
+	if err := os.Remove(back); err != nil {
+		return err
+	}
+	if err := os.RemoveAll(current); err != nil {
+		return err
+	}
+	// Without a binary in it, the installed one runs.
+	if err := os.Rename(previous, current); err != nil {
+		return err
+	}
+	return Restart()
 }
 
 // Failed hands back to the installed binary when an update can't start for the first time.
@@ -243,24 +297,30 @@ func prepare(dataDir string) error {
 	return write(filepath.Join(next, tried), http.NoBody, 0o600)
 }
 
-// undo puts the copied database back. Interrupted at any point, it can run again.
 func undo(dataDir string) error {
-	next := filepath.Join(dataDir, "update", "next")
+	if err := restore(filepath.Join(dataDir, "update", "next"), dataDir); err != nil {
+		return err
+	}
+	return discard(filepath.Join(dataDir, "update"))
+}
+
+// restore puts the database copied to dir back. Interrupted at any point, it can run again.
+func restore(dir, dataDir string) error {
 	db := filepath.Join(dataDir, database)
-	if exists(filepath.Join(next, database)) {
+	if exists(filepath.Join(dir, database)) {
 		for _, name := range []string{db + "-wal", db + "-shm"} {
 			if err := os.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				return err
 			}
 		}
-		if err := os.Rename(filepath.Join(next, database), db); err != nil {
+		if err := os.Rename(filepath.Join(dir, database), db); err != nil {
 			return err
 		}
 	}
-	if err := os.Rename(filepath.Join(next, database+"-wal"), db+"-wal"); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := os.Rename(filepath.Join(dir, database+"-wal"), db+"-wal"); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	return discard(filepath.Join(dataDir, "update"))
+	return nil
 }
 
 // discard remembers only which version failed.
@@ -397,11 +457,12 @@ func (u *Updater) Install(ctx context.Context) error {
 	if _, err := load(tmp); err != nil {
 		return err
 	}
-	next := filepath.Join(u.dir, "next")
-	if err := os.RemoveAll(next); err != nil {
-		return err
+	for _, name := range []string{"next", "back"} { // updating again overrides an earlier wish to go back
+		if err := os.RemoveAll(filepath.Join(u.dir, name)); err != nil {
+			return err
+		}
 	}
-	return os.Rename(tmp, next)
+	return os.Rename(tmp, filepath.Join(u.dir, "next"))
 }
 
 // latest is nil while nothing is released.
