@@ -100,7 +100,7 @@ xterm.js does the terminals and codemirror does the editor.
 
 ## AI
 
-Of course I used AI. And will continue to do so. Engineering and testing is from me and coding from my lovely agent.
+Of course I used AI. And will continue to do so. "Engineering" and testing is from me and coding from my lovely agent.
 
 ## License
 
