@@ -395,8 +395,11 @@ func (s *Server) totpSetup(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *Server) totpEnable(w http.ResponseWriter, r *http.Request) error {
-	var b struct{ Code string }
+	var b struct{ Code, Password string }
 	if err := readJSON(r, &b); err != nil {
+		return err
+	}
+	if _, err := s.checkPassword(r, b.Password); err != nil {
 		return err
 	}
 	s.mu.Lock()

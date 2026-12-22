@@ -155,10 +155,10 @@
   async function enableTotp(e: SubmitEvent) {
     e.preventDefault()
     try {
-      await api('POST', '/api/auth/totp/enable', { code: totpCode })
+      await api('POST', '/api/auth/totp/enable', { code: totpCode, password: totpPw })
       totp = ui.totp = true
       totpSetup = null
-      totpCode = ''
+      totpCode = totpPw = ''
       toast('Two-factor authentication enabled')
     } catch (e) {
       fail(e)
@@ -576,16 +576,19 @@
             </form>
           {:else if totpSetup}
             <form onsubmit={enableTotp} class="col-form">
-              <p class="muted">Add this secret to your authenticator app, then enter the 6-digit code it shows.</p>
+              <p class="muted">Add this secret to your authenticator app, then enter the 6-digit code it shows and your password.</p>
               <dl class="kv">
                 <dt>Secret</dt>
                 <dd><code>{totpSetup.secret}</code> <button type="button" class="icon" aria-label="Copy secret" onclick={() => copyText(totpSetup!.secret)}><Icon name="copy" /></button></dd>
                 <dt>URI</dt>
                 <dd><code class="wrap">{totpSetup.uri}</code> <button type="button" class="icon" aria-label="Copy URI" onclick={() => copyText(totpSetup!.uri)}><Icon name="copy" /></button></dd>
               </dl>
-              <div class="inline">
-                <label class="grow">Authenticator code <input bind:value={totpCode} inputmode="numeric" autocomplete="one-time-code" pattern={'[0-9]{6}'} maxlength="6" enterkeyhint="done" required /></label>
-                <button type="button" onclick={() => { totpSetup = null; totpCode = '' }}>Cancel</button>
+              <div class="two">
+                <label>Authenticator code <input bind:value={totpCode} inputmode="numeric" autocomplete="one-time-code" pattern={'[0-9]{6}'} maxlength="6" required /></label>
+                <label>Password <input type="password" bind:value={totpPw} required autocomplete="current-password" /></label>
+              </div>
+              <div class="actions">
+                <button type="button" onclick={() => { totpSetup = null; totpCode = totpPw = '' }}>Cancel</button>
                 <button class="primary">Turn on</button>
               </div>
             </form>
