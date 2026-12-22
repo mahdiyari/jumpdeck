@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Makes a release on this machine, from the last commit:
 #   dev/release.sh key      once: creates the signing key and puts its public half in the source
-#   dev/release.sh 1.2.3    builds and signs into dist/, then tags the commit
+#   dev/release.sh 1.2.3    builds and signs into dist/; publishing it on GitHub creates the tag
 # Every installed Jumpdeck accepts only updates signed with this key. Losing it means nobody can update with a click
 # again; leaking it lets others replace Jumpdeck on every server. Keep a copy somewhere safe, never in the repository.
 set -euo pipefail
@@ -47,13 +47,11 @@ openssl pkeyutl -sign -rawin -inkey "$key" -in release.json -out release.json.si
 { printf '\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00'; base64 -d <<<"$committed"; } |
   openssl pkeyutl -verify -rawin -pubin -keyform DER -inkey /dev/stdin -in release.json -sigfile release.json.sig ||
   die "the signing key is not the one in $src"
-cd ..
-git tag "$tag"
 
 cat <<EOF
 
-Built and signed Jumpdeck $version in dist/, tagged $tag. To publish:
-  1. git push origin master $tag
+Built and signed Jumpdeck $version in dist/. To publish:
+  1. Push the last commit, and nothing newer until step 2 is done: GitHub tags the newest commit it has.
   2. Open https://github.com/mahdiyari/jumpdeck/releases/new?tag=$tag, attach all four files in dist/ and publish.
 GitHub then builds the Docker image. Installed copies see the update within a day.
 EOF
