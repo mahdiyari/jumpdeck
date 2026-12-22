@@ -29,6 +29,7 @@
   import { transferState, clearTransfers } from './transfers.svelte'
   import Tunnels from './Tunnels.svelte'
   import Settings from './Settings.svelte'
+  import { checkUpdate, update } from './update.svelte'
   import Menu, { type MenuItem } from './Menu.svelte'
   import Icon, { type IconName } from './Icon.svelte'
   import Palette, { type Command } from './Palette.svelte'
@@ -45,7 +46,7 @@
   let renaming = $state<string | null>(null) // workspace or pane key
   let menu = $state<{ x: number; y: number; label: string; items: MenuItem[] } | null>(null)
   let modal = $state<
-    null | { kind: 'host'; host: Host | null; from?: Partial<Host>; quick?: boolean } | { kind: 'tunnels' | 'settings' | 'import' | 'transfers' }
+    null | { kind: 'host'; host: Host | null; from?: Partial<Host>; quick?: boolean } | { kind: 'tunnels' | 'settings' | 'updates' | 'import' | 'transfers' }
   >(null)
   let palette = $state(false)
   let arranging = $state(false)
@@ -99,6 +100,11 @@
   $effect(() => {
     if (ui.view !== 'main') return
     return untrack(() => poll(refresh, 10000))
+  })
+
+  $effect(() => {
+    if (ui.view !== 'main') return
+    return untrack(() => poll(() => checkUpdate().catch(() => {}), 24 * 3600 * 1000)) // Settings shows errors
   })
 
   onMount(() => () => {
@@ -615,6 +621,7 @@
     add('Transfers', () => (modal = { kind: 'transfers' }))
     add('Tunnels', () => (modal = { kind: 'tunnels' }))
     add('Settings', () => (modal = { kind: 'settings' }))
+    add('Check for updates', () => (modal = { kind: 'updates' }))
     return c
   }
 
@@ -958,6 +965,9 @@
       </div>
     {/if}
     <div class="side-buttons">
+      {#if update.status?.latest}
+        <button class="install" onclick={() => (modal = { kind: 'updates' })}>Update to {update.status.latest.version}</button>
+      {/if}
       {#if install.prompt && !viewport.standalone}
         <button class="install" title="Installed app windows pass Ctrl+W/T/N to the terminal" onclick={promptInstall}>Install app</button>
       {/if}
@@ -1265,8 +1275,8 @@
   <Transfers onclose={() => (modal = null)} />
 {:else if modal?.kind === 'tunnels'}
   <Tunnels onclose={() => (modal = null)} />
-{:else if modal?.kind === 'settings'}
-  <Settings onclose={() => (modal = null)} />
+{:else if modal?.kind === 'settings' || modal?.kind === 'updates'}
+  <Settings start={modal.kind === 'updates' ? 'updates' : undefined} onclose={() => (modal = null)} />
 {/if}
 
 {#if menu}

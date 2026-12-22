@@ -18,6 +18,7 @@ import (
 	"github.com/mahdiyari/jumpdeck/internal/store"
 	"github.com/mahdiyari/jumpdeck/internal/term"
 	"github.com/mahdiyari/jumpdeck/internal/tunnel"
+	"github.com/mahdiyari/jumpdeck/internal/update"
 	"github.com/mahdiyari/jumpdeck/internal/vault"
 	"github.com/mahdiyari/jumpdeck/internal/web"
 	spa "github.com/mahdiyari/jumpdeck/web"
@@ -30,9 +31,12 @@ func env(k, def string) string {
 	return def
 }
 
+func dataDir() string { return env("JUMPDECK_DATA", "./data") }
+
 func main() {
 	if err := run(); err != nil {
 		slog.Error("fatal", "err", err)
+		update.Failed(dataDir())
 		os.Exit(1)
 	}
 }
@@ -40,7 +44,7 @@ func main() {
 func run() error {
 	addr := env("JUMPDECK_ADDR", "127.0.0.1:8080")
 	cfg := web.Config{
-		DataDir: env("JUMPDECK_DATA", "./data"),
+		DataDir: dataDir(),
 		KeyFile: os.Getenv("JUMPDECK_KEY_FILE"),
 		Restart: make(chan struct{}),
 	}
@@ -57,6 +61,9 @@ func run() error {
 	}
 	cfg.SPA = dist
 
+	if err := update.Start(cfg.DataDir); err != nil {
+		return err
+	}
 	st, err := store.Open(cfg.DataDir)
 	if err != nil {
 		return err
@@ -81,10 +88,15 @@ func run() error {
 	defer stop()
 	go met.Run(ctx)
 
-	hs := &http.Server{Addr: addr, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	hs := &http.Server{Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	update.Started(cfg.DataDir)
 	errc := make(chan error, 1)
-	go func() { errc <- hs.ListenAndServe() }()
-	slog.Info("jumpdeck listening", "addr", addr)
+	go func() { errc <- hs.Serve(ln) }()
+	slog.Info("jumpdeck listening", "addr", addr, "version", update.Version)
 	var restart bool
 	select {
 	case err := <-errc:
@@ -101,11 +113,9 @@ func run() error {
 	}
 	if restart {
 		// A restore replaces every host and the vault. No old worker, SSH connection or login may survive.
-		exe, err := os.Executable()
-		if err != nil {
-			return err
-		}
-		return syscall.Exec(exe, os.Args, os.Environ())
+		// Exec skips the deferred Close, and an update copies the database file before its first start.
+		st.Close()
+		return update.Restart()
 	}
 	return nil
 }

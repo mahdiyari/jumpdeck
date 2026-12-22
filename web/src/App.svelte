@@ -35,6 +35,14 @@
       <button class="primary" onclick={() => location.reload()}>Continue to login</button>
     </div>
   </div>
+{:else if ui.view === 'updating'}
+  <div class="center">
+    <div class="card" role="status">
+      <h1>Updating</h1>
+      <p>Jumpdeck is restarting. The login page opens when it's back.</p>
+      <p class="muted">Usually a few seconds. If nothing happens for a minute, check Jumpdeck's log on the server.</p>
+    </div>
+  </div>
 {:else if ui.view !== 'boot'}
   {#key ui.view}<Login />{/key}
 {:else if bootError}

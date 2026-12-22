@@ -6,6 +6,8 @@ Wants=network-online.target
 [Service]
 DynamicUser=yes
 StateDirectory=jumpdeck
+# Updates installed from the app run from there.
+ExecPaths=/var/lib/jumpdeck
 Environment=JUMPDECK_DATA=/var/lib/jumpdeck
 ExecStart=/usr/local/bin/jumpdeck
 Restart=on-failure

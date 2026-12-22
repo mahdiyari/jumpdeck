@@ -13,6 +13,7 @@
   import { chime, copyText, fontStack } from './util'
   import { wallpaper, setWallpaper, removeWallpaper } from './wallpaper.svelte'
   import { notify } from './notify'
+  import { checkUpdate, installUpdate, update } from './update.svelte'
   import { fonts, selectedFont, terminalFont } from './fonts.svelte'
   import { actions, hint, rebind, shortcutGroups, type Action } from './term/shortcuts'
   import Icon, { type IconName } from './Icon.svelte'
@@ -20,7 +21,7 @@
   type Known = { host: string; port: number; keyType: string; fingerprint: string; firstSeen: number }
   type ThemeKey = TermPrefs['theme']
 
-  let { onclose }: { onclose: () => void } = $props()
+  let { onclose, start }: { onclose: () => void; start?: string } = $props()
 
   const sections: { id: string; label: string; icon: IconName }[] = [
     { id: 'appearance', label: 'Appearance', icon: 'palette' },
@@ -30,12 +31,17 @@
     { id: 'credentials', label: 'Credentials', icon: 'key-round' },
     { id: 'known', label: 'Known hosts', icon: 'fingerprint' },
     { id: 'backup', label: 'Backup & restore', icon: 'download' },
+    { id: 'updates', label: 'Updates', icon: 'refresh-cw' },
   ]
-  let section = $state(lastSection)
-  let opened = $state(!viewport.mobile)
+  // svelte-ignore state_referenced_locally
+  let section = $state(start ?? lastSection)
+  // svelte-ignore state_referenced_locally
+  let opened = $state(!viewport.mobile || !!start)
   const index = $derived(viewport.mobile && !opened)
   let settings: HTMLDivElement
   let backupBusy = $state(false)
+  let updateBusy = $state('') // what it is doing
+  const busy = $derived(backupBusy || !!updateBusy)
   $effect(() => void (lastSection = section))
 
   async function navigate(id?: string) {
@@ -160,6 +166,17 @@
     }
   }
 
+  async function runUpdate(step: string, fn: () => Promise<unknown>) {
+    updateBusy = step
+    await fn().catch(fail)
+    updateBusy = ''
+  }
+
+  async function setUpdateChecks(on: boolean) {
+    await api('PUT', '/api/update', { off: !on }).catch(fail)
+    await checkUpdate().catch(fail)
+  }
+
   async function delCred(c: Credential) {
     if (!await askOk('Delete credential?', c.name, 'Delete', true)) return
     await api('DELETE', `/api/credentials/${c.id}`).catch(fail)
@@ -187,12 +204,12 @@
   </label>
 {/snippet}
 
-<Modal title="Settings" {onclose} full locked={backupBusy} onback={viewport.mobile && opened ? () => navigate() : undefined}>
+<Modal title="Settings" {onclose} full locked={busy} onback={viewport.mobile && opened ? () => navigate() : undefined}>
   <div class="settings" class:pages={viewport.mobile} bind:this={settings}>
     {#if !viewport.mobile || index}
       <nav aria-label="Settings sections">
         {#each sections as s (s.id)}
-          <button value={s.id} class:on={!index && section === s.id} disabled={backupBusy} aria-current={!index && section === s.id ? 'page' : undefined} onclick={() => navigate(s.id)}>
+          <button value={s.id} class:on={!index && section === s.id} disabled={busy} aria-current={!index && section === s.id ? 'page' : undefined} onclick={() => navigate(s.id)}>
             <Icon name={s.icon} />{s.label}
           </button>
         {/each}
@@ -202,7 +219,7 @@
     {#if !index}
     <div class="content">
       {#if viewport.mobile}
-        <button class="back" disabled={backupBusy} onclick={() => navigate()}>← Back to settings</button>
+        <button class="back" disabled={busy} onclick={() => navigate()}>← Back to settings</button>
       {/if}
       {#if section === 'appearance'}
         <div class="head"><h3>Appearance</h3><p class="muted">How Jumpdeck and its terminals look. Changes apply right away and are saved in this browser.</p></div>
@@ -574,6 +591,35 @@
         </div>
         <Backup bind:busy={backupBusy} />
         <p class="muted">Excludes browser preferences, unsaved edits, remote files, shell processes and the optional unattended unlock key.</p>
+      {:else if section === 'updates'}
+        {@const s = update.status}
+        <div class="head"><h3>Updates</h3><p class="muted">{s?.version === 'dev' ? 'Jumpdeck, built from source' : `Jumpdeck ${s?.version ?? ''}`}</p></div>
+        {#if s && !s.supported}
+          <p class="blank muted">This build can't update itself. Pull the source and build it again, or use a released version.</p>
+        {:else if s}
+          <div class="box">
+            <div class="item">
+              <div class="text">
+                <strong>{s.latest ? `Jumpdeck ${s.latest.version} is available` : 'No update available'}</strong>
+                {#if s.latest && s.failed === s.latest.version}<span class="warn-text">This version didn't start last time and was undone. The server's log says why.</span>{/if}
+                <span class="muted" role="status">{updateBusy || (s.latest ? 'Installs with one click. If it doesn\'t start, Jumpdeck goes back by itself.' : s.off ? 'Not looking for updates.' : 'Jumpdeck looks once a day.')}</span>
+              </div>
+              <div class="ctl">
+                <button disabled={busy} onclick={() => runUpdate('Checking…', () => checkUpdate(true))}>Check now</button>
+                {#if s.latest}
+                  {@const version = s.latest.version}
+                  <button class="primary" disabled={busy} onclick={() => runUpdate('Preparing…', () => installUpdate(version, (step) => (updateBusy = `${step}…`)))}>Update</button>
+                {/if}
+              </div>
+            </div>
+            {#if s.latest?.notes}<div class="item notes">{s.latest.notes}</div>{/if}
+            <div class="item">
+              <div class="text"><strong>Look for updates</strong><span class="muted">Asks GitHub once a day while Jumpdeck is open. Sends nothing about you or your servers.</span></div>
+              <div class="ctl">{@render toggle(!s.off, 'Look for updates', setUpdateChecks)}</div>
+            </div>
+          </div>
+        {/if}
+        <p class="muted"><a href="https://github.com/mahdiyari/jumpdeck" target="_blank" rel="noreferrer">Source code</a> · <a href="/licenses.txt" target="_blank">Licenses</a></p>
       {:else if section === 'credentials'}
         <div class="head with-action">
           <div><h3>Credentials</h3><p class="muted">Private keys and passwords hosts log in with. Stored encrypted.</p></div>
@@ -683,6 +729,8 @@
   button.danger { color: var(--bad); }
   button.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--bad) 12%, transparent); border-color: var(--bad); }
 
+  .notes { white-space: pre-wrap; overflow-wrap: anywhere; }
+  a { color: var(--accent); }
   .binding { padding-block: 8px; }
   .binding button { font-family: var(--mono); min-width: 160px; }
   .preview { border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; margin-bottom: 16px; overflow: hidden; }

@@ -25,6 +25,7 @@ import (
 	"github.com/mahdiyari/jumpdeck/internal/store"
 	"github.com/mahdiyari/jumpdeck/internal/term"
 	"github.com/mahdiyari/jumpdeck/internal/tunnel"
+	"github.com/mahdiyari/jumpdeck/internal/update"
 	"github.com/mahdiyari/jumpdeck/internal/vault"
 )
 
@@ -44,6 +45,7 @@ type Server struct {
 	terms   *term.Manager
 	tunnels *tunnel.Supervisor
 	metrics *metrics.Poller
+	updates *update.Updater
 
 	mu          sync.Mutex
 	sessions    map[string]authSession
@@ -55,7 +57,7 @@ type Server struct {
 	edits       sync.Map           // host and path currently being saved
 	downloads   sync.Map           // live browser downloads, keyed by one-use ticket
 	uploads     sync.Map           // in-flight chunks and recent upload receipts
-	backupMu    sync.Mutex         // only one snapshot or restore in memory at a time
+	backupMu    sync.Mutex         // only one snapshot, restore or update at a time
 
 	hostMu   sync.Mutex // host changes and temporary host reservations
 	starting map[int64]*sessionStarts
@@ -63,7 +65,7 @@ type Server struct {
 
 func New(cfg Config, st *store.Store, v *vault.Vault, pool *sshpool.Pool, terms *term.Manager,
 	tunnels *tunnel.Supervisor, met *metrics.Poller) *Server {
-	return &Server{cfg: cfg, st: st, v: v, pool: pool, terms: terms, tunnels: tunnels, metrics: met,
+	return &Server{cfg: cfg, st: st, v: v, pool: pool, terms: terms, tunnels: tunnels, metrics: met, updates: update.New(cfg.DataDir),
 		sessions: map[string]authSession{}, fails: map[string][]time.Time{}, ids: map[int64]*idNames{}, starting: map[int64]*sessionStarts{}}
 }
 
@@ -89,6 +91,9 @@ func (s *Server) Handler() http.Handler {
 	authed("POST /api/auth/totp/disable", s.totpDisable)
 	authed("POST /api/backup", s.backup)
 	authed("POST /api/restore", s.restore)
+	authed("GET /api/update", s.updateStatus)
+	authed("PUT /api/update", s.updateSettings)
+	authed("POST /api/update", s.installUpdate)
 
 	authed("GET /api/credentials", s.listCredentials)
 	authed("POST /api/credentials", s.saveCredential)
