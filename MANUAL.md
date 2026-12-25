@@ -140,9 +140,14 @@ If the new version doesn't start, Jumpdeck goes back to the previous one, with t
 
 ### Going back to the previous version
 
-If an update starts but something else is broken, you can go back. Jumpdeck keeps the version before the last update, and its database from that moment, until the next update.
+If an update starts but something else is broken, you can go back in **Settings → Updates**. Jumpdeck keeps the version before the last update, and its database from that moment, until the next update. You choose which data to use:
 
-**Everything you changed in Jumpdeck since the update is lost**, such as new hosts and credentials, and the login password is the one from before. Going back from 0.1.2 to 0.1.1 also loses all host colors. Agent and tmux terminals opened since then keep running on their hosts, but Jumpdeck no longer lists them, so end them first.
+- **Keep my current data.** Only what the older version has no place for is lost. If Jumpdeck can't convert your data for it, it says so and changes nothing.
+- **Use the data from before the update**, for when the update damaged your data. Everything you changed in Jumpdeck since then is lost, such as new hosts and credentials, and the login password is the one from before. Agent and tmux terminals opened since then keep running on their hosts, but Jumpdeck no longer lists them, so end them first.
+
+Going back from 0.1.2 to 0.1.1 loses all host colors either way.
+
+If you can't open the settings, use the command on the machine Jumpdeck runs on. `rollback` keeps your current data; `rollback old-data` uses the data from before the update.
 
 ```sh
 # Docker Compose
@@ -155,7 +160,7 @@ docker exec jumpdeck /jumpdeck rollback && docker restart jumpdeck
 sudo JUMPDECK_DATA=/var/lib/jumpdeck /usr/local/bin/jumpdeck rollback && sudo systemctl restart jumpdeck
 ```
 
-This needs Jumpdeck 0.1.1 or later, and works for updates installed with **Update**. If you pulled a newer image instead, there is nothing to go back to: restore a backup into the older image.
+This needs Jumpdeck 0.1.2 or later; 0.1.1 only has the command, and always uses the data from before the update. It works for updates installed with **Update**. If you pulled a newer image instead, there is nothing to go back to: restore a backup into the older image.
 
 ### Where updates are kept
 

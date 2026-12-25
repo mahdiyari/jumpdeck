@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -67,7 +68,7 @@ func run() error {
 		return err
 	}
 	if len(os.Args) > 1 { // after Start: only the newest version knows the database
-		if err := command(os.Args[1], cfg.DataDir); err != nil {
+		if err := command(strings.Join(os.Args[1:], " "), cfg.DataDir); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -134,21 +135,27 @@ func run() error {
 
 // command runs beside a serving Jumpdeck, so it must not replace the database.
 func command(name, dataDir string) error {
-	if name != "disable-two-factor" && name != "rollback" {
-		return fmt.Errorf("unknown command %q; there are disable-two-factor and rollback", name)
+	keepData := name == "rollback"
+	rollback := keepData || name == "rollback old-data"
+	if !rollback && name != "disable-two-factor" {
+		return fmt.Errorf("unknown command %q; there are disable-two-factor, rollback and rollback old-data", name)
 	}
 	if _, err := os.Stat(filepath.Join(dataDir, "jumpdeck.db")); err != nil {
 		return fmt.Errorf("no Jumpdeck data here, set JUMPDECK_DATA to its folder (%w)", err)
 	}
-	if name == "rollback" {
-		version, copied, err := update.AskBack(dataDir)
+	if rollback {
+		version, copied, err := update.AskBack(dataDir, keepData)
 		if err != nil {
 			return err
 		}
 		if version == "" {
 			version = "the installed version"
 		}
-		fmt.Printf("The next start goes back to %s, with the data from %s. Restart Jumpdeck now.\n", version, copied.Format("2006-01-02 15:04 MST"))
+		data := "your current data"
+		if !keepData {
+			data = "the data from " + copied.Format("2006-01-02 15:04 MST")
+		}
+		fmt.Printf("The next start goes back to %s, with %s. Restart Jumpdeck now.\n", version, data)
 		return nil
 	}
 	st, err := store.Open(dataDir)

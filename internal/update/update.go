@@ -6,7 +6,9 @@
 //	update/next      downloaded; on its first start it also holds a copy of the database
 //	update/current   the update in use
 //	update/previous  what current replaced: the database from before it, and the update in use then, if any
-//	update/back      exists when the next start should return to previous
+//	update/back      exists when the next start should return to previous, with the database in it
+//	update/keep      the same with the current data: once that is converted into previous, this becomes back
+//	update/kept      the conversion while it runs
 //	update/failed    release.json of an update that didn't start
 //	update/off       exists when looking for updates is turned off
 //
@@ -36,6 +38,7 @@ import (
 	"time"
 
 	"github.com/mahdiyari/jumpdeck/internal/progress"
+	"github.com/mahdiyari/jumpdeck/internal/store"
 )
 
 // Strings, so a build can set them with -ldflags -X.
@@ -153,7 +156,7 @@ func Start(dataDir string) error {
 		version, updated = r.Version, true
 	} else if err == nil {
 		// The installed binary caught up.
-		for _, name := range []string{"current", "previous", "back"} {
+		for _, name := range []string{"current", "previous", "back", "keep"} {
 			os.RemoveAll(filepath.Join(dir, name))
 		}
 	} else if !errors.Is(err, fs.ErrNotExist) {
@@ -214,9 +217,9 @@ func Started(dataDir string) {
 	}
 }
 
-// AskBack makes the next start return to what the update in use replaced. It returns that version, empty for the
-// installed binary, and when its database was copied.
-func AskBack(dataDir string) (version string, copied time.Time, err error) {
+// AskBack makes the next start return to what the update in use replaced, with the current data or with the database
+// from before the update. It returns that version, empty for the installed binary, and when its database was copied.
+func AskBack(dataDir string, keepData bool) (version string, copied time.Time, err error) {
 	dir := filepath.Join(dataDir, "update")
 	st, err := os.Stat(filepath.Join(dir, "previous", database))
 	if !isUpdate() || errors.Is(err, fs.ErrNotExist) {
@@ -228,14 +231,67 @@ func AskBack(dataDir string) (version string, copied time.Time, err error) {
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return "", copied, fmt.Errorf("cannot use the earlier version: %w", err)
 	}
-	return r.Version, st.ModTime(), os.WriteFile(filepath.Join(dir, "back"), nil, 0o600)
+	ask, other := "back", "keep"
+	if keepData {
+		ask, other = other, ask
+		// Only a trial, while there is someone to tell: the data can still change until the restart.
+		err := convert(dataDir)
+		os.RemoveAll(filepath.Join(dir, "kept"))
+		if err != nil {
+			return "", copied, fmt.Errorf("could not convert your current data for the earlier version (%w); nothing was changed, and you can still go back with the data from before the update", err)
+		}
+	}
+	if err := os.RemoveAll(filepath.Join(dir, other)); err != nil {
+		return "", copied, err
+	}
+	return r.Version, st.ModTime(), os.WriteFile(filepath.Join(dir, ask), nil, 0o600)
+}
+
+// convert writes the current database to kept, in the layout of the one in previous.
+func convert(dataDir string) error {
+	dir := filepath.Join(dataDir, "update")
+	kept := filepath.Join(dir, "kept")
+	if err := os.RemoveAll(kept); err != nil {
+		return err
+	}
+	if err := os.Mkdir(kept, 0o700); err != nil {
+		return err
+	}
+	return store.Downgrade(filepath.Join(dataDir, database), filepath.Join(dir, "previous", database), filepath.Join(kept, database))
+}
+
+// keepData replaces the database in previous with the current data. Interrupted at any point, it can run again.
+func keepData(dataDir string) error {
+	dir := filepath.Join(dataDir, "update")
+	previous := filepath.Join(dir, "previous", database)
+	if err := convert(dataDir); err != nil {
+		return err
+	}
+	if err := os.Remove(previous + "-wal"); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if err := os.Rename(filepath.Join(dir, "kept", database), previous); err != nil {
+		return err
+	}
+	return os.Rename(filepath.Join(dir, "keep"), filepath.Join(dir, "back"))
 }
 
 // GoBack does what AskBack asked for. Call it before opening the database. It returns nil when there is nothing to do.
 func GoBack(dataDir string) error {
 	dir := filepath.Join(dataDir, "update")
 	back, current, previous := filepath.Join(dir, "back"), filepath.Join(dir, "current"), filepath.Join(dir, "previous")
-	if !isUpdate() || !exists(back) {
+	if !isUpdate() {
+		return nil
+	}
+	if keep := filepath.Join(dir, "keep"); exists(keep) {
+		err := keepData(dataDir)
+		os.RemoveAll(filepath.Join(dir, "kept"))
+		if err != nil {
+			slog.Error("cannot go back with the current data; staying on this version", "err", err)
+			return os.Remove(keep)
+		}
+	}
+	if !exists(back) {
 		return nil
 	}
 	slog.Info("going back to the version before this update")
@@ -364,8 +420,23 @@ type Status struct {
 	Version   string   `json:"version"`
 	Supported bool     `json:"supported"`
 	Off       bool     `json:"off"`
-	Latest    *Release `json:"latest"` // only when newer
-	Failed    string   `json:"failed"` // the version that didn't start
+	Latest    *Release `json:"latest"`   // only when newer
+	Failed    string   `json:"failed"`   // the version that didn't start
+	Previous  *Earlier `json:"previous"` // what AskBack returns to
+}
+
+type Earlier struct {
+	Version string    `json:"version"` // empty for the installed binary
+	Copied  time.Time `json:"copied"`  // when its database was copied
+}
+
+// claimed is the version of the release in dir, not checked, or empty.
+func claimed(dir string) string {
+	var r Release
+	if data, err := os.ReadFile(filepath.Join(dir, manifest)); err != nil || json.Unmarshal(data, &r) != nil {
+		return ""
+	}
+	return r.Version
 }
 
 // Status looks for a new release at most once a day, or right away when asked to.
@@ -393,9 +464,10 @@ func (u *Updater) Status(ctx context.Context, now bool) (Status, error) {
 	if u.latest != nil && newer(u.latest.Version, Version) {
 		s.Latest = &Release{Version: u.latest.Version, Notes: u.latest.Notes}
 	}
-	var failed Release
-	if data, err := os.ReadFile(filepath.Join(u.dir, "failed", manifest)); err == nil && json.Unmarshal(data, &failed) == nil {
-		s.Failed = failed.Version
+	s.Failed = claimed(filepath.Join(u.dir, "failed"))
+	previous := filepath.Join(u.dir, "previous")
+	if st, err := os.Stat(filepath.Join(previous, database)); err == nil && isUpdate() {
+		s.Previous = &Earlier{claimed(previous), st.ModTime()}
 	}
 	return s, nil
 }
@@ -457,7 +529,7 @@ func (u *Updater) Install(ctx context.Context) error {
 	if _, err := load(tmp); err != nil {
 		return err
 	}
-	for _, name := range []string{"next", "back"} { // updating again overrides an earlier wish to go back
+	for _, name := range []string{"next", "back", "keep"} { // updating again overrides an earlier wish to go back
 		if err := os.RemoveAll(filepath.Join(u.dir, name)); err != nil {
 			return err
 		}

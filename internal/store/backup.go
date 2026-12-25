@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -164,4 +165,72 @@ func (s *Store) Restore(ctx context.Context, path string, verify func(User) erro
 	// We still hold the only connection. Don't admit any old requests after committing.
 	s.db.Close()
 	return nil
+}
+
+// Downgrade copies the data of the database current to a new one at to, in the layout of old: a database last used by
+// an earlier version. What that layout has no place for is left out. It fails when a later migration removed or renamed
+// something the earlier version needs.
+func Downgrade(current, old, to string) error {
+	odb, err := sql.Open("sqlite", "file:"+old+"?mode=ro&immutable=1")
+	if err != nil {
+		return err
+	}
+	defer odb.Close()
+	var version int
+	if err := odb.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		return err
+	}
+	names, err := migrations.ReadDir("migrations")
+	if err != nil {
+		return err
+	}
+	if version < 1 || version > len(names) {
+		return fmt.Errorf("unsupported database version %d", version)
+	}
+	ctx := context.Background()
+	db, err := sql.Open("sqlite", "file:"+to+"?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=temp_store(2)") // as in Open
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if err := migrate(ctx, db, names[:version]); err != nil {
+		return err
+	}
+	if _, err := db.ExecContext(ctx, "ATTACH DATABASE ? AS current", current); err != nil {
+		return err
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// Hosts can come before the jump hosts they name. All references are checked at commit.
+	if _, err := tx.ExecContext(ctx, "PRAGMA defer_foreign_keys = ON"); err != nil {
+		return err
+	}
+	// Brackets, as SQLite reads an unknown name in double quotes as text.
+	rows, err := tx.QueryContext(ctx, `SELECT name, (SELECT group_concat('[' || name || ']') FROM pragma_table_info(t.name, 'main'))
+		FROM main.sqlite_schema t WHERE type = 'table' AND name NOT LIKE 'sqlite%'`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var copies []string
+	for rows.Next() {
+		var table, columns string
+		if err := rows.Scan(&table, &columns); err != nil {
+			return err
+		}
+		copies = append(copies, fmt.Sprintf("DELETE FROM main.[%s]; INSERT INTO main.[%[1]s] (%s) SELECT %[2]s FROM current.[%[1]s]", table, columns))
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, q := range copies {
+		if _, err := tx.ExecContext(ctx, q); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }

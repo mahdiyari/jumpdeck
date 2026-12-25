@@ -38,8 +38,8 @@
 {:else if ui.view === 'updating'}
   <div class="center">
     <div class="card" role="status">
-      <h1>Updating</h1>
-      <p>Jumpdeck is restarting. The login page opens when it's back.</p>
+      <h1>Restarting</h1>
+      <p>The login page opens when Jumpdeck is back.</p>
       <p class="muted">Usually a few seconds. If nothing happens for a minute, check Jumpdeck's log on the server.</p>
     </div>
   </div>

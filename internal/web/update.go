@@ -3,6 +3,8 @@ package web
 import (
 	"context"
 	"net/http"
+
+	"github.com/mahdiyari/jumpdeck/internal/update"
 )
 
 func (s *Server) updateStatus(w http.ResponseWriter, r *http.Request) error {
@@ -45,4 +47,29 @@ func (s *Server) installUpdate(w http.ResponseWriter, r *http.Request) error {
 	}
 	s.backupMu.Unlock()
 	return err
+}
+
+func (s *Server) goBack(w http.ResponseWriter, r *http.Request) error {
+	var b struct {
+		Password string `json:"password"`
+		KeepData bool   `json:"keepData"`
+	}
+	if err := readJSON(r, &b); err != nil {
+		return err
+	}
+	if !s.backupMu.TryLock() {
+		return errf(http.StatusConflict, "a backup, restore or update is already in progress")
+	}
+	_, err := s.checkPassword(r, b.Password)
+	if err == nil {
+		if _, _, e := update.AskBack(s.cfg.DataDir, b.KeepData); e != nil {
+			err = errf(http.StatusConflict, "%v", e)
+		}
+	}
+	if err != nil {
+		s.backupMu.Unlock()
+		return err
+	}
+	close(s.cfg.Restart) // keeps backupMu, as above; the restart waits for this response
+	return ok(w)
 }

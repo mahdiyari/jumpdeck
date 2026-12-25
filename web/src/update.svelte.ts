@@ -8,6 +8,7 @@ type Status = {
   off: boolean
   latest: { version: string; notes: string } | null
   failed: string
+  previous: { version: string; copied: string } | null // '' is the installed version
 }
 
 export const update = $state<{ status: Status | null }>({ status: null })
@@ -21,22 +22,38 @@ export async function checkUpdate(now = false) {
   const wanted = sessionStorage.getItem('jd.updating')
   if (wanted) {
     sessionStorage.removeItem('jd.updating')
-    toast(s.version === wanted ? `Updated to Jumpdeck ${wanted}` : `Jumpdeck ${wanted} didn't start. You are back on ${s.version}, with your data as it was.`)
+    toast(s.version === wanted ? `Now running Jumpdeck ${wanted}` : `Could not switch to Jumpdeck ${wanted}. This is ${s.version}, with your data as it was. The server's log says why.`)
   }
   const before = loaded
   loaded = s.version
   if (before && before !== s.version && await askOk('Jumpdeck was updated', `This page is still from ${before}. Reload it to use ${s.version}.`, 'Reload')) location.reload()
 }
 
+function checkIdle() {
+  if (dirty.size) throw new Error('Save or close your unsaved editors first.')
+  if (transferState.active) throw new Error('Finish or cancel active transfers first.')
+}
+
 export async function installUpdate(version: string, onstep: (step: string) => void) {
-  if (dirty.size) throw new Error('Save or close your unsaved editors before updating.')
-  if (transferState.active) throw new Error('Finish or cancel active transfers before updating.')
+  checkIdle()
   const plain = ui.sessions.filter((s) => s.kind === 'plain').length
   const ends = plain ? ` ${plain === 1 ? '1 plain shell ends' : `${plain} plain shells end`}.` : ''
   if (!await askOk(`Update to Jumpdeck ${version}?`, `Jumpdeck restarts and you log in again.${ends} Agent and tmux sessions keep running.`, 'Update and restart')) return
   await flushWorkspace()
   await api('POST', '/api/update', undefined, onstep)
-  sessionStorage.setItem('jd.updating', version)
+  await restarted(version)
+}
+
+export async function goBack(version: string, keepData: boolean, password: string) {
+  checkIdle()
+  await flushWorkspace()
+  await api('POST', '/api/update/back', { keepData, password })
+  await restarted(version)
+}
+
+// Opens the login page of the new process, which should be version.
+async function restarted(version: string) {
+  if (version) sessionStorage.setItem('jd.updating', version)
   ui.view = 'updating'
   // Logins don't survive a restart, so "not logged in" means the new process answers.
   for (;;) {

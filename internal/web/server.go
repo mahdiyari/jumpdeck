@@ -104,6 +104,7 @@ func (s *Server) Handler() http.Handler {
 	authed("GET /api/update", s.updateStatus)
 	authed("PUT /api/update", s.updateSettings)
 	authed("POST /api/update", s.installUpdate)
+	authed("POST /api/update/back", s.goBack)
 
 	authed("GET /api/credentials", s.listCredentials)
 	authed("POST /api/credentials", s.saveCredential)

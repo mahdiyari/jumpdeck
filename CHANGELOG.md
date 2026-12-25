@@ -7,6 +7,8 @@
 - Files and folders copied or moved between servers keep their dates.
 - Host colors are the same in every browser. Colors you already set move over when you open Jumpdeck.
 - Works behind a login proxy such as Authelia or Cloudflare Access: the app can be installed, and Jumpdeck says when the proxy signed you out.
+- Go back to the version before the last update in Settings → Updates, with your current data or the data from before the update. The `rollback` command now keeps your current data; `rollback old-data` does what it did before. Going back to 0.1.1 loses all host colors.
+- Restoring a backup with a very large command history no longer fails with "disk I/O error" in Docker.
 - Importing hosts from an SSH config is now in Add host.
 
 ## 0.1.1

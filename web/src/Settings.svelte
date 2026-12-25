@@ -14,7 +14,7 @@
   import { wallpaper, setWallpaper, removeWallpaper } from './wallpaper.svelte'
   import { notify } from './notify'
   import { browserName, HTTPS_GUIDE } from './util'
-  import { checkUpdate, installUpdate, update } from './update.svelte'
+  import { checkUpdate, goBack, installUpdate, update } from './update.svelte'
   import { fonts, selectedFont, terminalFont } from './fonts.svelte'
   import { actions, hint, rebind, shortcutGroups, type Action } from './term/shortcuts'
   import Icon, { type IconName } from './Icon.svelte'
@@ -42,6 +42,7 @@
   let settings: HTMLDivElement
   let backupBusy = $state(false)
   let updateBusy = $state('') // what it is doing
+  let back = $state<{ data: 'keep' | 'old'; password: string } | null>(null) // the open form
   const busy = $derived(backupBusy || !!updateBusy)
   $effect(() => void (lastSection = section))
 
@@ -648,6 +649,35 @@
               <div class="text"><strong>Look for updates</strong><span class="muted">Asks GitHub once a day while Jumpdeck is open. Sends nothing about you or your servers.</span></div>
               <div class="ctl">{@render toggle(!s.off, 'Look for updates', setUpdateChecks)}</div>
             </div>
+            {#if s.previous}
+              {@const { version, copied } = s.previous}
+              {@const updated = new Date(copied).toLocaleString()}
+              <div class="item" class:stack={back}>
+                <div class="text">
+                  <strong>Go back to {version ? `Jumpdeck ${version}` : 'the installed version'}</strong>
+                  <span class="muted">The version you used until the update on {updated}.</span>
+                </div>
+                {#if !back}
+                  <div class="ctl"><button disabled={busy} onclick={() => (back = { data: 'keep', password: '' })}>Go back…</button></div>
+                {:else}
+                  {@const { data, password } = back}
+                  <form class="form" onsubmit={(e) => { e.preventDefault(); runUpdate('Going back…', () => goBack(version, data === 'keep', password)) }}>
+                    <div role="radiogroup" aria-label="Which data to use">
+                      <label class="check"><input type="radio" name="back-data" value="keep" bind:group={back.data} disabled={busy} aria-describedby="back-keep" /> Keep my current data</label>
+                      <p class="muted choice" id="back-keep">Only what the older version has no place for is lost, such as settings that are new in {s.version}.</p>
+                      <label class="check"><input type="radio" name="back-data" value="old" bind:group={back.data} disabled={busy} aria-describedby="back-old" /> Use the data from before the update</label>
+                      <p class="muted choice" id="back-old">For when the update damaged your data. Everything changed in Jumpdeck since {updated} is lost, such as new hosts and credentials, and your password is the one from then. Terminals opened since then keep running but are no longer listed, so end them first.</p>
+                    </div>
+                    <label>Current Jumpdeck password <input type="password" required autocomplete="current-password" enterkeyhint="done" disabled={busy} bind:value={back.password} /></label>
+                    <p class="muted">Jumpdeck restarts and you log in again. Plain shells end; agent and tmux sessions keep running.</p>
+                    <div class="actions">
+                      <button type="button" disabled={busy} onclick={() => (back = null)}>Cancel</button>
+                      <button class="danger" disabled={busy}>Go back and restart</button>
+                    </div>
+                  </form>
+                {/if}
+              </div>
+            {/if}
           </div>
         {/if}
         <p class="muted"><a href="https://github.com/mahdiyari/jumpdeck" target="_blank" rel="noreferrer">Source code</a> · <a href="/licenses.txt" target="_blank">Licenses</a></p>
@@ -760,6 +790,7 @@
   button.danger { color: var(--bad); }
   button.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--bad) 12%, transparent); border-color: var(--bad); }
 
+  .choice { margin: 0 0 12px 27px; }
   .notes { white-space: pre-wrap; overflow-wrap: anywhere; }
   .binding { padding-block: 8px; }
   .binding button { font-family: var(--mono); min-width: 160px; }
