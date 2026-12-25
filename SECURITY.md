@@ -19,5 +19,5 @@ Terminals add a small agent and shell files to `~/.jumpdeck`. It runs as your us
 
 - Use [HTTPS](MANUAL.md#https) outside a network you trust.
 - Use a strong password, and two-factor if the login page is on the internet.
-- Sign out browsers you don't use. A signed-in browser can reach all your servers.
+- Sign out browsers you don't use. A signed-in browser can reach all your servers. On devices that others use, untick **Keep me signed in** and log out when you're done: some browsers stay signed in after closing.
 - `JUMPDECK_KEY_FILE` is optional and unlocks Jumpdeck after a restart without a login. Keep that file private: with the database, it opens your secrets.

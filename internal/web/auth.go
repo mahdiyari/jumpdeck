@@ -26,7 +26,9 @@ import (
 
 const (
 	cookieName   = "jd_session"
-	sessionTTL   = 7 * 24 * time.Hour
+	sessionTTL   = 7 * 24 * time.Hour   // after the last use
+	keepTTL      = 400 * 24 * time.Hour // the same with "Keep me signed in"; browsers keep no cookie longer
+	renewEvery   = time.Hour
 	failWindow   = time.Minute
 	maxFailsIP   = 5
 	maxFailsAll  = 30
@@ -38,7 +40,10 @@ const (
 type authSession struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
-	id        string // names the login in the API; the token must stay in its cookie
+	ttl       time.Duration
+	expire    *time.Timer
+	renewed   time.Time // expire runs for ttl from here
+	id        string    // names the login in the API; the token must stay in its cookie
 	userAgent string
 	ip        string // of the last request, like used
 	used      time.Time
@@ -52,7 +57,8 @@ func sessionToken(r *http.Request) string {
 	return c.Value
 }
 
-func (s *Server) session(r *http.Request) context.Context {
+// session is the login r belongs to, or nil. Using a login renews it.
+func (s *Server) session(w http.ResponseWriter, r *http.Request) context.Context {
 	token := sessionToken(r)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -61,33 +67,58 @@ func (s *Server) session(r *http.Request) context.Context {
 		return nil
 	}
 	login.ip, login.used = s.clientIP(r), time.Now()
+	if login.used.Sub(login.renewed) > renewEvery {
+		s.renew(w, r, token, login)
+	}
 	return login.ctx
 }
 
+// renew gives a login its full time again. The caller holds s.mu.
+func (s *Server) renew(w http.ResponseWriter, r *http.Request, token string, login *authSession) {
+	login.renewed = time.Now()
+	login.expire.Reset(login.ttl)
+	c := &http.Cookie{Name: cookieName, Value: token, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: s.isHTTPS(r)}
+	if login.ttl == keepTTL { // else the browser drops the cookie when it closes
+		c.MaxAge = int(keepTTL.Seconds())
+	}
+	http.SetCookie(w, c)
+}
+
 func (s *Server) requireAuth(w http.ResponseWriter, r *http.Request) context.Context {
-	ctx := s.session(r)
+	ctx := s.session(w, r)
 	if ctx == nil {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "not logged in"})
 	}
 	return ctx
 }
 
-func (s *Server) startSession(w http.ResponseWriter, r *http.Request) {
-	b := make([]byte, 32)
-	rand.Read(b)
-	token := hex.EncodeToString(b)
-	ctx, cancel := context.WithTimeout(context.Background(), sessionTTL)
+// startSession signs the browser in, or goes on with the login another of its tabs got first.
+func (s *Server) startSession(w http.ResponseWriter, r *http.Request, keep bool) {
 	s.mu.Lock()
-	s.sessions[token] = &authSession{ctx: ctx, cancel: cancel, id: rand.Text(),
-		userAgent: r.UserAgent(), ip: s.clientIP(r), used: time.Now()}
-	s.mu.Unlock()
-	context.AfterFunc(ctx, func() {
-		s.mu.Lock()
-		delete(s.sessions, token)
-		s.mu.Unlock()
-	})
-	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: token, Path: "/", HttpOnly: true,
-		SameSite: http.SameSiteStrictMode, Secure: s.isHTTPS(r), MaxAge: int(sessionTTL.Seconds())})
+	defer s.mu.Unlock()
+	token := sessionToken(r)
+	login := s.sessions[token]
+	if login == nil || login.ctx.Err() != nil {
+		b := make([]byte, 32)
+		rand.Read(b)
+		token = hex.EncodeToString(b)
+		ctx, cancel := context.WithCancel(context.Background())
+		expire := time.AfterFunc(sessionTTL, cancel)
+		login = &authSession{ctx: ctx, cancel: cancel, expire: expire, id: rand.Text(),
+			userAgent: r.UserAgent(), ip: s.clientIP(r), used: time.Now()}
+		s.sessions[token] = login
+		context.AfterFunc(ctx, func() {
+			expire.Stop()
+			s.mu.Lock()
+			delete(s.sessions, token)
+			s.mu.Unlock()
+		})
+	}
+	login.ttl = sessionTTL
+	if keep {
+		login.ttl = keepTTL
+	}
+	s.renew(w, r, token, login)
 }
 
 func (s *Server) revokeOthers(keep string) {
@@ -209,7 +240,7 @@ func (s *Server) authState(w http.ResponseWriter, r *http.Request) error {
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return err
 	}
-	writeJSON(w, 200, map[string]bool{"setup": err == nil, "authed": err == nil && s.session(r) != nil,
+	writeJSON(w, 200, map[string]bool{"setup": err == nil, "authed": err == nil && s.session(w, r) != nil,
 		"totp": u.TOTPSecretEnc != nil})
 	return nil
 }
@@ -217,6 +248,7 @@ func (s *Server) authState(w http.ResponseWriter, r *http.Request) error {
 type passwordBody struct {
 	Password string `json:"password"`
 	TOTP     string `json:"totp"`
+	Keep     bool   `json:"keep"` // stay signed in
 }
 
 // setup asks for the code from the log even on localhost: behind a reverse proxy, every visitor looks local.
@@ -249,7 +281,7 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) error {
 		return errf(409, "already set up")
 	}
 	s.Unlock(dek)
-	s.startSession(w, r)
+	s.startSession(w, r, b.Keep)
 	return ok(w)
 }
 
@@ -290,9 +322,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 	s.Unlock(dek)
-	if s.session(r) == nil { // else another tab of this browser logged in first
-		s.startSession(w, r)
-	}
+	s.startSession(w, r, b.Keep)
 	return ok(w)
 }
 

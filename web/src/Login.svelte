@@ -14,6 +14,11 @@
   let needTotp = $state(ui.totp)
   let codeField = $state<HTMLInputElement>()!
 
+  // The last choice in this browser. Not in prefs: another open window would write its old value back.
+  const KEEP = 'jd.keepSignedIn'
+  const savedKeep = () => localStorage.getItem(KEEP) !== 'false'
+  let keep = $state(savedKeep())
+
   async function submit(e: SubmitEvent) {
     e.preventDefault()
     if (busy) return
@@ -21,8 +26,8 @@
     if (setup && password !== confirm) return (err = 'Passwords do not match')
     busy = true
     try {
-      if (setup) await api('POST', '/api/auth/setup', { password, code: setupCode })
-      else await api('POST', '/api/auth/login', needTotp && code ? { password, totp: code } : { password })
+      if (setup) await api('POST', '/api/auth/setup', { password, keep, code: setupCode })
+      else await api('POST', '/api/auth/login', needTotp && code ? { password, keep, totp: code } : { password, keep })
       ui.view = 'main'
     } catch (e) {
       err = e instanceof ApiError && e.status === 429 ? 'Too many attempts. Wait a minute and try again.' : (e as Error).message
@@ -37,6 +42,8 @@
     }
   }
 </script>
+
+<svelte:window onstorage={() => (keep = savedKeep())} />
 
 <div class="center">
   <form class="card" method="post" onsubmit={submit} aria-busy={busy}>
@@ -70,6 +77,8 @@
         <span><a href="{MANUAL}#lost-authenticator" target="_blank" rel="noreferrer">Lost your authenticator?</a></span>
       </label>
     {/if}
+    <label class="check"><input type="checkbox" checked={keep} onchange={(e) => localStorage.setItem(KEEP, String((keep = e.currentTarget.checked)))} aria-describedby="keep-hint" /> Keep me signed in</label>
+    <p class="muted" id="keep-hint">{keep ? 'Until you log out or Jumpdeck restarts. Untick on devices you don’t trust.' : 'Until you close the browser, or after 7 days without use. On a shared device, log out: some browsers reopen signed in.'}</p>
     {#if err}<p class="error" role="alert">{err}</p>{/if}
     <button class="primary" disabled={busy}>{setup ? 'Set password' : 'Log in'}</button>
   </form>
