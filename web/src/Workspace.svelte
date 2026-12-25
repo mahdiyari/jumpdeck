@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte'
-  import { ui, api, fail, toast, hostName, termStatus, dirOf, prefs, askOk, askText, ApiError, type Host, type HostMetrics, type Session, type TermStatus } from './state.svelte'
+  import { ui, api, fail, toast, hostName, hostColor, termStatus, dirOf, prefs, askOk, askText, ApiError, type Host, type HostMetrics, type Session, type TermStatus } from './state.svelte'
   import { workspaceConflict, workspaceSaveError, resolveConflict } from './workspace-save'
   import { wallpaper } from './wallpaper.svelte'
   import { hint, shortcut } from './term/shortcuts'
@@ -83,6 +83,7 @@
       if (saved) {
         load(saved)
         initialized = true
+        moveColors().catch(fail)
       } else if (h.some((x) => x.temporary)) {
         // A detached plain shell may have expired since the last poll.
         const active = new Set(s.map((x) => x.id))
@@ -95,6 +96,16 @@
     } finally {
       loading = false
     }
+  }
+
+  // Up to 0.1.1, each browser kept its own host colors. A color already on the server wins.
+  async function moveColors() {
+    if (!prefs.hostColors) return
+    for (const h of ui.hosts) {
+      const color = prefs.hostColors[h.id]
+      if (color && !h.color && !h.temporary) h.color = (await api<Host>('PUT', `/api/hosts/${h.id}`, { ...h, color })).color
+    }
+    delete prefs.hostColors
   }
 
   $effect(() => {
@@ -886,7 +897,7 @@
             {#if mobile}
               <button class="host-main" onclick={() => open('term', h.id)}>
                 <span class="dot {dot(h)}" role="img" aria-label="{h.state}, reach {h.reach}"></span>
-                <span class="name" style:color={prefs.hostColors[h.id]}>
+                <span class="name" style:color={h.color || undefined}>
                   {h.name}
                   <span class="address muted">{h.username}@{h.hostname}{h.port !== 22 ? `:${h.port}` : ''}</span>
                 </span>
@@ -899,7 +910,7 @@
               aria-pressed={h.favorite} aria-label="Favorite {h.name}" disabled={starring.includes(h.id)} onclick={() => favorite(h)}><Icon name="star" size={14} /></button>
             <button class="host-main" onclick={() => open('term', h.id)} title="{h.username}@{h.hostname}:{h.port} (drag onto a pane to split it)">
               <span class="dot {dot(h)}" title="{h.state}, reach {h.reach}"></span>
-              <span class="name" style:color={prefs.hostColors[h.id]}>{h.name}</span>
+              <span class="name" style:color={h.color || undefined}>{h.name}</span>
               <Spark values={ui.metrics[h.id]?.samples.map((s) => s.cpu) ?? []} />
             </button>
             <span class="actions">
@@ -974,9 +985,8 @@
       {#if mobile}
         <button onclick={() => open('overview', 0)}>Overview</button>
       {:else}
-        <button onclick={() => (modal = { kind: 'host', host: null })}>+ Add host</button>
+        <button class="wide" onclick={() => (modal = { kind: 'host', host: null })}>+ Add host</button>
       {/if}
-      <button onclick={() => (modal = { kind: 'import' })} title="Import hosts from ~/.ssh/config">Import SSH</button>
       <button onclick={() => (modal = { kind: 'transfers' })}>Transfers{#if transferState.active}<span class="count">{transferState.active}</span>{/if}{#if transferState.failed}<span class="count error" title="Failed transfers">{transferState.failed} failed</span>{/if}</button>
       <button onclick={() => (modal = { kind: 'tunnels' })}>Tunnels</button>
       <button onclick={() => (modal = { kind: 'settings' })}>Settings</button>
@@ -1003,7 +1013,7 @@
             {@const st = termStatus[current.key]}
             {#if current.type === 'term'}<span class="dot" class:ok={st?.ready} class:warn={st?.viewOnly} class:bad={!st?.ready && !st?.viewOnly}></span>
             {:else}<Icon name={icon(current)} />{/if}
-            <strong class="tname" style:--host={prefs.hostColors[current.hostId]}>{paneName(current)}</strong>
+            <strong class="tname" style:--host={hostColor(current.hostId)}>{paneName(current)}</strong>
             {#if dirty.has(current.key)}<span class="badge warn">Unsaved</span>{/if}
             {#if shown.length > 1}<span class="muted">{shown.indexOf(current.key) + 1} of {shown.length}</span>{/if}
             {@render connection(current)}
@@ -1030,7 +1040,7 @@
             class="tab"
             class:active={s.key === ws.active}
             class:bc={broadcasting && s === space}
-            style:--host={fp && prefs.hostColors[fp.hostId]}
+            style:--host={fp && hostColor(fp.hostId)}
             class:drop-into={tt && drag?.kind !== 'space'}
             class:drop-before={tt && drag?.kind === 'space' && !tt.after}
             class:drop-after={tt && drag?.kind === 'space' && tt.after}
@@ -1120,7 +1130,7 @@
           {#if r && multi}
             <div
               class="pane-head"
-              style:--host={prefs.hostColors[p.hostId]}
+              style:--host={hostColor(p.hostId)}
               role="presentation"
               title="{fullName(p)} (drag to move, double-click to rename, right-click for more)"
               onpointerdown={(e) => dragStart(e, { kind: 'pane', key: p.key }, paneName(p))}
@@ -1268,7 +1278,7 @@
 {#if modal?.kind === 'host'}
   {@const { host, from, quick } = modal}
   <HostForm {host} {from} {quick} title={host?.temporary ? `Save ${host.name}` : undefined}
-    onclose={() => (modal = null)} onsaved={hostSaved} />
+    onclose={() => (modal = null)} onsaved={hostSaved} onimport={host || from ? undefined : () => (modal = { kind: 'import' })} />
 {:else if modal?.kind === 'import'}
   <ImportHosts onclose={() => (modal = null)} onsaved={refresh} />
 {:else if modal?.kind === 'transfers'}

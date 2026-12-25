@@ -123,6 +123,8 @@ location / {
 }
 ```
 
+A login proxy such as Authelia or Cloudflare Access can protect all of Jumpdeck, with no paths left open. You then log in twice: to the proxy and to Jumpdeck. When the proxy's login runs out, Jumpdeck says so; open Jumpdeck in another tab and sign in there, and the first tab carries on.
+
 ### Without a domain or open ports
 
 Change the port to `"127.0.0.1:8080:8080"`, then use either:
@@ -140,7 +142,7 @@ If the new version doesn't start, Jumpdeck goes back to the previous one, with t
 
 If an update starts but something else is broken, you can go back. Jumpdeck keeps the version before the last update, and its database from that moment, until the next update.
 
-**Everything you changed in Jumpdeck since the update is lost**, such as new hosts and credentials, and the login password is the one from before. Agent and tmux terminals opened since then keep running on their hosts, but Jumpdeck no longer lists them, so end them first.
+**Everything you changed in Jumpdeck since the update is lost**, such as new hosts and credentials, and the login password is the one from before. Going back from 0.1.2 to 0.1.1 also loses all host colors. Agent and tmux terminals opened since then keep running on their hosts, but Jumpdeck no longer lists them, so end them first.
 
 ```sh
 # Docker Compose
@@ -178,7 +180,7 @@ Reload the login page, log in and set two-factor up again in **Settings → Secu
 
 ## Managing hosts and transfers
 
-- **Import SSH** reads a local `~/.ssh/config` or pasted text. Review concrete aliases, wildcard defaults, users, ports and jump hosts before importing. Existing names are skipped. Choose the SSH agent or a saved credential; `IdentityFile` is a hint, not a key upload. Include files and Match rules aren't evaluated. Use a single alias for `ProxyJump`; replace unsupported proxy commands with explicit jump hosts.
+- **Add host → Import its hosts…** reads a local `~/.ssh/config` or pasted text. Review concrete aliases, wildcard defaults, users, ports and jump hosts before importing. Existing names are skipped. Choose the SSH agent or a saved credential; `IdentityFile` is a hint, not a key upload. Include files and Match rules aren't evaluated. Use a single alias for `ProxyJump`; replace unsupported proxy commands with explicit jump hosts.
 - **Test connection** in Add or Edit checks the proposed SSH login, including each jump, without saving the host or starting a shell. Verify new fingerprints before trusting them. Trust decisions are saved separately.
 - Search by name, address, port, user, group or tag. Star a host to pin it above the groups across browsers.
 - **Quick connect** opens a temporary host from search or the command palette. Save or star it to keep it. Closing its last pane forgets it unless a session or saved item (such as a tunnel, snippet, history entry or layout) still uses it. **Upgrading?** Older versions could mark a saved host as temporary, so existing Quick Connect entries are kept as saved hosts. Reload open windows before deleting any you no longer need.

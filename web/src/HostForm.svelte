@@ -2,12 +2,13 @@
   import { onDestroy, onMount } from 'svelte'
   import Modal from './Modal.svelte'
   import CredentialForm from './CredentialForm.svelte'
-  import { ui, api, askOk, fail, prefs, type Credential, type Host } from './state.svelte'
+  import { ui, api, askOk, fail, type Credential, type Host } from './state.svelte'
   import { MANUAL } from './util'
 
   // from prefills a new host (duplicate, quick connect); quick: a Quick connect host, named by its address.
-  let { host, from, quick = false, title, onclose, onsaved }: {
+  let { host, from, quick = false, title, onclose, onsaved, onimport }: {
     host: Host | null; from?: Partial<Host>; quick?: boolean; title?: string; onclose: () => void; onsaved: (h: Host) => void
+    onimport?: () => void
   } = $props()
 
   // New hosts log in with the credential most hosts use.
@@ -19,7 +20,7 @@
 
   const init = (h = host ?? from) => ({
     name: h?.name ?? '',
-    color: h?.id ? prefs.hostColors[h.id] ?? '' : '',
+    color: h?.color ?? '',
     hostname: h?.hostname ?? '',
     port: h?.port ?? 22,
     username: h?.username ?? '',
@@ -46,11 +47,10 @@
   onDestroy(() => testing?.abort())
 
   function hostBody() {
-    const { color, ...fields } = f
     return {
-      ...fields,
+      ...f,
       temporary: quick || host?.temporary,
-      name: quick ? `${f.username.trim()}@${f.hostname.trim()}${f.port !== 22 ? `:${f.port}` : ''}` : fields.name,
+      name: quick ? `${f.username.trim()}@${f.hostname.trim()}${f.port !== 22 ? `:${f.port}` : ''}` : f.name,
       credentialId: f.auth === 'credential' ? f.credentialId : null,
       tags: f.tags.split(',').map((s) => s.trim()).filter(Boolean),
       sort: host?.sort ?? 0,
@@ -82,7 +82,6 @@
     e.preventDefault()
     if (busy || testing) return
     if (f.auth === 'credential' && f.credentialId === null) return fail(new Error('Choose a credential'))
-    const color = f.color
     const body = hostBody()
     if (host && (host.hostname !== body.hostname.trim() || host.port !== body.port || host.username !== body.username.trim() ||
         host.auth !== body.auth || host.credentialId !== body.credentialId || host.jumpHostId !== body.jumpHostId)) {
@@ -91,8 +90,6 @@
     busy = true
     try {
       const saved = await api<Host>(host ? 'PUT' : 'POST', host ? `/api/hosts/${host.id}` : '/api/hosts', body)
-      if (color) prefs.hostColors[saved.id] = color
-      else delete prefs.hostColors[saved.id]
       onsaved(saved)
       onclose()
     } catch (e) {
@@ -106,7 +103,10 @@
 <Modal title={quick ? 'Quick connect' : title ?? (host ? `Edit ${host.name}` : 'Add host')} {onclose}>
   <form class="form" onsubmit={save} oninput={clearTest} onchange={clearTest} autocapitalize="off" autocorrect="off">
     {#if quick}<p class="muted">Temporary until you save or star it. Kept while panes, sessions or saved items use it.</p>
-    {:else}<label>Name <input bind:value={f.name} required /></label>{/if}
+    {:else}
+      {#if onimport}<p class="muted">Have an SSH config? <button type="button" class="link" onclick={onimport}>Import its hosts…</button></p>{/if}
+      <label>Name <input bind:value={f.name} required /></label>
+    {/if}
     <div class="row fields">
       <label class="grow">Hostname <input bind:value={f.hostname} inputmode="url" required spellcheck="false" autocomplete="off" /></label>
       <label class="narrow">Port <input type="number" inputmode="numeric" bind:this={portInput} bind:value={f.port} min="1" max="65535" required /></label>
@@ -145,7 +145,7 @@
     </datalist>
     <label>Tags <input bind:value={f.tags} placeholder="comma, separated" /></label>
     <div class="row">
-      <label class="check"><input type="checkbox" checked={!!f.color} onchange={(e) => (f.color = e.currentTarget.checked ? '#e3564e' : '')} /> Mark host with color (this browser)</label>
+      <label class="check"><input type="checkbox" checked={!!f.color} onchange={(e) => (f.color = e.currentTarget.checked ? '#e3564e' : '')} /> Mark host with a color</label>
       {#if f.color}<input type="color" aria-label="Host color" bind:value={f.color} />{/if}
     </div>
     {/if}
@@ -182,7 +182,7 @@
       <label class="check"><input type="checkbox" bind:checked={f.metricsEnabled} aria-describedby="stats-hint" /> Check this host and collect stats (CPU, memory, disk)</label>
       <div class="muted" id="stats-hint">
         {#if f.metricsEnabled}Every few seconds, also when you're not using it.
-        {:else}Jumpdeck leaves this host alone until you use it: no stats, no alerts, and it won't show as down.{/if}
+        {:else}Jumpdeck leaves this host alone until you use it or a host behind it: no stats, no alerts, and it won't show as down.{/if}
       </div>
     {/if}
     <span role="status" class="wrap" class:error={result && !result.ok} style:color={result?.ok ? 'var(--ok)' : undefined}>
@@ -210,6 +210,7 @@
 {/if}
 
 <style>
+  p { margin: 0; }
   .test { margin-right: auto; }
   :global(:root:is([data-compact], [data-touch])) .fields { display: grid; grid-template-columns: minmax(0, 1fr); }
   :global(:root:is([data-compact], [data-touch])) .narrow { width: auto; }

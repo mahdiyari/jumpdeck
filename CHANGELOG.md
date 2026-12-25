@@ -3,6 +3,11 @@
 ## 0.1.2
 
 - Turning off stats for a host now stops every check. Before, Jumpdeck still connected to its SSH port every 30 seconds to see if it was up, which left lines in the server's log. Such a host no longer shows as down or alerts when it is unreachable.
+- **Keep me signed in** on the login page, ticked by default, keeps you signed in until you log out or Jumpdeck restarts. Without it, the login ends when the browser closes (some browsers restore it when they reopen) or after seven days without use. Before, every login ended after seven days, even while you were using it, along with its open terminals.
+- Files and folders copied or moved between servers keep their dates.
+- Host colors are the same in every browser. Colors you already set move over when you open Jumpdeck.
+- Works behind a login proxy such as Authelia or Cloudflare Access: the app can be installed, and Jumpdeck says when the proxy signed you out.
+- Importing hosts from an SSH config is now in Add host.
 
 ## 0.1.1
 

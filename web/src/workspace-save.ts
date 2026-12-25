@@ -9,7 +9,7 @@ export const workspaceConflict = writable<((version: string) => void) | null>(nu
 export const workspaceSaveError = writable('')
 
 async function request(query = '', options?: RequestInit): Promise<{ version: string; res: Response }> {
-  const res = await fetch(path + query, options)
+  const res = await fetch(path + query, { ...options, redirect: 'manual' })
   if (!res.ok) {
     const data = await res.json().catch(() => ({ error: res.statusText || `HTTP ${res.status}` }))
     return handleError(path, res.status, data, () => request(query, options))

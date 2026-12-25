@@ -3,7 +3,7 @@
   import Icon from '../Icon.svelte'
   import Modal from '../Modal.svelte'
   import { rects } from '../layout'
-  import { hostName, prefs, termStatus, type Session } from '../state.svelte'
+  import { hostColor, hostName, termStatus, type Session } from '../state.svelte'
   import { dirty, open, openTemplate, paneName, paneOf, spaceName, ws, type Pane, type Space, type Template } from '../workspace.svelte'
 
   let { detached, summary, onselect, onnew, onactions, onkill, ondelete, onclose }: {
@@ -61,7 +61,7 @@
           <div>
             {#each rows as { pane, number } (pane.key)}
               {@const st = termStatus[pane.key]}
-              <button class="entry" aria-current={active && space.focus === pane.key ? 'true' : undefined} style:--host={prefs.hostColors[pane.hostId]} onclick={() => onselect(pane.key)}>
+              <button class="entry" aria-current={active && space.focus === pane.key ? 'true' : undefined} style:--host={hostColor(pane.hostId)} onclick={() => onselect(pane.key)}>
                 <span class="number">{number}</span>
                 <span class="details">
                   <span class="line">{@render summary(pane)}</span>

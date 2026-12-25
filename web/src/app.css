@@ -193,7 +193,7 @@ tr:hover .row-actions, tr:focus-within .row-actions, .row-actions.always, :root[
 .side-buttons { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; padding: 8px; border-top: 1px solid var(--line); }
 .side-buttons button { white-space: normal; }
 .side-buttons .error { color: var(--bad); }
-.side-buttons .install { grid-column: 1 / -1; }
+.side-buttons :is(.install, .wide) { grid-column: 1 / -1; }
 .persist { display: inline-flex; flex: none; color: var(--accent); }
 :root dialog.full.modal:has(.mobile-hosts) { width: min(440px, var(--usable-w)); height: var(--usable-h); margin: 0; border-radius: 0; }
 .sidebar.mobile-hosts { width: 100%; height: 100%; border: 0; }
@@ -203,7 +203,9 @@ tr:hover .row-actions, tr:focus-within .row-actions, .row-actions.always, :root[
 .mobile-hosts .name { font-weight: 600; font-size: 15px; white-space: nowrap; }
 .mobile-hosts .address { display: block; font-weight: 400; font-size: 12px; overflow: hidden; text-overflow: ellipsis; }
 .mobile-hosts button, .mobile-hosts input { min-height: 44px; min-width: 44px; }
-.mobile-hosts .side-buttons { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.mobile-hosts .side-buttons { display: flex; flex-wrap: wrap; }
+.mobile-hosts .side-buttons button { flex: 1 1 30%; }
+.mobile-hosts .side-buttons .install { flex-basis: 100%; }
 @container (max-height: 360px) {
   .mobile-hosts .hosts { flex: none; overflow: visible; }
 }
@@ -372,7 +374,7 @@ dialog.actions .body { padding: 4px; }
 dialog section + section { margin-top: 20px; }
 .form { display: flex; flex-direction: column; gap: 8px; }
 .form.boxed { margin-top: 12px; padding: 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
-.form .check, .check { flex-direction: row; align-items: center; gap: 6px; color: var(--fg); }
+:is(.form, .card) .check, .check { flex-direction: row; align-items: center; gap: 6px; color: var(--fg); }
 .row { display: flex; gap: 8px; align-items: flex-end; }
 .row.end { justify-content: flex-end; margin-top: 4px; }
 .grow { flex: 1; }

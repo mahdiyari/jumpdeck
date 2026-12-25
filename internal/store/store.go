@@ -210,15 +210,16 @@ type Host struct {
 	Temporary      bool     `json:"temporary"`
 	MetricsEnabled bool     `json:"metricsEnabled"`
 	Persist        string   `json:"persist"` // terminal sessions: agent | tmux | off
+	Color          string   `json:"color"`   // #rrggbb, or empty
 }
 
-const hostCols = "id, name, hostname, port, username, auth, credential_id, jump_host_id, group_name, tags, sort, metrics_enabled, persist, favorite, temporary"
+const hostCols = "id, name, hostname, port, username, auth, credential_id, jump_host_id, group_name, tags, sort, metrics_enabled, persist, color, favorite, temporary"
 
 func scanHost(sc interface{ Scan(...any) error }) (Host, error) {
 	var h Host
 	var tags string
 	err := sc.Scan(&h.ID, &h.Name, &h.Hostname, &h.Port, &h.Username, &h.Auth, &h.CredentialID,
-		&h.JumpHostID, &h.Group, &tags, &h.Sort, &h.MetricsEnabled, &h.Persist, &h.Favorite, &h.Temporary)
+		&h.JumpHostID, &h.Group, &tags, &h.Sort, &h.MetricsEnabled, &h.Persist, &h.Color, &h.Favorite, &h.Temporary)
 	if err == nil {
 		err = json.Unmarshal([]byte(tags), &h.Tags)
 	}
@@ -258,11 +259,11 @@ func (s *Store) SaveHost(h *Host) error {
 	}
 	tags, _ := json.Marshal(h.Tags)
 	args := []any{h.Name, h.Hostname, h.Port, h.Username, h.Auth, h.CredentialID, h.JumpHostID,
-		h.Group, string(tags), h.Sort, h.MetricsEnabled, h.Persist}
+		h.Group, string(tags), h.Sort, h.MetricsEnabled, h.Persist, h.Color}
 	if h.ID == 0 {
 		res, err := s.db.Exec(`INSERT INTO hosts (id, name, hostname, port, username, auth, credential_id,
-			jump_host_id, group_name, tags, sort, metrics_enabled, persist, temporary)
-			VALUES ((SELECT last_id + 1 FROM host_sequence), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, append(args, h.Temporary)...)
+			jump_host_id, group_name, tags, sort, metrics_enabled, persist, color, temporary)
+			VALUES ((SELECT last_id + 1 FROM host_sequence), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, append(args, h.Temporary)...)
 		if err != nil {
 			return err
 		}
@@ -272,7 +273,7 @@ func (s *Store) SaveHost(h *Host) error {
 	}
 	h.Temporary = false // Saving can promote a Quick Connect host, never demote a saved host.
 	return notFound(s.db.QueryRow(`UPDATE hosts SET temporary = 0, name = ?, hostname = ?, port = ?, username = ?, auth = ?,
-		credential_id = ?, jump_host_id = ?, group_name = ?, tags = ?, sort = ?, metrics_enabled = ?, persist = ?
+		credential_id = ?, jump_host_id = ?, group_name = ?, tags = ?, sort = ?, metrics_enabled = ?, persist = ?, color = ?
 		WHERE id = ? RETURNING favorite`, append(args, h.ID)...).Scan(&h.Favorite))
 }
 

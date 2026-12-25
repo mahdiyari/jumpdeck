@@ -16,6 +16,7 @@ export type Host = {
   temporary: boolean
   metricsEnabled: boolean
   persist: 'agent' | 'tmux' | 'off'
+  color: string // #rrggbb, or empty
   state: 'disconnected' | 'connecting' | 'connected'
   reach: 'up' | 'down' | 'unknown'
 }
@@ -80,7 +81,7 @@ export type TermPrefs = {
   letterSpacing: number
   minimumContrastRatio: number
   screenReaderMode: boolean
-  hostColors: Record<number, string>
+  hostColors?: Record<number, string> // up to 0.1.1; Workspace.svelte moves them to the server
   shortcutScheme: ShortcutScheme
   shortcuts: Record<ShortcutScheme, Partial<Record<Action, string>>>
   theme: keyof typeof themes | 'auto' // auto: jumpdeck with the dark UI, light with the light one
@@ -128,7 +129,6 @@ export const defaultPrefs: TermPrefs = {
   letterSpacing: 0,
   minimumContrastRatio: 1,
   screenReaderMode: false,
-  hostColors: {},
   shortcutScheme: 'classic',
   shortcuts: { classic: {}, browser: {} },
   theme: 'auto',
@@ -241,8 +241,9 @@ export function fail(e: unknown) {
   toast(e instanceof Error ? e.message : String(e))
 }
 
-// 401 on these means "wrong password", not "session expired".
-const credPaths = ['/api/auth/login', '/api/auth/setup']
+// A login proxy in front of Jumpdeck (Authelia, Cloudflare Access) answers with a redirect or its own 401 once its login
+// ends. Only loading a page gets past it. Requests don't follow redirects (Jumpdeck sends none), so one has status 0.
+const proxyLogin = 'The login proxy in front of Jumpdeck signed you out. Open Jumpdeck in another tab to sign in, or reload this page'
 
 const prompts = new Map<string, Promise<boolean>>()
 
@@ -296,7 +297,9 @@ function sudoPassword(hostId: string): Promise<boolean> {
 }
 
 export async function handleError<T>(path: string, status: number, data: Record<string, any>, retry: () => Promise<T>): Promise<T> {
-  if (status === 401 && !credPaths.includes(path) && ui.view === 'main') ui.view = 'reauth'
+  const loggedOut = status === 401 && ui.view === 'main'
+  if (status === 0 || (loggedOut && data.error !== 'not logged in')) throw new Error(proxyLogin)
+  if (loggedOut) ui.view = 'reauth'
   // A paste can need sudo on the source, not the host in the destination URL.
   const source = path.endsWith('/paste') && /^sudo-password:(\d+)$/.exec(data.error)?.[1]
   const host = source || path.match(/^\/api\/hosts\/(\d+)\/rootfs/)?.[1]
@@ -319,6 +322,7 @@ export async function api<T = any>(method: string, path: string, body?: unknown,
     headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
     signal,
+    redirect: 'manual',
   })
   const retry = () => api<T>(method, path, body, onstep, signal)
   if (res.ok && res.headers.get('Content-Type') === 'application/x-ndjson') {
@@ -539,3 +543,4 @@ export function touched(hostId: number, dirs: string[]) {
 export const dirOf = (p: string) => p.replace(/\/[^/]+\/?$/, '') || '/'
 
 export const hostName = (id: number) => ui.hosts.find((h) => h.id === id)?.name ?? `#${id}`
+export const hostColor = (id: number) => ui.hosts.find((h) => h.id === id)?.color || undefined

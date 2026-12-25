@@ -13,7 +13,7 @@
   let downloaded = $state('')
 
   async function post(path: string, options: RequestInit): Promise<Response> {
-    const response = await fetch(path, { method: 'POST', ...options })
+    const response = await fetch(path, { method: 'POST', redirect: 'manual', ...options })
     if (response.ok) return response
     const body = await response.json().catch(() => ({ error: response.status === 413 ? 'Upload too large. Check the reverse proxy’s request size limit.' : `HTTP ${response.status}` }))
     return handleError<Response>(path, response.status, body, () => post(path, options))

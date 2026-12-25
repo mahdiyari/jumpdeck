@@ -190,7 +190,7 @@
 
   // Raw text both ways, so not api(); errors go through the same handling (login, host key prompt).
   async function req(method: 'GET' | 'PUT', query: string, body?: string): Promise<Response> {
-    const res = await fetch(url + query, { method, body, headers: body === undefined ? undefined : { 'Content-Type': 'text/plain; charset=utf-8' } })
+    const res = await fetch(url + query, { method, body, redirect: 'manual', headers: body === undefined ? undefined : { 'Content-Type': 'text/plain; charset=utf-8' } })
     if (res.ok) return res
     const data = await res.json().catch(() => ({ error: res.statusText || `HTTP ${res.status}` }))
     return handleError(url, res.status, data, () => req(method, query, body))
