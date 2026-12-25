@@ -1192,11 +1192,12 @@ func copyTree(ctx context.Context, src, dst *sftp.Client, from, to string, move 
 		link string
 	}
 	var copied []original
-	type dirMode struct {
-		path string
-		mode fs.FileMode
+	type folder struct {
+		path  string
+		mode  fs.FileMode
+		mtime time.Time
 	}
-	var dirs []dirMode // folder modes go on last, so a read-only folder can still be filled
+	var dirs []folder // modes and dates go on last: a read-only folder can still be filled, and filling changes the date
 	var reader copyReader
 	w := src.Walk(from)
 	for w.Step() {
@@ -1223,7 +1224,7 @@ func copyTree(ctx context.Context, src, dst *sftp.Client, from, to string, move 
 					return err
 				}
 			}
-			dirs = append(dirs, dirMode{t, mode})
+			dirs = append(dirs, folder{t, mode, fi.ModTime()})
 		case fi.Mode()&fs.ModeSymlink != 0:
 			var err error
 			link, err = src.ReadLink(w.Path())
@@ -1252,6 +1253,9 @@ func copyTree(ctx context.Context, src, dst *sftp.Client, from, to string, move 
 			if err == nil {
 				err = dst.Chmod(t, mode)
 			}
+			if err == nil {
+				err = dst.Chtimes(t, fi.ModTime(), fi.ModTime())
+			}
 			if err != nil {
 				return err
 			}
@@ -1265,7 +1269,8 @@ func copyTree(ctx context.Context, src, dst *sftp.Client, from, to string, move 
 		}
 	}
 	for i := len(dirs) - 1; i >= 0; i-- {
-		if err := dst.Chmod(dirs[i].path, dirs[i].mode); err != nil {
+		d := dirs[i]
+		if err := cmp.Or(dst.Chmod(d.path, d.mode), dst.Chtimes(d.path, d.mtime, d.mtime)); err != nil {
 			return err
 		}
 	}
