@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.2
+
+- Turning off stats for a host now stops every check. Before, Jumpdeck still connected to its SSH port every 30 seconds to see if it was up, which left lines in the server's log. Such a host no longer shows as down or alerts when it is unreachable.
+
 ## 0.1.1
 
 - See which browsers are signed in, and sign out one or all others, in Settings → Security.

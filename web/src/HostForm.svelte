@@ -178,7 +178,13 @@
         {/if}
       {/if}
     </div>
-    {#if !quick}<label class="check"><input type="checkbox" bind:checked={f.metricsEnabled} /> Collect stats (CPU, memory, disk)</label>{/if}
+    {#if !quick}
+      <label class="check"><input type="checkbox" bind:checked={f.metricsEnabled} aria-describedby="stats-hint" /> Check this host and collect stats (CPU, memory, disk)</label>
+      <div class="muted" id="stats-hint">
+        {#if f.metricsEnabled}Every few seconds, also when you're not using it.
+        {:else}Jumpdeck leaves this host alone until you use it: no stats, no alerts, and it won't show as down.{/if}
+      </div>
+    {/if}
     <span role="status" class="wrap" class:error={result && !result.ok} style:color={result?.ok ? 'var(--ok)' : undefined}>
       {testing ? 'Testing SSH login…' : result?.text}
     </span>

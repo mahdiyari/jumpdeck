@@ -230,7 +230,7 @@ func (p *Poller) tick(ctx context.Context, reach bool) {
 		s := p.state(h.ID)
 		switch {
 		case !h.MetricsEnabled:
-			s.status, s.err, s.ring, s.disks, s.nets, s.info = "off", "", nil, nil, nil, nil
+			s.status, s.err, s.reach, s.ring, s.disks, s.nets, s.info = "off", "", "unknown", nil, nil, nil, nil
 		case !p.v.Unlocked():
 			s.status = "pending"
 		case !reach && !s.polling:
@@ -238,7 +238,7 @@ func (p *Poller) tick(ctx context.Context, reach bool) {
 			go p.poll(ctx, h.ID)
 		}
 		p.mu.Unlock()
-		if reach && p.pool.State(h.ID) != "connected" {
+		if reach && h.MetricsEnabled && p.pool.State(h.ID) != "connected" {
 			go p.probe(ctx, h)
 		}
 	}
