@@ -2,7 +2,8 @@
 
 ## 0.1.3
 
-- The Docker image of 0.1.2 contained the old 0.1.1 code by mistake. This version has everything 0.1.2 promised; the list is in `CHANGELOG.md` on GitHub. If you got 0.1.2 with the **Update** button, you already have all of it.
+- The Docker image of 0.1.2 contained the old 0.1.1 code by mistake. This version has everything 0.1.2 promised; the list is in `CHANGELOG.md` on GitHub. If you got 0.1.2 with the **Update** button, you already have all of that.
+- When a server's host key changed, you can trust the new key right in the warning, after five seconds to read it. Before, you had to remove the old key in Settings first.
 
 ## 0.1.2
 

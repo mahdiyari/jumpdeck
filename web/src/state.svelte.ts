@@ -256,8 +256,11 @@ function confirmHostKey(info: HostKey): Promise<boolean> {
     ui.hostkeys.push({ info, resolve })
     p = promise
       .then(async (ok) => {
-        if (ok) await api('POST', '/api/known_hosts', { host: info.host, port: info.port, keyType: info.keyType, key: info.key })
-        return ok
+        if (!ok) return false
+        // The server never overwrites a trusted key, so the old one goes first.
+        if (info.kind === 'changed') await api('DELETE', `/api/known_hosts?host=${encodeURIComponent(info.host)}&port=${info.port}`)
+        await api('POST', '/api/known_hosts', { host: info.host, port: info.port, keyType: info.keyType, key: info.key })
+        return true
       })
       .finally(() => prompts.delete(k))
     prompts.set(k, p)

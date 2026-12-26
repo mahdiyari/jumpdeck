@@ -5,6 +5,12 @@
   let { item }: { item: { info: HostKey; resolve: (ok: boolean) => void } } = $props()
   const k = $derived(item.info)
   let ok = false
+  let wait = $state(5) // seconds before a changed key can be trusted, so the warning gets read
+
+  $effect(() => {
+    const t = setInterval(() => --wait || clearInterval(t), 1000)
+    return () => clearInterval(t)
+  })
 
   function done() {
     item.resolve(ok)
@@ -19,8 +25,11 @@
       <dt>Trusted</dt><dd><code>{k.knownFingerprint}</code></dd>
       <dt>Offered</dt><dd><code>{k.fingerprint}</code> ({k.keyType})</dd>
     </dl>
-    <p class="muted">If you know the key changed (server reinstalled), remove the old key in Settings → Known hosts and connect again.</p>
-    <form method="dialog" class="row end"><button>Cancel</button></form>
+    <p class="muted">Only trust the new key if you know why it changed, for example because the server was reinstalled. It replaces the old one.</p>
+    <form method="dialog" class="row end">
+      <button>Cancel</button>
+      <button class="danger" disabled={wait > 0} onclick={() => (ok = true)}>Trust new key &amp; connect{wait > 0 ? ` (${wait})` : ''}</button>
+    </form>
   </Modal>
 {:else}
   <Modal title="Unknown host key" onclose={done}>
@@ -35,3 +44,7 @@
     </form>
   </Modal>
 {/if}
+
+<style>
+  button.danger { background: var(--bad); border-color: var(--bad); color: var(--on-color); }
+</style>
