@@ -991,6 +991,9 @@
       <button onclick={() => (modal = { kind: 'tunnels' })}>Tunnels</button>
       <button onclick={() => (modal = { kind: 'settings' })}>Settings</button>
       <button onclick={logout}>{loggingOut ? 'Logging out…' : 'Log out'}</button>
+      {#if update.status}
+        <button class="version" title="Version and updates" onclick={() => (modal = { kind: 'updates' })}>Jumpdeck {update.status.version}</button>
+      {/if}
     </div>
   </aside>
   {/snippet}
