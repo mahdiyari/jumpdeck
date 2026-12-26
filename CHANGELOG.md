@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.3
+
+- The Docker image of 0.1.2 contained the old 0.1.1 code by mistake. This version has everything 0.1.2 promised; the list is in `CHANGELOG.md` on GitHub. If you got 0.1.2 with the **Update** button, you already have all of it.
+
 ## 0.1.2
 
 - Turning off stats for a host now stops every check. Before, Jumpdeck still connected to its SSH port every 30 seconds to see if it was up, which left lines in the server's log. Such a host no longer shows as down or alerts when it is unreachable.
