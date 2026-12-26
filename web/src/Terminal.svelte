@@ -82,6 +82,7 @@
   let fit: FitAddon
   let lig: LigaturesAddon | undefined
   let gl: WebglAddon | undefined
+  let glPaint: ResizeObserver | undefined
   let ws: WebSocket | null = null
   let disposed = false
   let ended = false
@@ -574,6 +575,12 @@
       glLive++
       gl.onContextLoss(glOff)
       term.loadAddon(gl)
+      // Resizing the canvas clears it and xterm 6.0 redraws a frame later: panes went blank while a divider was dragged.
+      // Draw before that frame is painted, after xterm's own observer, as that can resize the canvas once more.
+      // shortcut: uses xterm's internals, drop with xterm 6.1 and addon-webgl 0.20 unless panes still go blank during synchronized output.
+      const r = (gl as any)._renderer
+      glPaint = new ResizeObserver(() => r.renderRows(0, term.rows - 1))
+      glPaint.observe(r._canvas, { box: 'device-pixel-content-box' })
     } catch {
       glOff()
     }
@@ -582,6 +589,7 @@
   function glOff() {
     glHidden.delete(glOff)
     if (!gl) return
+    glPaint?.disconnect()
     // Chrome counts a disposed context until it is collected, and drops live ones past its limit.
     for (const c of term.element!.querySelectorAll('canvas')) c.getContext('webgl2')?.getExtension('WEBGL_lose_context')?.loseContext()
     gl.dispose()
