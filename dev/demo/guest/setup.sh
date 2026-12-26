@@ -1,5 +1,6 @@
 #!/bin/sh
-# First boot of a demo VM, as root: tools, a clean shell for dev, and the work this host does.
+# First boot of a demo VM, as root: tools, a clean shell for dev, and something to show on each host. Nothing here
+# may keep working in the background: six busy VMs slow down the machine running the demo.
 set -eux
 name=$1
 seed=$(dirname "$0")
@@ -19,7 +20,7 @@ install_pkgs() {
 service() {
   cat > "/etc/systemd/system/$1.service" <<EOF
 [Unit]
-After=network-online.target postgresql.service
+After=network-online.target
 Wants=network-online.target
 [Service]
 User=$2
@@ -74,12 +75,7 @@ zeus)
   ;;
 athena)
   install_pkgs gcc make
-  mkdir $home/ci
-  cp "$seed/ci-runner" $home/ci
-  chmod +x $home/ci/ci-runner
   git clone -q --depth 1 -b v5.4.7 https://github.com/lua/lua $home/ci/lua
-  install $home/ci/ci-runner /usr/local/bin/ci-runner
-  service ci-runner dev /usr/local/bin/ci-runner
   ;;
 hermes)
   install_pkgs nginx
@@ -92,24 +88,13 @@ hermes)
 poseidon)
   install_pkgs postgresql-server postgresql-contrib
   postgresql-setup --initdb
-  printf 'shared_buffers = 900MB\nshared_preload_libraries = pg_prewarm\n' >> /var/lib/pgsql/data/postgresql.conf
   systemctl enable --now postgresql
   cd /
   runuser -u postgres -- createuser -s dev
   runuser -u postgres -- createdb -O dev shop
   runuser -u dev -- pgbench -qi -s 40 shop
-  runuser -u dev -- psql -qc 'create extension pg_prewarm' -c "select pg_prewarm('pgbench_accounts')" shop
   mkdir $home/queries
   echo 'select bid, count(*), sum(abalance) from pgbench_accounts group by bid order by 3 desc limit 10;' > $home/queries/top-branches.sql
-  # Mostly reads: writes would wear the disk of the machine running the demo.
-  service shop-load dev '/usr/bin/pgbench -n -c 8 -R 150 -T 31536000 -b select-only@12 -b simple-update@1 shop'
-  ;;
-hades)
-  mkdir /srv/backups
-  chown dev: /srv/backups
-  ln -s /srv/backups $home/backups
-  install "$seed/backup" /usr/local/bin/backup
-  service backup dev /usr/local/bin/backup
   ;;
 esac
 

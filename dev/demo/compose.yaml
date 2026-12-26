@@ -23,14 +23,6 @@ services:
     image: jumpdeck:dev
     ports: ["127.0.0.1:18081:8080"]
 
-  # Visitors of the shop: hermes proxies them to zeus, whose load follows their number.
-  traffic:
-    build: vm
-    image: jumpdeck-demo-vm
-    entrypoint: [python3, -u, /guest/traffic.py]
-    volumes: ["./guest:/guest:ro"]
-    init: true
-
   olympus: # jump host, the only one on hades's network
     <<: *vm
     environment:
