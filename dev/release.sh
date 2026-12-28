@@ -29,8 +29,8 @@ tag=v$version
 ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null || die "$tag already exists"
 committed=$(git show "HEAD:$src" | sed -n 's/^\tpublicKey = "\([^"]*\)".*/\1/p')
 [ -n "$committed" ] || die "the last commit has no public key; commit $src"
-notes=$(git show HEAD:CHANGELOG.md | awk -v v="## $version" '$0 == v {on = 1; next} /^## / {on = 0} on')
-notes=$(sed '/./,$!d' <<<"$notes") # no blank first line
+# This version and all before it: people skip versions. Status in update.go cuts at the installed one's heading.
+notes=$(git show HEAD:CHANGELOG.md | awk -v v="## $version" '$0 == v {on = 1} on {sub(/^## /, ""); print}')
 [ -n "$notes" ] || die "CHANGELOG.md has no \"## $version\" in the last commit"
 
 rm -rf dist && mkdir dist

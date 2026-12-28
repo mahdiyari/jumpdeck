@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.4
+
+- Settings → Updates lists the changes of every version since yours, not only the newest. While you're still on 0.1.3 or older, the list goes back to the first release, so it includes changes you already have.
+
 ## 0.1.3
 
 - The Docker image of 0.1.2 contained the old 0.1.1 code by mistake. This version has everything 0.1.2 promised; the list is in `CHANGELOG.md` on GitHub. If you got 0.1.2 with the **Update** button, you already have all of that.

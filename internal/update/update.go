@@ -33,6 +33,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -462,7 +463,9 @@ func (u *Updater) Status(ctx context.Context, now bool) (Status, error) {
 		}
 	}
 	if u.latest != nil && newer(u.latest.Version, Version) {
-		s.Latest = &Release{Version: u.latest.Version, Notes: u.latest.Notes}
+		// The notes go back to the first release (dev/release.sh); show only what is newer than this version.
+		notes, _, _ := strings.Cut(u.latest.Notes, "\n"+Version+"\n")
+		s.Latest = &Release{Version: u.latest.Version, Notes: notes}
 	}
 	s.Failed = claimed(filepath.Join(u.dir, "failed"))
 	previous := filepath.Join(u.dir, "previous")
