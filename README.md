@@ -4,6 +4,8 @@ SSH but in a browser tab. I got tired of typing `ssh`. I didn't like the other o
 
 More features will probably be introduced but the overall vibe is going to be K.I.S.S. since I hate overly complicated stuff.
 
+Showcase video: https://www.youtube.com/watch?v=JiTfXGysRq8
+
 ![six panes: terminals, files and graphs from four servers](docs/tiling.png)
 
 ![overview of six servers with cpu, memory, disk and load](docs/overview.png)
