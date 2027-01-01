@@ -168,7 +168,7 @@ Updates are kept in `update/` in the data directory, and the installed binary or
 
 ## Banned from logging in
 
-Five wrong passwords or two-factor codes within a minute, or ten within an hour, ban that address for an hour, and for 24 hours if it happens again within 30 days. Other addresses and browsers that are already signed in aren't affected, and logging in clears the count. Private addresses, such as those in your home network, only wait a minute.
+Five wrong passwords or two-factor codes within a minute, or ten within an hour, ban that address for an hour, and for 24 hours if it happens again within 30 days. Other addresses and browsers that are already signed in aren't affected, and logging in clears the count. Private addresses, such as those in your home network, only wait a minute, or up to an hour after ten wrong two-factor codes.
 
 There is one limit for everyone: after ten wrong two-factor codes in an hour, which takes your password, only addresses you have logged in from since Jumpdeck started can still log in, until the hour is over. Restarting Jumpdeck lifts it. Change your password if those codes weren't yours.
 
@@ -185,7 +185,7 @@ docker exec jumpdeck /jumpdeck unban
 sudo JUMPDECK_DATA=/var/lib/jumpdeck /usr/local/bin/jumpdeck unban
 ```
 
-Behind a proxy, set `JUMPDECK_TRUSTED_PROXY` as [above](#with-a-proxy-you-already-have). Without it, all visitors count as one address, so a stranger can keep you from logging in.
+Behind a proxy, set `JUMPDECK_TRUSTED_PROXY` as [above](#with-a-proxy-you-already-have). Without it, all visitors count as one address, so a stranger can keep you from logging in. Behind a CDN such as Cloudflare, your proxy must also pass on the visitor's own address (in nginx, `set_real_ip_from` with `real_ip_header`). Otherwise the CDN's servers get banned, and you with them.
 
 ## Lost authenticator
 

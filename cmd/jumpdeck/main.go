@@ -167,7 +167,7 @@ func command(name, dataDir string) error {
 		if err := st.Unban(""); err != nil {
 			return err
 		}
-		fmt.Println("All bans are lifted. You can log in now.")
+		fmt.Println("All bans are lifted. If your two-factor code is still refused, restart Jumpdeck.")
 		return nil
 	}
 	if err := st.SetTOTP(nil); errors.Is(err, store.ErrNotFound) {

@@ -99,6 +99,7 @@ func (s *Server) startSession(w http.ResponseWriter, r *http.Request, keep bool)
 	ip := failKey(s.clientIP(r))
 	s.known[ip] = true
 	delete(s.fails, ip)
+	delete(s.fails, "code "+ip)
 	token := sessionToken(r)
 	login := s.sessions[token]
 	if login == nil || login.ctx.Err() != nil {
@@ -251,15 +252,18 @@ func (s *Server) failLogin(ip string) error {
 	key := failKey(ip)
 	s.mu.Lock()
 	ban := s.recent(key, time.Minute) >= maxFails || s.recent(key, time.Hour) >= maxFailsHour
-	if ban {
-		delete(s.fails, key) // after "jumpdeck unban" it can log in at once
-	}
 	s.mu.Unlock()
 	if !ban {
 		return nil
 	}
+	if err := s.st.Ban(key); err != nil {
+		return err
+	}
 	slog.Warn("address banned after too many failed logins", "ip", ip)
-	return s.st.Ban(key)
+	s.mu.Lock()
+	delete(s.fails, key) // after "jumpdeck unban" it can log in at once
+	s.mu.Unlock()
+	return nil
 }
 
 // wrongCode counts wrong two-factor codes, and whether that is too many. Who sends one has the password and only a
@@ -398,7 +402,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 	if err := s.st.Unban(failKey(ip)); err != nil {
-		return err
+		slog.Warn("clear old ban", "ip", ip, "err", err) // only makes its next ban longer
 	}
 	s.Unlock(dek)
 	s.startSession(w, r, b.Keep)
