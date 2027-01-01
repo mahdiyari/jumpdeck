@@ -7,6 +7,7 @@ type Status = {
   supported: boolean
   off: boolean
   latest: { version: string; notes: string } | null
+  checkFailed: boolean
   failed: string
   previous: { version: string; copied: string } | null // '' is the installed version
 }

@@ -632,7 +632,7 @@
           <div class="box">
             <div class="item">
               <div class="text">
-                <strong>{s.latest ? `Jumpdeck ${s.latest.version} is available` : 'No update available'}</strong>
+                <strong>{s.latest ? `Jumpdeck ${s.latest.version} is available` : s.checkFailed ? 'Could not check for updates' : 'No update available'}</strong>
                 {#if s.latest && s.failed === s.latest.version}<span class="warn-text">This version didn't start last time and was undone. The server's log says why.</span>{/if}
                 <span class="muted" role="status">{updateBusy || (s.latest ? 'Installs with one click. If it doesn\'t start, Jumpdeck goes back by itself.' : s.off ? 'Not looking for updates.' : 'Jumpdeck looks once a day.')}</span>
               </div>

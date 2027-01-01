@@ -175,6 +175,9 @@ func Start(dataDir string) error {
 			}
 		}
 	} else {
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			slog.Error("cannot use the downloaded update", "err", err)
+		}
 		os.RemoveAll(next)
 	}
 	if updated {
@@ -410,9 +413,10 @@ func write(path string, r io.Reader, mode os.FileMode) error {
 type Updater struct {
 	dir string
 
-	mu     sync.Mutex
-	latest *Release
-	again  time.Time // when to look next
+	mu          sync.Mutex
+	latest      *Release
+	again       time.Time // when to look next
+	checkFailed bool
 }
 
 func New(dataDir string) *Updater { return &Updater{dir: filepath.Join(dataDir, "update")} }
@@ -424,6 +428,8 @@ type Status struct {
 	Latest    *Release `json:"latest"`   // only when newer
 	Failed    string   `json:"failed"`   // the version that didn't start
 	Previous  *Earlier `json:"previous"` // what AskBack returns to
+
+	CheckFailed bool `json:"checkFailed"` // the last look for a release
 }
 
 type Earlier struct {
@@ -452,6 +458,7 @@ func (u *Updater) Status(ctx context.Context, now bool) (Status, error) {
 		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		r, _, _, err := latest(ctx)
+		u.checkFailed = err != nil
 		if err != nil {
 			u.again = time.Now().Add(time.Hour)
 			if now {
@@ -467,6 +474,7 @@ func (u *Updater) Status(ctx context.Context, now bool) (Status, error) {
 		notes, _, _ := strings.Cut(u.latest.Notes, "\n"+Version+"\n")
 		s.Latest = &Release{Version: u.latest.Version, Notes: notes}
 	}
+	s.CheckFailed = u.checkFailed
 	s.Failed = claimed(filepath.Join(u.dir, "failed"))
 	previous := filepath.Join(u.dir, "previous")
 	if st, err := os.Stat(filepath.Join(previous, database)); err == nil && isUpdate() {
