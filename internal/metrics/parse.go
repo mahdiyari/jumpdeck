@@ -168,6 +168,9 @@ func parseMeminfo(s string, r *raw) {
 	}
 }
 
+// maxListed bounds the disks and interfaces kept of one host: every open page shows them all.
+const maxListed = 256
+
 // parseNetDev keeps every interface but lo and container veth ends for the per-interface list; the totals count
 // the physical cards (nics), or every kept interface where /sys names none (containers, some virtual machines).
 func parseNetDev(s string, nics map[string]bool, r *raw) {
@@ -187,7 +190,9 @@ func parseNetDev(s string, nics map[string]bool, r *raw) {
 		if err1 != nil || err2 != nil {
 			continue
 		}
-		r.nets[name] = [2]uint64{rx, tx}
+		if len(r.nets) < maxListed {
+			r.nets[name] = [2]uint64{rx, tx}
+		}
 		if len(nics) == 0 || nics[name] {
 			r.rx += rx
 			r.tx += tx
@@ -245,5 +250,5 @@ func parseDF(s string) []Disk {
 		seen[d.FS] = len(out)
 		out = append(out, d)
 	}
-	return out
+	return out[:min(len(out), maxListed)]
 }

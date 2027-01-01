@@ -37,10 +37,10 @@ export function checkAlerts(hosts: Host[], metrics: Record<string, HostMetrics>)
     const now = problems(h, metrics[h.id], (k) => !!was?.has(k))
     firing.set(h.id, new Set(now.map((p) => p.key)))
     if (!was || !prefs.hostAlerts) continue
-    for (const p of now) {
-      if (was.has(p.key)) continue
-      toast(p.msg)
-      if (document.hidden) notify('Jumpdeck', p.msg)
-    }
+    const fresh = now.filter((p) => !was.has(p.key)).map((p) => p.msg)
+    if (!fresh.length) continue
+    const msg = fresh.slice(0, 3).join('; ') + (fresh.length > 3 ? ` and ${fresh.length - 3} more` : '')
+    toast(msg)
+    if (document.hidden) notify('Jumpdeck', msg)
   }
 }

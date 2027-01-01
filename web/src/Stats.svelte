@@ -184,7 +184,7 @@
         <h3>net</h3>
         {#if m.nets.length}
           <dl class="rows">
-            {#each m.nets as n (n.name)}<dt>{n.name}</dt><dd>↓ {rate(n.rx)} &nbsp;↑ {rate(n.tx)}</dd>{/each}
+            {#each m.nets as n}<dt>{n.name}</dt><dd>↓ {rate(n.rx)} &nbsp;↑ {rate(n.tx)}</dd>{/each}
           </dl>
         {/if}
         {#if s.length >= 2}
@@ -204,7 +204,7 @@
         <h3>disks</h3>
         {#if m.disks.length}
           <dl class="rows">
-            {#each m.disks as d (d.mount)}
+            {#each m.disks as d}
               {@const p = share(d.used, d.size)}
               <dt title="{d.mount} ({d.fs})">{d.mount}</dt>
               <dd class="meter">{@render gauge(p)}<span>{Math.round(p)}% · {fmtBytes(d.used)} / {fmtBytes(d.size)}</span></dd>

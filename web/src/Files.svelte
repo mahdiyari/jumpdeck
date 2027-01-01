@@ -107,7 +107,7 @@
         grid?.parentElement?.scrollTo(0, 0)
       }
       path = input = pane.cwd = r.path
-      entries = r.entries
+      entries = [...new Map(r.entries.map((e) => [e.name, e])).values()] // rows are keyed by name, and a broken host can repeat one
       const names = new Set(r.entries.map((e) => e.name))
       for (const n of selected) if (!names.has(n)) selected.delete(n)
     } catch (e) {

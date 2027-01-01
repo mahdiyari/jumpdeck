@@ -51,7 +51,7 @@
           {/if}
         </dl>
       {/if}
-      {#each bad as p (p.key)}<div class="problem">{p.msg}</div>{/each}
+      {#each bad as p}<div class="problem">{p.msg}</div>{/each}
     </button>
   {:else}
     <p class="muted">No hosts yet.</p>
