@@ -168,7 +168,7 @@ Updates are kept in `update/` in the data directory, and the installed binary or
 
 ## Banned from logging in
 
-Five wrong passwords or two-factor codes within a minute ban that address for an hour, and for 24 hours if it happens again within 30 days. Other addresses and browsers that are already signed in aren't affected, and logging in clears the count. Private addresses, such as those in your home network, only wait a minute.
+Five wrong passwords or two-factor codes within a minute, or ten within an hour, ban that address for an hour, and for 24 hours if it happens again within 30 days. Other addresses and browsers that are already signed in aren't affected, and logging in clears the count. Private addresses, such as those in your home network, only wait a minute.
 
 There is one limit for everyone: after ten wrong two-factor codes in an hour, which takes your password, only addresses you have logged in from since Jumpdeck started can still log in, until the hour is over. Restarting Jumpdeck lifts it. Change your password if those codes weren't yours.
 

@@ -16,7 +16,7 @@ Security fixes. Most of them matter when one of your servers is hacked or has ot
 - Strangers can no longer use up the memory with a few unfinished logins, or keep you from confirming your password while you're signed in. Limits on connections still belong in a proxy.
 - Changing your password signs out every other browser as before, and now also signs this one in anew, so a stolen login stops working. Your terminals reconnect after about a second.
 - A saved private key can't be turned into a password anymore.
-- Five failed logins within a minute now ban that address for an hour, and the next time for 24 hours. Strangers' wrong passwords no longer block the login for other addresses. If you ban yourself, the new command `unban` lifts all bans; see "Banned from logging in" in `MANUAL.md`.
+- Five failed logins within a minute, or ten within an hour, now ban that address for an hour, and the next time for 24 hours. Strangers' wrong passwords no longer block the login for other addresses. If you ban yourself, the new command `unban` lifts all bans; see "Banned from logging in" in `MANUAL.md`.
 - After ten wrong two-factor codes in an hour, no more are accepted from new addresses until the hour is over. The log says when someone had the right password but a wrong code. If that wasn't you, change your password.
 - New passwords need at least 12 characters. Your current one keeps working.
 - Settings → Updates says when it could not check for updates. Before, it said there were none.

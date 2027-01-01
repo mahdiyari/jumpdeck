@@ -30,10 +30,8 @@ const (
 	sessionTTL   = 7 * 24 * time.Hour   // after the last use
 	keepTTL      = 400 * 24 * time.Hour // the same with "Keep me signed in"; browsers keep no cookie longer
 	renewEvery   = time.Hour
-	failWindow   = time.Minute
-	maxFails     = 5 // of one address in failWindow
-	codeWindow   = time.Hour
-	maxFailsCode = 10
+	maxFails     = 5  // of one address in a minute
+	maxFailsHour = 10 // the same in an hour, and wrong two-factor codes of all strangers
 	minPassword  = 12
 	totpStep     = 30
 	signedIn     = "signed in" // counts checkPassword's failures; strangers can't use them up
@@ -98,7 +96,9 @@ func (s *Server) requireAuth(w http.ResponseWriter, r *http.Request) context.Con
 func (s *Server) startSession(w http.ResponseWriter, r *http.Request, keep bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.known[failKey(s.clientIP(r))] = true
+	ip := failKey(s.clientIP(r))
+	s.known[ip] = true
+	delete(s.fails, ip)
 	token := sessionToken(r)
 	login := s.sessions[token]
 	if login == nil || login.ctx.Err() != nil {
@@ -205,10 +205,10 @@ func failKey(ip string) string {
 	return ip
 }
 
-// recent counts the failures of key within window. The caller holds s.mu.
+// recent counts the failures of key within window, an hour at most. The caller holds s.mu.
 func (s *Server) recent(key string, window time.Duration) int {
-	f, cut := s.fails[key], time.Now().Add(-window)
-	for len(f) > 0 && f[0].Before(cut) {
+	f := s.fails[key]
+	for len(f) > 0 && time.Since(f[0]) >= time.Hour {
 		f = f[1:]
 	}
 	if len(f) == 0 {
@@ -216,13 +216,16 @@ func (s *Server) recent(key string, window time.Duration) int {
 	} else {
 		s.fails[key] = f
 	}
+	for len(f) > 0 && time.Since(f[0]) >= window {
+		f = f[1:]
+	}
 	return len(f)
 }
 
 func (s *Server) limited(ip string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.recent(failKey(ip), failWindow) >= maxFails
+	return s.recent(failKey(ip), time.Minute) >= maxFails
 }
 
 func (s *Server) fail(ip string) {
@@ -230,10 +233,10 @@ func (s *Server) fail(ip string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.fails[ip] = append(s.fails[ip], time.Now())
-	time.AfterFunc(failWindow+time.Second, func() { // most addresses never come back
+	time.AfterFunc(time.Hour+time.Second, func() { // most addresses never come back
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		s.recent(ip, failWindow)
+		s.recent(ip, time.Hour)
 	})
 }
 
@@ -242,14 +245,21 @@ func (s *Server) fail(ip string) {
 func (s *Server) failLogin(ip string) error {
 	s.fail(ip)
 	a, err := netip.ParseAddr(ip)
-	if err != nil || a.IsPrivate() || a.IsLoopback() || a.IsLinkLocalUnicast() || !s.limited(ip) {
+	if err != nil || a.IsPrivate() || a.IsLoopback() || a.IsLinkLocalUnicast() {
 		return nil
 	}
+	key := failKey(ip)
 	s.mu.Lock()
-	delete(s.fails, failKey(ip)) // after "jumpdeck unban" it can log in at once
+	ban := s.recent(key, time.Minute) >= maxFails || s.recent(key, time.Hour) >= maxFailsHour
+	if ban {
+		delete(s.fails, key) // after "jumpdeck unban" it can log in at once
+	}
 	s.mu.Unlock()
+	if !ban {
+		return nil
+	}
 	slog.Warn("address banned after too many failed logins", "ip", ip)
-	return s.st.Ban(failKey(ip))
+	return s.st.Ban(key)
 }
 
 // wrongCode counts wrong two-factor codes, and whether that is too many. Who sends one has the password and only a
@@ -264,7 +274,7 @@ func (s *Server) wrongCode(ip string, add bool) bool {
 	if add {
 		s.fails[key] = append(s.fails[key], time.Now())
 	}
-	return s.recent(key, codeWindow) >= maxFailsCode
+	return s.recent(key, time.Hour) >= maxFailsHour
 }
 
 // Unlock puts the DEK in memory, starts autostart tunnels on first unlock and
