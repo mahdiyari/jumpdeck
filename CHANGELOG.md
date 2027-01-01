@@ -6,7 +6,7 @@ Security fixes. Most of them matter when one of your servers is hacked or has ot
 
 - Copying or moving a folder from a hacked server could write files outside that folder on the other server. Now such a copy stops with an error.
 - Files copied or moved between servers no longer keep setuid, setgid and sticky, because they get a new owner. If a program needs them, set them again with `chmod`. Folders keep theirs.
-- Another user of a server could read a private file while you saved it, and could make Jumpdeck change or delete files elsewhere when you copied into or deleted that user's folder as root. Saving is now private, and deleting and copying are much safer. "Your part" in `SECURITY.md` says what still needs care as root.
+- Another user of a server could read a private file while you saved it, and could make Jumpdeck change or delete files elsewhere when you copied into or deleted that user's folder as root. Saving is now private in nearly all folders, and deleting and copying are much safer. "Your part" in `SECURITY.md` says what still needs care.
 - Deleting very many files at once could drop the connection and still say it worked.
 - Output from a hacked server could put text at your prompt, and with tmux a folder's name could run commands when you opened a terminal there. Both are fixed.
 - One server sending endless or impossible stats could use up Jumpdeck's memory or hide the stats of all servers. Now only that server shows an error. Servers with tens of thousands of processes may no longer show the process list, or only without the full commands.
@@ -19,6 +19,7 @@ Security fixes. Most of them matter when one of your servers is hacked or has ot
 - The log says when someone had the right password but a wrong two-factor code. If that wasn't you, change your password.
 - Settings → Updates says when it could not check for updates. Before, it said there were none.
 - zsh on a Mac saves its history in your usual file again.
+- On Alpine, a folder whose name isn't valid UTF-8 no longer freezes the prompt.
 - The manual says how to open web pages through a tunnel without giving them your Jumpdeck login.
 
 ## 0.1.4

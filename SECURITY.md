@@ -21,5 +21,6 @@ Terminals add a small agent and shell files to `~/.jumpdeck`. It runs as your us
 - Use a strong password, and two-factor if the login page is on the internet.
 - A new password doesn't change old copies: earlier backups, and the database kept for going back until the next update, still open with the old one. If someone had your password and your data, also replace the keys and passwords stored in Jumpdeck.
 - Sign out browsers you don't use. A signed-in browser can reach all your servers. On devices that others use, untick **Keep me signed in** and log out when you're done: some browsers stay signed in after closing.
+- In a shared folder that gives its files a group you aren't in (setgid), other users of that server can still read a private file while you save it.
 - Be careful with Files as root in a folder that belongs to another user. That user can swap files and links while you work there, so a delete, copy, move, upload or permission change can hit another file. Commands like `cp` and `chmod`, run as root there, have the same problem.
 - `JUMPDECK_KEY_FILE` is optional and unlocks Jumpdeck after a restart without a login. Keep that file private: with the database, it opens your secrets.
