@@ -455,7 +455,7 @@ func (u *Updater) Status(ctx context.Context, now bool) (Status, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if now || !s.Off && time.Now().After(u.again) {
-		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second) // a closed page isn't a failed look
 		defer cancel()
 		r, _, _, err := latest(ctx)
 		u.checkFailed = err != nil

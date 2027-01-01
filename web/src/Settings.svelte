@@ -137,6 +137,7 @@
     if (pw.new !== pw.confirm) return fail(new Error('New passwords do not match'))
     try {
       await api('POST', '/api/auth/password', { old: pw.old, new: pw.new })
+      ui.view = 'main' // a request with the old cookie may have opened the login meanwhile
       pw = { old: '', new: '', confirm: '' }
       toast('Password changed')
       loadLogins()

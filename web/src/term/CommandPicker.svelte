@@ -45,7 +45,8 @@
     const words = query.toLowerCase().split(/\s+/).filter(Boolean)
     const items: Item[] = []
     if (kind !== 'History') items.push(...snippets.filter((s) => !s.hostId || s.hostId === hostId))
-    if (kind !== 'Snippets') items.push(...entries)
+    // This host's first: output of a hacked host can put commands into its history.
+    if (kind !== 'Snippets') items.push(...entries.toSorted((a, b) => +(b.hostId === hostId) - +(a.hostId === hostId)))
     return items.filter((item) => {
       if (scope && item.hostId && item.hostId !== scope) return false
       if (!words.length) return true

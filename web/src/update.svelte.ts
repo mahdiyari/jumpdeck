@@ -18,7 +18,10 @@ let loaded = '' // the version this page came from
 
 // The server looks for a release at most once a day; now: right away.
 export async function checkUpdate(now = false) {
-  const s = await api<Status>('GET', now ? '/api/update?now' : '/api/update')
+  const s = await api<Status>('GET', now ? '/api/update?now' : '/api/update').catch((e) => {
+    if (now && update.status) update.status.checkFailed = true
+    throw e
+  })
   update.status = s
   const wanted = sessionStorage.getItem('jd.updating')
   if (wanted) {
