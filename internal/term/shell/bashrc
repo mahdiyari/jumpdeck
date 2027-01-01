@@ -37,7 +37,8 @@ __jd_url() {
 # Without control characters. Byte by byte: in the C locale [:cntrl:] misses U+0080 to U+009F, which xterm.js obeys.
 # Those become "?", as removing them could join the bytes around into another one.
 __jd_title() {
-	local LC_ALL=C t=${1//[[:cntrl:]]}
+	local LC_ALL=C t=${1:0:500} # a pasted here-document can be huge, and replacing in it slow
+	t=${t//[[:cntrl:]]}
 	printf '\e]2;%s\a' "${t//$'\xc2'[$'\x80'-$'\x9f']/?}"
 }
 

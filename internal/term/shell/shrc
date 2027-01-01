@@ -22,7 +22,7 @@ __jd_host=$(uname -n)
 __jd_c1=$(printf '\302[\200-\237]')
 
 # Drops control characters from $1, then runs the sed script $2. tr with numbers: OpenWrt's doesn't know [:cntrl:].
-__jd_sed() { printf %s "$1" | tr -d '\001-\037\177' | LC_ALL=C sed "s/$__jd_c1/?/g;$2"; }
+__jd_sed() { printf %s "$1" | command tr -d '\001-\037\177' | LC_ALL=C command sed "s/$__jd_c1/?/g;${2-}"; }
 
 # Runs while the prompt is expanded, just before it is printed.
 __jd_prompt() {

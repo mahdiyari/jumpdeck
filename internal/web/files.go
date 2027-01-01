@@ -1024,7 +1024,7 @@ func (s *Server) remove(ctx context.Context, hostID int64, root bool, sc *sftp.C
 			return errf(http.StatusConflict, "%s is still there after deleting it", path.Base(first))
 		}
 	}
-	// The slow way, such as for an SFTP-only account. Never as root or after rm ran: this goes by path, so whoever owns
+	// The slow way, such as for an SFTP-only account. Never through sudo or after rm ran: this goes by path, so whoever owns
 	// the folder could put a symlink there and have files elsewhere deleted.
 	for _, p := range paths {
 		if _, err := sc.Lstat(p); errors.Is(err, fs.ErrNotExist) {
@@ -1049,6 +1049,10 @@ func (s *Server) run(ctx context.Context, hostID int64, root bool, cmd string) (
 	}
 	defer release()
 	ss, err := c.NewSession()
+	if _, refused := errors.AsType[*ssh.OpenChannelError](err); refused {
+		time.Sleep(200 * time.Millisecond) // sshd may still count the session that just ended
+		ss, err = c.NewSession()
+	}
 	if err != nil {
 		return false, fmt.Errorf("can't open an SSH session: %w", err)
 	}
