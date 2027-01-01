@@ -1010,14 +1010,13 @@ func (s *Server) remove(ctx context.Context, hostID int64, root bool, sc *sftp.C
 			cmd += arg
 		}
 		ran, err := s.run(ctx, hostID, root, cmd)
-		_, refused := errors.AsType[*ssh.OpenChannelError](err) // too many sessions, which says nothing about a shell
 		switch {
 		case ran:
 			hasShell, failed, paths = true, cmp.Or(failed, err), paths[n:]
-		case hasShell || refused:
+		case hasShell:
 			return cmp.Or(failed, err, errors.New("the host did not run the command"))
 		default:
-			tryShell = false
+			tryShell = false // no shell, or sshd allows no more sessions
 		}
 	}
 	if hasShell && failed == nil {
@@ -1025,8 +1024,8 @@ func (s *Server) remove(ctx context.Context, hostID int64, root bool, sc *sftp.C
 			return errf(http.StatusConflict, "%s is still there after deleting it", path.Base(first))
 		}
 	}
-	// No shell (an SFTP-only account): the slow way. Never with one: this goes by path, so whoever owns the folder
-	// could put a symlink there and have files elsewhere deleted.
+	// The slow way, such as for an SFTP-only account. Never as root or after rm ran: this goes by path, so whoever owns
+	// the folder could put a symlink there and have files elsewhere deleted.
 	for _, p := range paths {
 		if _, err := sc.Lstat(p); errors.Is(err, fs.ErrNotExist) {
 			continue
