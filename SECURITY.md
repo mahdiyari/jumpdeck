@@ -4,7 +4,7 @@ Found a problem? [Report it privately](https://github.com/mahdiyari/jumpdeck/sec
 
 ## How your logins are protected
 
-- **Encrypted at rest.** Passwords, private keys, snippets and saved history use XChaCha20-Poly1305. The key is locked with your login password (Argon2id) and otherwise kept only in memory, so a stolen database doesn't give up your secrets without the password. Everything else is not encrypted: names and addresses of hosts, usernames, groups and tags, names and public keys of credentials, trusted host keys, tunnels, stats, and your workspaces with the folders open in them.
+- **Encrypted at rest.** Passwords, private keys, the two-factor secret, snippets and saved history use XChaCha20-Poly1305. The key is locked with your login password (Argon2id) and otherwise kept only in memory, so a stolen database doesn't give up your secrets without the password. Everything else is not encrypted: names and addresses of hosts, usernames, groups and tags, names and public keys of credentials, trusted host keys, tunnels, stats, and your workspaces with the folders open in them.
 - **Never shown again.** Jumpdeck uses saved passwords and private keys, but never sends them back to the browser.
 - **Guarded login.** Limited password attempts, optional two-factor, and a list of signed-in browsers you can sign out. A new installation can only be claimed with the code from its log.
 - **Checked servers.** You confirm a server's key the first time. If it changes, Jumpdeck refuses to connect.

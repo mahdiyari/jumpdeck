@@ -687,6 +687,7 @@ func startWrite(sc *sftp.Client, name, id string) (f *sftp.File, tmp string, err
 		}
 		tmp += privatePart
 	}
+open:
 	if f, err = sc.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL); err != nil {
 		if old == nil {
 			return nil, "", err
@@ -704,6 +705,11 @@ func startWrite(sc *sftp.Client, name, id string) (f *sftp.File, tmp string, err
 	if was != nil && now != nil && (was.UID != now.UID || was.GID != now.GID) && f.Chown(int(was.UID), int(was.GID)) != nil {
 		f.Close()
 		dropTemp(sc, tmp)
+		if part := partName(name, id); tmp != part {
+			// A setgid folder gives its group to the files in it, but making a folder private can take that away.
+			tmp = part
+			goto open
+		}
 		return nil, "", nil
 	}
 	// after the chown, which clears setuid
@@ -832,7 +838,7 @@ func (s *Server) fsUploadChunk(w http.ResponseWriter, r *http.Request) error {
 		}
 	default:
 		tmp = part
-		if f, err = sc.OpenFile(tmp, os.O_WRONLY); err != nil { // a folder when it replaces a private file
+		if f, err = sc.OpenFile(tmp, os.O_WRONLY); err != nil && !errors.Is(err, fs.ErrPermission) { // a folder when it replaces a private file
 			tmp += privatePart
 			f, err = sc.OpenFile(tmp, os.O_WRONLY)
 		}
@@ -984,6 +990,7 @@ func (s *Server) remove(ctx context.Context, hostID int64, root bool, sc *sftp.C
 		return errf(400, "refusing to delete /")
 	}
 	ctx = context.WithoutCancel(ctx)
+	first := paths[0]
 	hasShell, tryShell := root, root // hasShell: for sure
 	if !root {
 		// Some servers (Synology) show other folders over SFTP than in a shell, where rm -f finds nothing and reports
@@ -1011,6 +1018,11 @@ func (s *Server) remove(ctx context.Context, hostID int64, root bool, sc *sftp.C
 			return cmp.Or(failed, err, errors.New("the host did not run the command"))
 		default:
 			tryShell = false
+		}
+	}
+	if hasShell && failed == nil {
+		if _, err := sc.Lstat(first); err == nil { // the shell sees other folders after all, or it was made again
+			return errf(http.StatusConflict, "%s is still there after deleting it", path.Base(first))
 		}
 	}
 	// No shell (an SFTP-only account): the slow way. Never with one: this goes by path, so whoever owns the folder
