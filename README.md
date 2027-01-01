@@ -53,9 +53,9 @@ docker compose up -d
 docker compose logs   # has your setup code
 ```
 
-Go to `http://your-server:8080` and set a password. Done :)
+Server on the public internet? setup [https](MANUAL.md#https) before you set a password. And ufw won't save you, docker ignores it.
 
-Server on the public internet? setup [https](MANUAL.md#https).
+Go to `http://your-server:8080` and set a password. Done :)
 
 Or you can just start the docker container without compose:
 

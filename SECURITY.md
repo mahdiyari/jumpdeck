@@ -8,7 +8,7 @@ Found a problem? [Report it privately](https://github.com/mahdiyari/jumpdeck/sec
 - **Never shown again.** Jumpdeck uses saved passwords and private keys, but never sends them back to the browser.
 - **Guarded login.** Limited password attempts, optional two-factor, and a list of signed-in browsers you can sign out. A new installation can only be claimed with the code from its log.
 - **Checked servers.** You confirm a server's key the first time. If it changes, Jumpdeck refuses to connect.
-- **Signed updates.** The Update button only installs releases signed with a key that isn't kept on GitHub.
+- **Signed updates.** The Update button only installs releases signed with a key that isn't kept on GitHub. The first install and newer Docker images don't check that signature: there you trust GitHub.
 - **No telemetry.** Jumpdeck contacts your servers, and GitHub once a day for updates, which you can turn off.
 
 ## On your servers
@@ -19,5 +19,6 @@ Terminals add a small agent and shell files to `~/.jumpdeck`. It runs as your us
 
 - Use [HTTPS](MANUAL.md#https) outside a network you trust.
 - Use a strong password, and two-factor if the login page is on the internet.
+- A new password doesn't change old copies: earlier backups, and the database kept for going back until the next update, still open with the old one. If someone had your password and your data, also replace the keys and passwords stored in Jumpdeck.
 - Sign out browsers you don't use. A signed-in browser can reach all your servers. On devices that others use, untick **Keep me signed in** and log out when you're done: some browsers stay signed in after closing.
 - `JUMPDECK_KEY_FILE` is optional and unlocks Jumpdeck after a restart without a login. Keep that file private: with the database, it opens your secrets.

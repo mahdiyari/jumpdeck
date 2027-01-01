@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.5
+
+Security fixes. Most of them matter when one of your servers is hacked, or when strangers can reach your login page. Please update.
+
+- Copying or moving a folder from a hacked server could write files outside that folder on the other server. Now such a copy stops with an error.
+- Files copied or moved between servers no longer keep setuid, setgid and sticky, because they get a new owner. If a program needs them, set them again with `chmod`. Folders keep theirs.
+- Output from a hacked server could put text at your prompt, and with tmux a folder's name could run commands when you opened a terminal there. Both are fixed.
+- One server sending endless or impossible stats could use up Jumpdeck's memory or hide the stats of all servers. Now only that server shows an error. Servers with very many processes (more than about 13,000) no longer show the process list.
+- Strangers can no longer use up the memory with a few unfinished logins, or keep you from confirming your password while you're signed in. Limits on connections still belong in a proxy.
+- Changing your password signs out every other browser as before, and now also signs this one in anew, so a stolen login stops working. Your terminals reconnect after about a second.
+- A saved private key can't be turned into a password anymore.
+- The log says when someone had the right password but a wrong two-factor code. If that wasn't you, change your password.
+- Settings → Updates says when it could not check for updates. Before, it said there were none.
+- The manual says how to open web pages through a tunnel without giving them your Jumpdeck login.
+
 ## 0.1.4
 
 - Settings → Updates lists the changes of every version since yours, not only the newest. While you're still on 0.1.3 or older, the list goes back to the first release, so it includes changes you already have.

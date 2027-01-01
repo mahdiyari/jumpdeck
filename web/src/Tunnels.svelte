@@ -167,7 +167,7 @@
         Expose on all interfaces (0.0.0.0)
       </label>
       {#if form.bindAddr === '0.0.0.0'}
-        <p class="warning">Anyone who can reach {form.kind === 'R' ? 'the remote host' : 'the Jumpdeck server'} on this port can use the tunnel, with no authentication.</p>
+        <p class="warning">Anyone who can reach {form.kind === 'R' ? 'the remote host' : 'the Jumpdeck server'} on this port can use the tunnel, with no authentication.{form.kind === 'L' ? ` Open it at another name or address than ${location.hostname}: a page there could get your Jumpdeck login.` : ''}</p>
       {/if}
       {#if form.kind !== 'D'}
         <div class="row">

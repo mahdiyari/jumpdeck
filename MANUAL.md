@@ -244,6 +244,8 @@ These examples assume Jumpdeck runs directly on a machine. If you use Docker, ap
 | **R · Remote** — let the SSH host reach a development server running beside Jumpdeck | `127.0.0.1:9000` on the SSH host | `127.0.0.1:3000` on Jumpdeck’s machine | On the SSH host, run `curl http://127.0.0.1:9000`. |
 | **D · Dynamic** — browse through the SSH host | `127.0.0.1:1080` on Jumpdeck | The SOCKS5 client chooses each destination | On Jumpdeck’s machine, run `curl --proxy socks5h://127.0.0.1:1080 https://example.com`. `socks5h` sends hostnames through SSH for lookup. |
 
+Browsers send cookies to every port of a hostname. So a page opened through an L tunnel at the same name as Jumpdeck gets your Jumpdeck login, unless Jumpdeck uses HTTPS and the page doesn’t. If you don’t fully trust the page, open it at another name: `127.0.0.1` when Jumpdeck is at `localhost`, or the server’s IP address when Jumpdeck is at a domain.
+
 ### Tunnels with Docker Compose
 
 **L and D:** With the default bridge network, binding to `127.0.0.1` inside Jumpdeck makes the tunnel container-only. To use it from the Docker host:
