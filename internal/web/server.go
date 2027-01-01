@@ -241,7 +241,8 @@ func errResponse(r *http.Request, err error) (int, any) {
 		if full := err.Error(); strings.HasSuffix(full, msg) {
 			msg = full // with what wrapped it: "copied, but removing the original failed: …"
 		}
-		return he.code, map[string]string{"error": msg}
+		// cut: a command that fails on every file says so for each
+		return he.code, map[string]string{"error": msg[:min(len(msg), 2000)]}
 	case errors.Is(err, store.ErrNotFound), errors.Is(err, fs.ErrNotExist):
 		return http.StatusNotFound, map[string]string{"error": "not found"}
 	case errors.Is(err, fs.ErrPermission):
@@ -254,7 +255,8 @@ func errResponse(r *http.Request, err error) (int, any) {
 		return http.StatusConflict, map[string]string{"error": "still in use by a host"}
 	default:
 		slog.Error("request failed", "method", r.Method, "path", r.URL.Path, "err", err)
-		return http.StatusInternalServerError, map[string]string{"error": err.Error()}
+		msg := err.Error()
+		return http.StatusInternalServerError, map[string]string{"error": msg[:min(len(msg), 2000)]}
 	}
 }
 
@@ -370,6 +372,10 @@ func sameOrigin(next http.Handler) http.Handler {
 
 var gzips = sync.Pool{New: func() any { return gzip.NewWriter(nil) }}
 
+// A gzip.Writer takes 1 MiB, and a client that doesn't read its answer keeps it. With all in use, answers go out
+// uncompressed.
+var gzipSlots = make(chan struct{}, 16)
+
 // gzipWriter compresses JSON, scripts and styles; downloads, step streams and fonts pass through.
 type gzipWriter struct {
 	http.ResponseWriter
@@ -384,10 +390,14 @@ func (w *gzipWriter) WriteHeader(code int) {
 	switch mt, _, _ := strings.Cut(h.Get("Content-Type"), ";"); mt {
 	case "application/json", "text/javascript", "text/css", "text/html", "image/svg+xml":
 		if !w.started && code == http.StatusOK && h.Get("Content-Encoding") == "" {
-			h.Del("Content-Length")
-			h.Set("Content-Encoding", "gzip")
-			w.gz = gzips.Get().(*gzip.Writer)
-			w.gz.Reset(w.ResponseWriter)
+			select {
+			case gzipSlots <- struct{}{}:
+				h.Del("Content-Length")
+				h.Set("Content-Encoding", "gzip")
+				w.gz = gzips.Get().(*gzip.Writer)
+				w.gz.Reset(w.ResponseWriter)
+			default:
+			}
 		}
 		h.Add("Vary", "Accept-Encoding")
 	}
@@ -413,6 +423,11 @@ func gzipped(next http.Handler) http.Handler {
 			return
 		}
 		gw := &gzipWriter{ResponseWriter: w}
+		defer func() {
+			if gw.gz != nil {
+				<-gzipSlots
+			}
+		}()
 		next.ServeHTTP(gw, r)
 		if gw.gz != nil {
 			gw.gz.Close()
