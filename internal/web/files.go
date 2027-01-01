@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -458,7 +459,8 @@ func (s *Server) sendDownload(w http.ResponseWriter, r *http.Request, paths []st
 			if err := r.Context().Err(); err != nil {
 				return err
 			}
-			rel := path.Join(top, strings.TrimPrefix(walker.Path(), walk))
+			// Never "..", even when the host answers RealPath oddly.
+			rel := strings.TrimPrefix(path.Join("/", top, strings.TrimPrefix(walker.Path(), walk)), "/")
 			if err := walker.Err(); err != nil {
 				skipped = append(skipped, fmt.Sprintf("%s: %v", rel, err))
 				continue
@@ -639,6 +641,33 @@ func partName(name, id string) string {
 	return path.Join(path.Dir(name), "."+path.Base(name)+".jdpart-"+id)
 }
 
+// privatePart is a private file's temp file inside its private folder, see privateDir.
+const privatePart = "/.jdpart"
+
+// privateDir makes a folder nobody else gets into. pkg/sftp can't create something with a mode, and whoever opens a
+// file before it is made private reads what is written to it later. Keeps the setgid bit inherited from the parent.
+func privateDir(sc *sftp.Client, p string) error {
+	if err := sc.Mkdir(p); err != nil {
+		return err
+	}
+	st, err := sc.Stat(p)
+	if err == nil {
+		err = sc.Chmod(p+"/.", st.Mode()&^0o077) // "/." as in copyTree
+	}
+	if err != nil {
+		sc.RemoveDirectory(p)
+	}
+	return err
+}
+
+// dropTemp removes a temp file, and the private folder it may be in.
+func dropTemp(sc *sftp.Client, tmp string) {
+	sc.Remove(tmp)
+	if dir, private := strings.CutSuffix(tmp, privatePart); private {
+		sc.RemoveDirectory(dir)
+	}
+}
+
 // startWrite opens a temp file next to name (named by id) that already has an existing file's owner and mode. Where
 // that can't work (no write access to the folder, an owner the temp file can't take), f is nil: only overwriting name
 // in place is left, which the caller does once it has all of the content.
@@ -652,10 +681,17 @@ func startWrite(sc *sftp.Client, name, id string) (f *sftp.File, tmp string, err
 		return nil, "", errf(400, "%s is not a regular file", path.Base(name))
 	}
 	tmp = partName(name, id)
-	if f, err = sc.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC); err != nil {
+	if old != nil && old.Mode()&0o004 == 0 { // not for everyone's eyes, so neither is the temp file
+		if privateDir(sc, tmp) != nil {
+			return nil, "", nil
+		}
+		tmp += privatePart
+	}
+	if f, err = sc.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL); err != nil {
 		if old == nil {
 			return nil, "", err
 		}
+		sc.RemoveDirectory(partName(name, id)) // the private folder, if there is one
 		return nil, "", nil
 	}
 	if old == nil {
@@ -667,13 +703,13 @@ func startWrite(sc *sftp.Client, name, id string) (f *sftp.File, tmp string, err
 	}
 	if was != nil && now != nil && (was.UID != now.UID || was.GID != now.GID) && f.Chown(int(was.UID), int(was.GID)) != nil {
 		f.Close()
-		sc.Remove(tmp)
+		dropTemp(sc, tmp)
 		return nil, "", nil
 	}
 	// after the chown, which clears setuid
 	if err := f.Chmod(old.Mode() & (fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky)); err != nil {
 		f.Close()
-		sc.Remove(tmp)
+		dropTemp(sc, tmp)
 		return nil, "", err
 	}
 	return f, tmp, nil
@@ -698,7 +734,9 @@ func finishWrite(sc *sftp.Client, f *sftp.File, tmp, name string, skip bool, err
 		err = sc.PosixRename(tmp, name)
 	}
 	if err != nil {
-		sc.Remove(tmp)
+		dropTemp(sc, tmp)
+	} else if dir, private := strings.CutSuffix(tmp, privatePart); private {
+		sc.RemoveDirectory(dir)
 	}
 	return err
 }
@@ -714,7 +752,7 @@ type uploadReceipt struct {
 // fsUploadChunk writes one piece of a big upload at ?offset=. ?id= (made by the browser) names the upload's temp file;
 // the first piece starts it like writeFile, but never in place (errInPlace). ?final=1 puts the file in place; DELETE
 // drops an unfinished upload. A piece may be sent again after a failure: it lands at its offset.
-// shortcut: a tab closed mid-upload leaves its hidden .jdpart file; sweep old ones if that turns up in practice.
+// shortcut: a tab closed mid-upload leaves its hidden .jdpart file or folder; sweep old ones if that turns up in practice.
 func (s *Server) fsUploadChunk(w http.ResponseWriter, r *http.Request) error {
 	sc, release, err := s.sftpFor(r)
 	if err != nil {
@@ -736,8 +774,13 @@ func (s *Server) fsUploadChunk(w http.ResponseWriter, r *http.Request) error {
 	if len(id) < 16 || len(id) > 64 || strings.Trim(id, "0123456789abcdef") != "" {
 		return errf(400, "bad upload id")
 	}
+	part := partName(name, id)
+	drop := func() {
+		dropTemp(sc, part+privatePart)
+		sc.Remove(part)
+	}
 	if r.Method == http.MethodDelete {
-		sc.Remove(partName(name, id))
+		drop()
 		return ok(w)
 	}
 	offset, err := strconv.ParseInt(q.Get("offset"), 10, 64)
@@ -781,12 +824,18 @@ func (s *Server) fsUploadChunk(w http.ResponseWriter, r *http.Request) error {
 				return nil
 			}
 		}
+		if _, err := sc.Lstat(part); err == nil {
+			drop() // an earlier try of this piece
+		}
 		if f, tmp, err = startWrite(sc, name, id); err == nil && f == nil {
 			err = errInPlace(name)
 		}
 	default:
-		tmp = partName(name, id)
-		f, err = sc.OpenFile(tmp, os.O_WRONLY)
+		tmp = part
+		if f, err = sc.OpenFile(tmp, os.O_WRONLY); err != nil { // a folder when it replaces a private file
+			tmp += privatePart
+			f, err = sc.OpenFile(tmp, os.O_WRONLY)
+		}
 	}
 	if err != nil {
 		return err
@@ -852,9 +901,9 @@ func (s *Server) fsCreateFile(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return err
 		}
-		f, err := sc.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+		f, err := createNew(sc, p)
 		if err != nil {
-			return cmp.Or(notTaken(sc, p), err)
+			return err
 		}
 		return f.Close()
 	})(w, r)
@@ -898,7 +947,7 @@ func (s *Server) fsRename(w http.ResponseWriter, r *http.Request) error {
 	})(w, r)
 }
 
-// fsDelete removes paths with one rm -rf on the host: SFTP removes a tree an entry per round trip, slow on big ones.
+// fsDelete removes paths with rm -rf on the host: SFTP removes a tree an entry per round trip, slow on big ones.
 func (s *Server) fsDelete(w http.ResponseWriter, r *http.Request) error {
 	var b struct {
 		Paths []string `json:"paths"`
@@ -929,41 +978,73 @@ func (s *Server) fsDelete(w http.ResponseWriter, r *http.Request) error {
 	})
 }
 
-// remove deletes absolute paths, recursively.
+// remove deletes absolute paths, recursively. It isn't cancelled halfway.
 func (s *Server) remove(ctx context.Context, hostID int64, root bool, sc *sftp.Client, paths []string) error {
-	cmd := "rm -rf --"
-	for _, p := range paths {
-		if p == "/" {
-			return errf(400, "refusing to delete /")
-		}
-		cmd += " " + term.ShellQuote(p)
+	if slices.Contains(paths, "/") {
+		return errf(400, "refusing to delete /")
 	}
-	err := s.run(ctx, hostID, root, cmd)
-	// An SFTP-only account has no shell (rm did nothing, or failed to start): what is left goes the slow way.
-	for _, p := range paths {
-		if _, serr := sc.Lstat(p); serr == nil {
-			if rerr := sc.RemoveAll(p); rerr != nil {
-				return cmp.Or(err, rerr)
+	ctx = context.WithoutCancel(ctx)
+	hasShell, tryShell := root, root // hasShell: for sure
+	if !root {
+		// Some servers (Synology) show other folders over SFTP than in a shell, where rm -f finds nothing and reports
+		// success. They don't show /bin/sh.
+		_, err := sc.Stat("/bin/sh")
+		tryShell = err == nil
+	}
+	var failed error
+	for tryShell && len(paths) > 0 {
+		// Dropbear ends the whole connection over a command longer than 9,000 bytes. run quotes it all once more.
+		cmd, size, n := "rm -rf --", 0, 0
+		for ; n < len(paths); n++ {
+			arg := " " + term.ShellQuote(paths[n])
+			if size += len(term.ShellQuote(arg)); n > 0 && size > 8<<10 {
+				break
 			}
+			cmd += arg
+		}
+		ran, err := s.run(ctx, hostID, root, cmd)
+		_, refused := errors.AsType[*ssh.OpenChannelError](err) // too many sessions, which says nothing about a shell
+		switch {
+		case ran:
+			hasShell, failed, paths = true, cmp.Or(failed, err), paths[n:]
+		case hasShell || refused:
+			return cmp.Or(failed, err, errors.New("the host did not run the command"))
+		default:
+			tryShell = false
 		}
 	}
-	return nil
+	// No shell (an SFTP-only account): the slow way. Never with one: this goes by path, so whoever owns the folder
+	// could put a symlink there and have files elsewhere deleted.
+	for _, p := range paths {
+		if _, err := sc.Lstat(p); errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err := sc.RemoveAll(p); err != nil {
+			return err
+		}
+	}
+	return failed
 }
 
-// run runs cmd on the host (as root through sudo with root); a command that fails becomes an error carrying its output.
-func (s *Server) run(ctx context.Context, hostID int64, root bool, cmd string) error {
+// runMark is printed before a command's output. An account without a shell prints none, whatever its exit status.
+const runMark = "jumpdeck-run"
+
+// run runs the bare command cmd on the host (as root through sudo with root) and says whether it ran at all. One that
+// fails becomes an error carrying its output.
+func (s *Server) run(ctx context.Context, hostID int64, root bool, cmd string) (ran bool, err error) {
 	c, release, err := s.pool.Get(ctx, hostID)
 	if err != nil {
-		return upstream(err)
+		return false, upstream(err)
 	}
 	defer release()
 	ss, err := c.NewSession()
 	if err != nil {
-		return err
+		return false, fmt.Errorf("can't open an SSH session: %w", err)
 	}
 	defer ss.Close()
 	// A cancelled request (the user stopped a paste) stops the command too.
 	defer context.AfterFunc(ctx, func() { ss.Signal(ssh.SIGTERM); ss.Close() })()
+	cmd = "sh -c " + term.ShellQuote("echo "+runMark+"; exec "+cmd)
 	if root {
 		prefix, stdin := s.pool.Sudo(hostID)
 		cmd = prefix + cmd
@@ -972,10 +1053,16 @@ func (s *Server) run(ctx context.Context, hostID int64, root bool, cmd string) e
 	var out, stderr sshpool.Output
 	ss.Stdout, ss.Stderr = &out, &stderr
 	err = ss.Run(cmd)
-	if _, failed := errors.AsType[*ssh.ExitError](err); failed {
-		return errf(500, "%s", cmp.Or(strings.TrimSpace(string(out)+string(stderr)), err.Error()))
+	text, after, ran := strings.Cut(string(out), runMark+"\n")
+	if ran {
+		text = after // without what the shell's startup files print
 	}
-	return err
+	if _, exited := errors.AsType[*ssh.ExitError](err); exited {
+		err = errf(500, "%s", cmp.Or(strings.TrimSpace(text+string(stderr)), err.Error()))
+	} else if _, lost := errors.AsType[*ssh.ExitMissingError](err); lost {
+		err = cmp.Or(ctx.Err(), errors.New("the connection was lost before the command finished"))
+	}
+	return ran, err
 }
 
 // fsPaste copies or moves paths of host `from` into the ?path= folder. On one host that is a rename or cp -a there;
@@ -1086,32 +1173,33 @@ func (s *Server) pasteItem(ctx context.Context, src, dst *sftp.Client, to int64,
 	tmp := path.Join(path.Dir(target), ".jd-copy-"+rand.Text())
 	defer func() {
 		if tmp != "" {
-			if err := dst.RemoveAll(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			if err := s.remove(ctx, to, root, dst, []string{tmp}); err != nil {
 				slog.Warn("cleaning up partial copy", "path", tmp, "err", err)
 			}
 		}
 	}()
-	publish := func() error {
+	publish := func(staged string) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := dst.Rename(tmp, target); err != nil {
+		if err := dst.Rename(staged, target); err != nil {
 			return err
 		}
-		tmp = ""
+		if staged == tmp || dst.RemoveDirectory(tmp) == nil {
+			tmp = ""
+		}
 		return nil
 	}
 	if same {
-		cerr := s.run(ctx, to, root, "cp -a -- "+term.ShellQuote(p)+" "+term.ShellQuote(tmp))
+		_, cerr := s.run(ctx, to, root, "cp -a -- "+term.ShellQuote(p)+" "+term.ShellQuote(tmp))
 		if _, serr := dst.Lstat(tmp); serr == nil {
 			if cerr != nil {
 				return cerr
 			}
-			if err := publish(); err != nil || !move {
+			if err := publish(tmp); err != nil || !move {
 				return err
 			}
-			// The copy is complete: finish even if the browser leaves now.
-			if err := s.remove(context.WithoutCancel(ctx), to, root, src, []string{p}); err != nil {
+			if err := s.remove(ctx, to, root, src, []string{p}); err != nil {
 				return fmt.Errorf("copied, but removing the original failed: %w", err)
 			}
 			return nil
@@ -1178,20 +1266,17 @@ func freeName(sc *sftp.Client, p string) string {
 	}
 }
 
-func createPrivate(sc *sftp.Client, name string) (*sftp.File, error) {
+// createNew opens a new file, never an existing one or what a symlink points to.
+func createNew(sc *sftp.Client, name string) (*sftp.File, error) {
 	f, err := sc.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
 	if err != nil {
 		return nil, cmp.Or(notTaken(sc, name), err)
-	}
-	if err := f.Chmod(0o600); err != nil {
-		f.Close()
-		return nil, err
 	}
 	return f, nil
 }
 
 // copyTree copies between SFTP clients. A move removes only copied entries, after the whole copy succeeds.
-func copyTree(ctx context.Context, src, dst *sftp.Client, from, to string, move bool, publish func() error) error {
+func copyTree(ctx context.Context, src, dst *sftp.Client, from, to string, move bool, publish func(staged string) error) error {
 	type original struct {
 		path string
 		info fs.FileInfo
@@ -1205,6 +1290,7 @@ func copyTree(ctx context.Context, src, dst *sftp.Client, from, to string, move 
 	}
 	var dirs []folder // modes and dates go on last: a read-only folder can still be filled, and filling changes the date
 	var reader copyReader
+	staged := to // what publish puts in place
 	w := src.Walk(from)
 	for w.Step() {
 		if err := cmp.Or(w.Err(), ctx.Err()); err != nil {
@@ -1221,18 +1307,14 @@ func copyTree(ctx context.Context, src, dst *sftp.Client, from, to string, move 
 		var link string
 		switch {
 		case fi.IsDir():
-			if err := dst.Mkdir(t); err != nil {
-				return err
+			var err error
+			if rel == "" { // nobody else gets in until the copy has its real modes
+				err = privateDir(dst, t)
+			} else {
+				err = dst.Mkdir(t)
 			}
-			if rel == "" {
-				// Nobody else gets in until the copy has its real modes. Keeps the setgid bit inherited from the parent.
-				st, err := dst.Stat(t)
-				if err == nil {
-					err = dst.Chmod(t, st.Mode()&^0o077)
-				}
-				if err != nil {
-					return err
-				}
+			if err != nil {
+				return err
 			}
 			dirs = append(dirs, folder{t, mode, fi.ModTime()})
 		case fi.Mode()&fs.ModeSymlink != 0:
@@ -1245,12 +1327,19 @@ func copyTree(ctx context.Context, src, dst *sftp.Client, from, to string, move 
 				return err
 			}
 		case fi.Mode().IsRegular():
+			if rel == "" && mode&0o004 == 0 { // a private file alone: in a private folder, as in startWrite
+				if err := privateDir(dst, to); err != nil {
+					return err
+				}
+				staged = to + privatePart
+				t = staged
+			}
 			f, err := src.Open(w.Path())
 			if err != nil {
 				return err
 			}
 			// Exclusive: a hostile source can list a name twice, first as a symlink.
-			out, err := createPrivate(dst, t)
+			out, err := createNew(dst, t)
 			if err != nil {
 				f.Close()
 				return err
@@ -1259,11 +1348,12 @@ func copyTree(ctx context.Context, src, dst *sftp.Client, from, to string, move 
 			reader.ctxReader = ctxReader{ctx, bufio.NewReaderSize(f, 1<<20)}
 			reader.name, reader.size, reader.sent = path.Base(from)+rel, fi.Size(), 0
 			_, err = out.ReadFromWithConcurrency(&reader, 0)
+			if err == nil {
+				// By handle: the path may lead elsewhere by now. No setuid: the owner changes.
+				err = out.Chmod(mode & fs.ModePerm)
+			}
 			err = cmp.Or(err, out.Close())
 			f.Close()
-			if err == nil {
-				err = dst.Chmod(t, mode&fs.ModePerm) // no setuid: the owner changes
-			}
 			if err == nil {
 				err = dst.Chtimes(t, fi.ModTime(), fi.ModTime())
 			}
@@ -1281,11 +1371,13 @@ func copyTree(ctx context.Context, src, dst *sftp.Client, from, to string, move 
 	}
 	for i := len(dirs) - 1; i >= 0; i-- {
 		d := dirs[i]
-		if err := cmp.Or(dst.Chmod(d.path, d.mode), dst.Chtimes(d.path, d.mtime, d.mtime)); err != nil {
+		// SFTP does this by path. With "/." a symlink put there meanwhile can't lead to a file, such as /etc/shadow.
+		// Dates without it: the new mode may not let us into the folder.
+		if err := cmp.Or(dst.Chmod(d.path+"/.", d.mode), dst.Chtimes(d.path, d.mtime, d.mtime)); err != nil {
 			return err
 		}
 	}
-	if err := publish(); err != nil {
+	if err := publish(staged); err != nil {
 		return err
 	}
 	// Children first. Never remove recursively: another process may have added files during the copy.
