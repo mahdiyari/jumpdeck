@@ -216,7 +216,7 @@ func (m *Manager) Create(ctx context.Context, hostID int64, title, persist strin
 			launch := tmuxCmd + ` source-file "$HOME/.jumpdeck/tmux.conf" 2>/dev/null; ` +
 				tmuxCmd + " new-session -A -s " + tmuxName(s.ID)
 			if cwd != "" {
-				launch += " -c " + ShellQuote(cwd)
+				launch += " -c " + ShellQuote(strings.ReplaceAll(cwd, "#", "##")) // tmux runs #(…) in it
 			}
 			// No TMUX in the shell: Jumpdeck's tmux is invisible, so `tmux` and tmux-aware tools act as over plain SSH.
 			// JUMPDECK_TMUX tells the shell integration to use tmux passthrough instead.

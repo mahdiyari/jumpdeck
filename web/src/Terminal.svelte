@@ -54,7 +54,7 @@
   const LONG = 10000 // ms; finishing commands at least this long are reported
   const enc = new TextEncoder()
   // Replies the terminal generates (device/cursor reports, OSC/DCS answers, focus and mouse events): not typed input.
-  const report = /^\x1b(\[[<M]|\[[IO]$|\[[\d;?>=]*\$?[Rcnty]$|[P\]_])/
+  const report = /^\x1b(\[[<M]|\[[IO]$|\[[\d;?>=]*\$?[Rcnty]$|\[\?[\d;]*S$|[P\]_])/
 
   let el: HTMLDivElement
   let mounted = $state(false)
@@ -839,6 +839,8 @@
     term.loadAddon(new UnicodeGraphemesAddon())
     // OSC 52 may set the local clipboard but never read it: reads answer ''.
     term.loadAddon(new ClipboardAddon(undefined, { readText: () => '', writeText: (_, t) => void (!viewing && !replaying && t && copyText(t)) }))
+    // The addon's reply repeats the selection field, which could hold a command. Registered after it, so it runs first.
+    term.parser.registerOscHandler(52, (d) => !/^[cpqs0-7]*;/.test(d))
     term.loadAddon(new ImageAddon())
     // tmux 3.5a crashes on sixel once DA1 advertises it (the image addon adds "4"): tmux sessions get a reply
     // without it, so tmux draws placeholders instead. Registered after the addon, so it runs first.
