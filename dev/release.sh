@@ -35,7 +35,7 @@ notes=$(git show HEAD:CHANGELOG.md | awk -v v="## $version" '$0 == v {on = 1} on
 
 rm -rf dist && mkdir dist
 for arch in amd64 arm64; do
-  git archive HEAD | docker build -f deploy/Dockerfile --platform "linux/$arch" --build-arg "VERSION=$version" --target binary -o "dist/$arch" -
+  git archive HEAD | docker build --pull -f deploy/Dockerfile --platform "linux/$arch" --build-arg "VERSION=$version" --target binary -o "dist/$arch" -
   mv "dist/$arch/jumpdeck" "dist/jumpdeck-linux-$arch"
   rmdir "dist/$arch"
 done
