@@ -150,7 +150,13 @@ func (s *Supervisor) once(ctx context.Context, t store.Tunnel, r *runner) (bool,
 	if err != nil {
 		return false, err
 	}
-	defer ln.Close()
+	closed := make(chan struct{})
+	defer func() {
+		ln.Close()
+		close(closed)
+	}()
+	ctx, cancel := context.WithCancel(ctx) // ends the open connections with the tunnel
+	defer cancel()
 	r.set("up", "")
 	slog.Info("tunnel up", "id", t.ID, "kind", t.Kind, "bind", bind)
 	failed := make(chan error, 1)
@@ -158,16 +164,26 @@ func (s *Supervisor) once(ctx context.Context, t store.Tunnel, r *runner) (bool,
 		for {
 			c, err := ln.Accept()
 			if err != nil {
-				failed <- err
-				return
+				if t.Kind != "R" {
+					failed <- err
+					return
+				}
+				// One broken connection or a closed listener, both say EOF. Go on until ln.Close is done: while a
+				// connection waits here, x/crypto holds a lock that ln.Close and the whole SSH connection need.
+				select {
+				case <-closed:
+					return
+				case <-time.After(10 * time.Millisecond):
+				}
+				continue
 			}
 			switch t.Kind {
 			case "L":
-				go forward(c, func() (net.Conn, error) { return client.Dial("tcp", dest) })
+				go forward(ctx, c, func() (net.Conn, error) { return client.Dial("tcp", dest) })
 			case "R":
-				go forward(c, func() (net.Conn, error) { return net.DialTimeout("tcp", dest, 10*time.Second) })
+				go forward(ctx, c, func() (net.Conn, error) { return net.DialTimeout("tcp", dest, 10*time.Second) })
 			case "D":
-				go socks5(c, client.Dial)
+				go socks5(ctx, c, client.Dial)
 			}
 		}
 	}()
@@ -175,27 +191,25 @@ func (s *Supervisor) once(ctx context.Context, t store.Tunnel, r *runner) (bool,
 	case <-ctx.Done():
 		return true, ctx.Err()
 	case err := <-failed:
-		// SSH closes remote listeners with EOF when the transport dies, sometimes before lost closes.
-		if t.Kind != "R" || err != io.EOF {
-			return true, err
-		}
+		return true, err
 	case <-lost:
 	}
 	return true, fmt.Errorf("ssh connection lost: %w", client.Wait())
 }
 
-func forward(c net.Conn, dial func() (net.Conn, error)) {
+func forward(ctx context.Context, c net.Conn, dial func() (net.Conn, error)) {
 	rc, err := dial()
 	if err != nil {
 		c.Close()
 		return
 	}
-	pipe(c, rc)
+	pipe(ctx, c, rc)
 }
 
 // pipe copies both ways until both are done. One side's EOF is passed on as a half-close: a client that shuts down
-// writing still gets its reply. An error ends both.
-func pipe(a, b net.Conn) {
+// writing still gets its reply. An error ends both, and so does the end of ctx.
+func pipe(ctx context.Context, a, b net.Conn) {
+	defer context.AfterFunc(ctx, func() { a.Close(); b.Close() })()
 	done := make(chan struct{}, 2)
 	cp := func(dst, src net.Conn) {
 		_, err := io.Copy(dst, src)
@@ -214,7 +228,7 @@ func pipe(a, b net.Conn) {
 }
 
 // socks5 serves one SOCKS5 CONNECT request (no auth) by dialing through SSH.
-func socks5(c net.Conn, dial func(network, addr string) (net.Conn, error)) {
+func socks5(ctx context.Context, c net.Conn, dial func(network, addr string) (net.Conn, error)) {
 	reply := func(code byte) { c.Write([]byte{5, code, 0, 1, 0, 0, 0, 0, 0, 0}) }
 	c.SetDeadline(time.Now().Add(10 * time.Second))
 	buf := make([]byte, 256)
@@ -277,5 +291,5 @@ func socks5(c net.Conn, dial func(network, addr string) (net.Conn, error)) {
 	}
 	reply(0)
 	c.SetDeadline(time.Time{})
-	pipe(c, rc)
+	pipe(ctx, c, rc)
 }

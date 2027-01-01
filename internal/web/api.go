@@ -329,10 +329,19 @@ func (s *Server) deleteHost(w http.ResponseWriter, r *http.Request) error {
 	if err := deletable(); err != nil {
 		return err
 	}
-	// Not under hostMu: dialing an unreachable host takes a while, and every new terminal needs the lock.
+	// Not under hostMu, nor is stopping tunnels: an unreachable host takes a while, and every new terminal needs the lock.
 	// 502 when the host can't be reached to end its sessions; ?force=1 deletes it anyway.
 	if err := s.terms.CloseHost(r.Context(), id, r.URL.Query().Get("force") == "1"); err != nil {
 		return errf(http.StatusBadGateway, "can't reach the host to end its sessions (%v)", err)
+	}
+	ts, err := s.st.Tunnels()
+	if err != nil {
+		return err
+	}
+	for _, t := range ts {
+		if t.HostID == id {
+			s.tunnels.Stop(t.ID)
+		}
 	}
 	s.hostMu.Lock()
 	defer s.hostMu.Unlock()
@@ -343,15 +352,6 @@ func (s *Server) deleteHost(w http.ResponseWriter, r *http.Request) error {
 	}
 	if s.terms.HasHost(id) {
 		return errf(http.StatusConflict, "a terminal was opened on it meanwhile; delete it again")
-	}
-	ts, err := s.st.Tunnels()
-	if err != nil {
-		return err
-	}
-	for _, t := range ts {
-		if t.HostID == id {
-			s.tunnels.Stop(t.ID)
-		}
 	}
 	if err := s.st.DeleteHost(id); err != nil {
 		return err
