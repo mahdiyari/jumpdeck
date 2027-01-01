@@ -89,8 +89,16 @@ func (s *Server) Handler() http.Handler {
 	}
 
 	open("GET /api/auth/state", s.authState)
-	open("POST /api/auth/setup", s.setup)
-	open("POST /api/auth/login", s.login)
+	// Strangers can send these: no waiting for, or keeping, what no login needs.
+	public := func(p string, fn handlerFunc) {
+		open(p, func(w http.ResponseWriter, r *http.Request) error {
+			http.NewResponseController(w).SetReadDeadline(time.Now().Add(10 * time.Second))
+			r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
+			return fn(w, r)
+		})
+	}
+	public("POST /api/auth/setup", s.setup)
+	public("POST /api/auth/login", s.login)
 	open("POST /api/auth/logout", s.logout)
 	authed("POST /api/auth/password", s.changePassword)
 	authed("GET /api/auth/logins", s.listLogins)

@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"slices"
@@ -35,6 +36,7 @@ const (
 	minPassword  = 8
 	totpStep     = 30
 	globalFailIP = "*"
+	signedIn     = "signed in" // counts checkPassword's failures, apart from strangers' at the login page
 )
 
 type authSession struct {
@@ -183,7 +185,7 @@ func (s *Server) isHTTPS(r *http.Request) bool {
 func (s *Server) clientIP(r *http.Request) string {
 	host, _, _ := net.SplitHostPort(r.RemoteAddr)
 	if s.fromTrustedProxy(r) {
-		parts := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
+		parts := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
 		for i := len(parts) - 1; i >= 0; i-- {
 			if ip := net.ParseIP(strings.TrimSpace(parts[i])); ip != nil && !s.cfg.TrustedProxy.Contains(ip) {
 				return ip.String()
@@ -193,7 +195,17 @@ func (s *Server) clientIP(r *http.Request) string {
 	return host
 }
 
+// failKey is what failures are counted by: an IPv6 visitor has at least a /64 of addresses to pick from.
+func failKey(ip string) string {
+	if a, err := netip.ParseAddr(ip); err == nil && a.Is6() && !a.Is4In6() {
+		p, _ := a.Prefix(64)
+		return p.String()
+	}
+	return ip
+}
+
 func (s *Server) limited(ip string) bool {
+	ip = failKey(ip)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cut := time.Now().Add(-failWindow)
@@ -208,10 +220,11 @@ func (s *Server) limited(ip string) bool {
 			s.fails[k] = f
 		}
 	}
-	return len(s.fails[ip]) >= maxFailsIP || len(s.fails[globalFailIP]) >= maxFailsAll
+	return len(s.fails[ip]) >= maxFailsIP || ip != signedIn && len(s.fails[globalFailIP]) >= maxFailsAll
 }
 
 func (s *Server) fail(ip string) {
+	ip = failKey(ip)
 	s.mu.Lock()
 	now := time.Now()
 	s.fails[ip] = append(s.fails[ip], now)
@@ -316,6 +329,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
 		if b.TOTP == "" || !s.totpOK(secret, b.TOTP) {
 			if b.TOTP != "" {
 				s.fail(ip)
+				slog.Warn("login failed: right password, wrong two-factor code", "ip", ip)
 			}
 			writeJSON(w, 401, map[string]any{"error": "totp required", "totp": true})
 			return nil
@@ -341,8 +355,7 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) error {
 func (s *Server) checkPassword(r *http.Request, pw string) ([]byte, error) {
 	s.loginMu.Lock() // one at a time: parallel guesses would all pass the limit
 	defer s.loginMu.Unlock()
-	ip := s.clientIP(r)
-	if s.limited(ip) {
+	if s.limited(signedIn) {
 		return nil, errf(http.StatusTooManyRequests, "too many attempts; wait a minute")
 	}
 	u, err := s.st.User()
@@ -351,7 +364,7 @@ func (s *Server) checkPassword(r *http.Request, pw string) ([]byte, error) {
 	}
 	dek, err := vault.Unwrap(pw, u.KDFSalt, u.WrappedDEK)
 	if err != nil {
-		s.fail(ip)
+		s.fail(signedIn)
 		return nil, errf(http.StatusForbidden, "incorrect current password")
 	}
 	return dek, nil
@@ -380,7 +393,11 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) error {
 	if err := s.st.SetPassword(wr.Salt, wr.WrappedDEK); err != nil {
 		return err
 	}
-	s.revokeOthers(sessionToken(r))
+	s.mu.Lock()
+	login := s.sessions[sessionToken(r)]
+	s.mu.Unlock()
+	s.revokeOthers("")
+	s.startSession(w, r, login != nil && login.ttl == keepTTL)
 	return ok(w)
 }
 

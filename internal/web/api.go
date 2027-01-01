@@ -53,14 +53,14 @@ func (s *Server) saveCredential(w http.ResponseWriter, r *http.Request) error {
 		return errf(400, "name required")
 	}
 	var affected []int64
-	if c.ID != 0 && (b.Secret != "" || (b.Kind != "" && b.Kind != c.Kind)) {
+	if c.ID != 0 && b.Secret != "" {
 		var err error
 		affected, err = s.st.ConnectionUsers(0, c.ID)
 		if err != nil {
 			return err
 		}
 	}
-	if b.Kind != "" {
+	if c.ID == 0 { // never on edit: a stored key sent as a password would reach the host in plain text
 		c.Kind = b.Kind
 	}
 	if b.Secret != "" {
