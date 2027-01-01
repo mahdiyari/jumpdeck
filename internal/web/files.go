@@ -1181,7 +1181,7 @@ func freeName(sc *sftp.Client, p string) string {
 func createPrivate(sc *sftp.Client, name string) (*sftp.File, error) {
 	f, err := sc.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
 	if err != nil {
-		return nil, err
+		return nil, cmp.Or(notTaken(sc, name), err)
 	}
 	if err := f.Chmod(0o600); err != nil {
 		f.Close()
@@ -1253,7 +1253,7 @@ func copyTree(ctx context.Context, src, dst *sftp.Client, from, to string, move 
 			out, err := createPrivate(dst, t)
 			if err != nil {
 				f.Close()
-				return cmp.Or(notTaken(dst, t), err)
+				return err
 			}
 			// 1 MiB reads: pkg/sftp spreads them over concurrent requests (see bigReads)
 			reader.ctxReader = ctxReader{ctx, bufio.NewReaderSize(f, 1<<20)}

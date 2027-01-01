@@ -60,7 +60,7 @@ func (s *Server) goBack(w http.ResponseWriter, r *http.Request) error {
 	if !s.backupMu.TryLock() {
 		return errf(http.StatusConflict, "a backup, restore or update is already in progress")
 	}
-	_, err := s.checkPassword(r, b.Password)
+	_, err := s.checkPassword(b.Password)
 	if err == nil {
 		if _, _, e := update.AskBack(s.cfg.DataDir, b.KeepData); e != nil {
 			err = errf(http.StatusConflict, "%v", e)

@@ -351,8 +351,8 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) error {
 	return ok(w)
 }
 
-// checkPassword confirms the password of a signed-in browser, under the login's limit on guesses.
-func (s *Server) checkPassword(r *http.Request, pw string) ([]byte, error) {
+// checkPassword confirms the password of a signed-in browser, with its own limit on guesses.
+func (s *Server) checkPassword(pw string) ([]byte, error) {
 	s.loginMu.Lock() // one at a time: parallel guesses would all pass the limit
 	defer s.loginMu.Unlock()
 	if s.limited(signedIn) {
@@ -383,7 +383,7 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) error {
 	if len(b.New) < minPassword {
 		return errf(400, "password must be at least %d characters", minPassword)
 	}
-	dek, err := s.checkPassword(r, b.Old)
+	dek, err := s.checkPassword(b.Old)
 	if err != nil {
 		return err
 	}
@@ -446,7 +446,7 @@ func (s *Server) totpEnable(w http.ResponseWriter, r *http.Request) error {
 	if err := readJSON(r, &b); err != nil {
 		return err
 	}
-	if _, err := s.checkPassword(r, b.Password); err != nil {
+	if _, err := s.checkPassword(b.Password); err != nil {
 		return err
 	}
 	s.mu.Lock()
@@ -476,7 +476,7 @@ func (s *Server) totpDisable(w http.ResponseWriter, r *http.Request) error {
 	if err := readJSON(r, &b); err != nil {
 		return err
 	}
-	if _, err := s.checkPassword(r, b.Password); err != nil {
+	if _, err := s.checkPassword(b.Password); err != nil {
 		return err
 	}
 	if err := s.st.SetTOTP(nil); err != nil {

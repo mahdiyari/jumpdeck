@@ -43,7 +43,7 @@ func (s *Server) backup(w http.ResponseWriter, r *http.Request) error {
 		return errf(409, "a backup or restore is already in progress")
 	}
 	defer s.backupMu.Unlock()
-	if _, err := s.checkPassword(r, b.Password); err != nil {
+	if _, err := s.checkPassword(b.Password); err != nil {
 		return err
 	}
 	dir, err := os.MkdirTemp(s.cfg.DataDir, ".backup-")
@@ -111,7 +111,7 @@ func (s *Server) restore(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if _, err := s.checkPassword(r, string(current)); err != nil {
+	if _, err := s.checkPassword(string(current)); err != nil {
 		return err
 	}
 	password, err := read("backupPassword", 16<<10)
