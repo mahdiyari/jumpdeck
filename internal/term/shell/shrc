@@ -18,35 +18,25 @@ else
 fi
 unset JUMPDECK_TMUX
 __jd_host=$(uname -n)
+# U+0080 to U+009F, bytes C2 80 to C2 9F: control characters too, which xterm.js obeys.
+__jd_c1=$(printf '\302[\200-\237]')
 
-# Percent-encodes what a file URL cannot carry as is: % # ?, backslash (the browser reads it as /), controls and
-# spaces (dropped or trimmed). The browser encodes the rest.
-__jd_url() {
-	__jd_r=$1 __jd_u=
-	while :; do
-		case $__jd_r in
-		*[%#?\\[:cntrl:]\ ]*)
-			__jd_h=${__jd_r%%[%#?\\[:cntrl:]\ ]*}
-			__jd_r=${__jd_r#"$__jd_h"}
-			__jd_c=${__jd_r%"${__jd_r#?}"}
-			__jd_u=$__jd_u$__jd_h$(printf '%%%02X' "'$__jd_c")
-			__jd_r=${__jd_r#?}
-			;;
-		*)
-			__jd_u=$__jd_u$__jd_r
-			return
-			;;
-		esac
-	done
-}
+# Drops control characters from $1, then runs the sed script $2. tr with numbers: OpenWrt's doesn't know [:cntrl:].
+__jd_sed() { printf %s "$1" | tr -d '\001-\037\177' | LC_ALL=C sed "s/$__jd_c1/?/g;$2"; }
 
 # Runs while the prompt is expanded, just before it is printed.
 __jd_prompt() {
-	__jd_url "$PWD"
-	__jd_osc "7;file://$__jd_host$__jd_u"
-	__jd_t=$PWD
+	__jd_u=$PWD __jd_t=$PWD
 	case $__jd_t in "$HOME" | "$HOME"/*) __jd_t="~${__jd_t#"$HOME"}" ;; esac
-	case $__jd_t in *[[:cntrl:]]*) __jd_t=$(printf %s "$__jd_t" | tr -d '[:cntrl:]') ;; esac
+	case $PWD in
+	*[!a-zA-Z0-9/._-]*)
+		# Percent-encodes what a file URL cannot carry as is: % # ?, backslash (the browser reads it as /) and spaces
+		# (trimmed). The browser encodes the rest.
+		__jd_u=$(__jd_sed "$__jd_u" 's/%/%25/g;s/#/%23/g;s/?/%3F/g;s/\\/%5C/g;s/ /%20/g')
+		__jd_t=$(__jd_sed "$__jd_t")
+		;;
+	esac
+	__jd_osc "7;file://$__jd_host$__jd_u"
 	printf '\033]2;%s\007' "${USER:-${LOGNAME-}}@${__jd_host%%.*}: $__jd_t"
 	__jd_osc '133;A'
 }

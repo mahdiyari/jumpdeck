@@ -34,6 +34,13 @@ __jd_url() {
 	done
 }
 
+# Without control characters. Byte by byte: in the C locale [:cntrl:] misses U+0080 to U+009F, which xterm.js obeys.
+# Those become "?", as removing them could join the bytes around into another one.
+__jd_title() {
+	local LC_ALL=C t=${1//[[:cntrl:]]}
+	printf '\e]2;%s\a' "${t//$'\xc2'[$'\x80'-$'\x9f']/?}"
+}
+
 # First in PROMPT_COMMAND: sees the command's exit status.
 __jd_precmd() {
 	local ec=$?
@@ -46,8 +53,7 @@ __jd_precmd() {
 __jd_postcmd() {
 	__jd_url "$PWD"
 	__jd_osc "7;file://$HOSTNAME$__jd_u"
-	local t="$USER@${HOSTNAME%%.*}: ${PWD/#"$HOME"/\~}"
-	printf '\e]2;%s\a' "${t//[[:cntrl:]]}"
+	__jd_title "$USER@${HOSTNAME%%.*}: ${PWD/#"$HOME"/\~}"
 	__jd_osc '133;A'
 	[[ $PS1 == *"$__jd_b"* ]] || PS1+=$__jd_b
 	__jd_armed=1
@@ -59,7 +65,7 @@ __jd_preexec() {
 	[ "$1" = __jd_precmd ] && return # empty command line: this is PROMPT_COMMAND starting
 	__jd_ran=1
 	__jd_osc '133;C'
-	printf '\e]2;%s\a' "${1//[[:cntrl:]]}"
+	__jd_title "$1"
 }
 
 __jd_b=$(__jd_osc '133;B')
