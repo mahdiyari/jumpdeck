@@ -202,6 +202,7 @@ func (m *Manager) Create(ctx context.Context, hostID int64, title, persist strin
 	default:
 		s.Note = r.note
 	}
+	s.Note = s.Note[:min(len(s.Note), 1000)] // may hold the host's output, and every open page gets it
 	if s.Note != "" {
 		progress.Step(ctx, "%s", s.Note)
 	}

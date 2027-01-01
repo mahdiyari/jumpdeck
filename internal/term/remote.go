@@ -120,7 +120,7 @@ func (m *Manager) prepare(ctx context.Context, client *ssh.Client, hostID int64,
 		return remote{}, fmt.Errorf("probe: %w", err)
 	}
 	_, body, found := strings.Cut(string(out), probeMark+"\n")
-	f := strings.Split(body, "\n")
+	f := strings.Split(body[:min(len(body), 1<<20)], "\n") // split, 16 MiB of short lines would fill the memory
 	if !found || len(f) < 8 || !strings.HasPrefix(f[2], "/") {
 		return remote{}, errors.New("probe: unexpected output")
 	}
@@ -231,7 +231,7 @@ func runCmd(ctx context.Context, timeout time.Duration, client *ssh.Client, cmd 
 		ss.Stdin, ss.Stdout, ss.Stderr = stdin, &out, &stderr
 		err = ss.Run(cmd)
 		if err != nil && len(stderr) != 0 {
-			err = fmt.Errorf("%s: %w", strings.TrimSpace(string(stderr)), err)
+			err = fmt.Errorf("%s: %w", strings.TrimSpace(string(stderr[:min(len(stderr), 1000)])), err)
 		}
 		return out, err
 	})

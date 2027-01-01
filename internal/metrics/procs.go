@@ -66,12 +66,18 @@ type procStat struct {
 	kernel   bool
 }
 
+// Everything is split in small parts: a hostile host's 16 MiB, split at once, would fill the memory.
 func parseProcs(out string) ([]Process, error) {
-	sec := strings.Split(out, "@@\n")
+	for line := range strings.SplitSeq(out, "\n") {
+		if len(line) > 64<<10 {
+			return nil, ErrUnsupported
+		}
+	}
+	sec := strings.SplitN(out, "@@\n", 7)
 	if len(sec) < 7 {
 		return nil, ErrUnsupported
 	}
-	head := strings.Split(sec[0], "\n") // CLK_TCK, uptime and idle time, $$, then this shell's statm and status
+	head := strings.Split(sec[0][:min(len(sec[0]), 64<<10)], "\n") // CLK_TCK, uptime and idle time, $$, then this shell's statm and status
 	if len(head) < 5 {
 		return nil, ErrUnsupported
 	}
@@ -89,7 +95,7 @@ func parseProcs(out string) ([]Process, error) {
 	}
 	page := pageSize(kb, pages)
 	var up2 float64
-	if f := strings.Fields(sec[2]); len(f) > 0 {
+	if f := strings.Fields(sec[2][:min(len(sec[2]), 100)]); len(f) > 0 {
 		up2, _ = strconv.ParseFloat(f[0], 64)
 	}
 	if page == 0 || hz == 0 || up2 <= up1 {
@@ -98,7 +104,7 @@ func parseProcs(out string) ([]Process, error) {
 	before, after := parseProcStats(sec[1]), parseProcStats(sec[3])
 
 	owner := map[int]string{} // pid -> uid
-	for _, line := range strings.Split(sec[4], "\n") {
+	for line := range strings.SplitSeq(sec[4], "\n") {
 		f := strings.Fields(line)
 		if len(f) >= 9 && strings.HasPrefix(f[0], "d") {
 			if pid, err := strconv.Atoi(f[len(f)-1]); err == nil {
@@ -107,8 +113,8 @@ func parseProcs(out string) ([]Process, error) {
 		}
 	}
 	users := map[string]string{} // uid -> name
-	for _, line := range strings.Split(sec[5], "\n") {
-		if f := strings.Split(line, ":"); len(f) >= 3 {
+	for line := range strings.SplitSeq(sec[5], "\n") {
+		if f := strings.SplitN(line, ":", 4); len(f) >= 3 {
 			users[f[2]] = f[0]
 		}
 	}
@@ -151,7 +157,7 @@ func pageSize(kb, pages uint64) uint64 {
 // the fields after it start at the last ')'.
 func parseProcStats(s string) map[int]procStat {
 	m := map[int]procStat{}
-	for _, line := range strings.Split(s, "\n") {
+	for line := range strings.SplitSeq(s, "\n") {
 		open, end := strings.IndexByte(line, '('), strings.LastIndexByte(line, ')')
 		if open < 1 || end < open || end+2 > len(line) {
 			continue

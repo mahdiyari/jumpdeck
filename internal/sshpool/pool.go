@@ -351,7 +351,7 @@ func startSudo(ctx context.Context, client *ssh.Client, password string) (*sftp.
 		}
 	}()
 	var mu sync.Mutex
-	var msg strings.Builder
+	var msg Output
 	errDone := make(chan struct{})
 	wantsPassword := func(l string) bool {
 		return strings.Contains(l, "password is required") || strings.Contains(l, "try again") || strings.Contains(l, "incorrect password") ||
@@ -363,7 +363,7 @@ func startSudo(ctx context.Context, client *ssh.Client, password string) (*sftp.
 		for sn.Scan() {
 			l := sn.Text()
 			mu.Lock()
-			msg.WriteString(l + "\n")
+			msg.Write([]byte(l + "\n"))
 			mu.Unlock()
 			if wantsPassword(l) {
 				select {
@@ -386,7 +386,7 @@ func startSudo(ctx context.Context, client *ssh.Client, password string) (*sftp.
 		case <-time.After(time.Second):
 		}
 		mu.Lock()
-		m := strings.TrimSpace(msg.String())
+		m := strings.TrimSpace(string(msg))
 		mu.Unlock()
 		if errors.Is(err, ErrSudoPassword) || wantsPassword(m) {
 			return nil, ErrSudoPassword
