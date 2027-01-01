@@ -45,10 +45,10 @@ end
 if test (functions --details fish_title) = "$__fish_data_dir/functions/fish_title.fish"
     function fish_title
         if set -q argv[1]
-            echo -- $argv[1]
+            string replace -ra -- '[\x00-\x1f\x7f-\x9f]' '' $argv[1]
             return
         end
         set -l fish_prompt_pwd_dir_length 0
-        echo -- "$USER@"(prompt_hostname)": "(prompt_pwd)
+        string replace -ra -- '[\x00-\x1f\x7f-\x9f]' '' "$USER@"(prompt_hostname)": "(prompt_pwd)
     end
 end

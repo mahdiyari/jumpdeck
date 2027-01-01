@@ -46,7 +46,8 @@ __jd_precmd() {
 __jd_postcmd() {
 	__jd_url "$PWD"
 	__jd_osc "7;file://$HOSTNAME$__jd_u"
-	printf '\e]2;%s\a' "$USER@${HOSTNAME%%.*}: ${PWD/#"$HOME"/\~}"
+	local t="$USER@${HOSTNAME%%.*}: ${PWD/#"$HOME"/\~}"
+	printf '\e]2;%s\a' "${t//[[:cntrl:]]}"
 	__jd_osc '133;A'
 	[[ $PS1 == *"$__jd_b"* ]] || PS1+=$__jd_b
 	__jd_armed=1
@@ -58,7 +59,7 @@ __jd_preexec() {
 	[ "$1" = __jd_precmd ] && return # empty command line: this is PROMPT_COMMAND starting
 	__jd_ran=1
 	__jd_osc '133;C'
-	printf '\e]2;%s\a' "$1"
+	printf '\e]2;%s\a' "${1//[[:cntrl:]]}"
 }
 
 __jd_b=$(__jd_osc '133;B')

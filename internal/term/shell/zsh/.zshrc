@@ -1,4 +1,5 @@
 ZDOTDIR=$__jd_user
+[[ ${HISTFILE-} == $__jd_zdotdir/* ]] && HISTFILE=$ZDOTDIR/.zsh_history # macOS's /etc/zshrc puts it in ZDOTDIR
 [[ -r $ZDOTDIR/.zshrc ]] && . $ZDOTDIR/.zshrc
 __jd_user=$ZDOTDIR
 ZDOTDIR=$__jd_zdotdir

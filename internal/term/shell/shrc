@@ -46,6 +46,7 @@ __jd_prompt() {
 	__jd_osc "7;file://$__jd_host$__jd_u"
 	__jd_t=$PWD
 	case $__jd_t in "$HOME" | "$HOME"/*) __jd_t="~${__jd_t#"$HOME"}" ;; esac
+	case $__jd_t in *[[:cntrl:]]*) __jd_t=$(printf %s "$__jd_t" | tr -d '[:cntrl:]') ;; esac
 	printf '\033]2;%s\007' "${USER:-${LOGNAME-}}@${__jd_host%%.*}: $__jd_t"
 	__jd_osc '133;A'
 }
