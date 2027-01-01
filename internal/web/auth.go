@@ -33,7 +33,9 @@ const (
 	failWindow   = time.Minute
 	maxFailsIP   = 5
 	maxFailsAll  = 30
-	minPassword  = 8
+	codeWindow   = time.Hour
+	maxFailsCode = 10
+	minPassword  = 12
 	totpStep     = 30
 	globalFailIP = "*"
 	signedIn     = "signed in" // counts checkPassword's failures; strangers can't use them up
@@ -98,6 +100,7 @@ func (s *Server) requireAuth(w http.ResponseWriter, r *http.Request) context.Con
 func (s *Server) startSession(w http.ResponseWriter, r *http.Request, keep bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.known[failKey(s.clientIP(r))] = true
 	token := sessionToken(r)
 	login := s.sessions[token]
 	if login == nil || login.ctx.Err() != nil {
@@ -204,32 +207,53 @@ func failKey(ip string) string {
 	return ip
 }
 
+// recent counts the failures of key within window. The caller holds s.mu.
+func (s *Server) recent(key string, window time.Duration) int {
+	f, cut := s.fails[key], time.Now().Add(-window)
+	for len(f) > 0 && f[0].Before(cut) {
+		f = f[1:]
+	}
+	if len(f) == 0 {
+		delete(s.fails, key)
+	} else {
+		s.fails[key] = f
+	}
+	return len(f)
+}
+
+// limited also has a limit for all strangers together. Addresses that logged in before don't share it, so strangers
+// can't use it to lock the owner out.
 func (s *Server) limited(ip string) bool {
 	ip = failKey(ip)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	cut := time.Now().Add(-failWindow)
-	for _, k := range []string{ip, globalFailIP} {
-		f := s.fails[k]
-		for len(f) > 0 && f[0].Before(cut) {
-			f = f[1:]
-		}
-		if len(f) == 0 {
-			delete(s.fails, k)
-		} else {
-			s.fails[k] = f
-		}
-	}
-	return len(s.fails[ip]) >= maxFailsIP || ip != signedIn && len(s.fails[globalFailIP]) >= maxFailsAll
+	return s.recent(ip, failWindow) >= maxFailsIP || !s.known[ip] && s.recent(globalFailIP, failWindow) >= maxFailsAll
 }
 
 func (s *Server) fail(ip string) {
 	ip = failKey(ip)
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	now := time.Now()
 	s.fails[ip] = append(s.fails[ip], now)
-	s.fails[globalFailIP] = append(s.fails[globalFailIP], now)
-	s.mu.Unlock()
+	if !s.known[ip] {
+		s.fails[globalFailIP] = append(s.fails[globalFailIP], now)
+	}
+}
+
+// wrongCode counts wrong two-factor codes, and whether that is too many. Who sends one has the password and only a
+// million codes to try, so all strangers share one slow limit.
+func (s *Server) wrongCode(ip string, add bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := "code"
+	if ip = failKey(ip); s.known[ip] {
+		key += " " + ip
+	}
+	if add {
+		s.fails[key] = append(s.fails[key], time.Now())
+	}
+	return s.recent(key, codeWindow) >= maxFailsCode
 }
 
 // Unlock puts the DEK in memory, starts autostart tunnels on first unlock and
@@ -283,7 +307,7 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) error {
 	}
 	ip := s.clientIP(r)
 	if s.limited(ip) {
-		return errf(http.StatusTooManyRequests, "too many attempts")
+		return errf(http.StatusTooManyRequests, "Too many attempts. Wait a minute and try again.")
 	}
 	if subtle.ConstantTimeCompare([]byte(strings.ToUpper(strings.TrimSpace(b.Code))), []byte(s.setupCode)) != 1 {
 		s.fail(ip)
@@ -307,7 +331,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
 	defer s.loginMu.Unlock()
 	ip := s.clientIP(r)
 	if s.limited(ip) {
-		return errf(http.StatusTooManyRequests, "too many attempts")
+		return errf(http.StatusTooManyRequests, "Too many attempts. Wait a minute and try again.")
 	}
 	u, err := s.st.User()
 	if errors.Is(err, store.ErrNotFound) {
@@ -326,9 +350,13 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return err
 		}
+		if b.TOTP != "" && s.wrongCode(ip, false) {
+			return errf(http.StatusTooManyRequests, "Too many wrong two-factor codes. Try again in an hour.")
+		}
 		if b.TOTP == "" || !s.totpOK(secret, b.TOTP) {
 			if b.TOTP != "" {
 				s.fail(ip)
+				s.wrongCode(ip, true)
 				slog.Warn("login failed: right password, wrong two-factor code", "ip", ip)
 			}
 			writeJSON(w, 401, map[string]any{"error": "totp required", "totp": true})

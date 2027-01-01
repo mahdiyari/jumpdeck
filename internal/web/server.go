@@ -53,6 +53,7 @@ type Server struct {
 	sessions    map[string]*authSession
 	loginMu     sync.Mutex // don't issue sessions with old credentials after revocation
 	fails       map[string][]time.Time
+	known       map[string]bool // failKeys that logged in since the start
 	totpPending []byte
 	totpLast    int64
 	ids         map[int64]*idNames // per host, see names
@@ -68,7 +69,7 @@ type Server struct {
 func New(cfg Config, st *store.Store, v *vault.Vault, pool *sshpool.Pool, terms *term.Manager,
 	tunnels *tunnel.Supervisor, met *metrics.Poller) *Server {
 	s := &Server{cfg: cfg, st: st, v: v, pool: pool, terms: terms, tunnels: tunnels, metrics: met, updates: update.New(cfg.DataDir),
-		sessions: map[string]*authSession{}, fails: map[string][]time.Time{}, ids: map[int64]*idNames{}, starting: map[int64]*sessionStarts{}}
+		sessions: map[string]*authSession{}, fails: map[string][]time.Time{}, known: map[string]bool{signedIn: true}, ids: map[int64]*idNames{}, starting: map[int64]*sessionStarts{}}
 	if _, err := st.User(); err != nil {
 		s.setupCode = rand.Text()[:12]
 		slog.Info("first run: open Jumpdeck in a browser and enter this setup code", "code", s.setupCode)
@@ -89,16 +90,8 @@ func (s *Server) Handler() http.Handler {
 	}
 
 	open("GET /api/auth/state", s.authState)
-	// Strangers can send these: no waiting for, or keeping, what no login needs.
-	public := func(p string, fn handlerFunc) {
-		open(p, func(w http.ResponseWriter, r *http.Request) error {
-			http.NewResponseController(w).SetReadDeadline(time.Now().Add(10 * time.Second))
-			r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
-			return fn(w, r)
-		})
-	}
-	public("POST /api/auth/setup", s.setup)
-	public("POST /api/auth/login", s.login)
+	open("POST /api/auth/setup", s.setup)
+	open("POST /api/auth/login", s.login)
 	open("POST /api/auth/logout", s.logout)
 	authed("POST /api/auth/password", s.changePassword)
 	authed("GET /api/auth/logins", s.listLogins)
@@ -188,7 +181,23 @@ func (s *Server) Handler() http.Handler {
 
 	open("/api/", func(http.ResponseWriter, *http.Request) error { return errf(404, "no such endpoint") })
 	mux.Handle("/", spa(s.cfg.SPA))
-	return securityHeaders(sameOrigin(gzipped(mux)))
+	return securityHeaders(s.strangers(sameOrigin(gzipped(mux))))
+}
+
+// strangers limits what someone without a login can send, on every path: no waiting for, or keeping, what no login needs.
+func (s *Server) strangers(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body != http.NoBody {
+			s.mu.Lock()
+			login := s.sessions[sessionToken(r)]
+			s.mu.Unlock()
+			if login == nil {
+				http.NewResponseController(w).SetReadDeadline(time.Now().Add(10 * time.Second))
+				r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // --- plumbing ---

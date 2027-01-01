@@ -7,7 +7,7 @@ Security fixes. Most of them matter when one of your servers is hacked or has ot
 - Copying or moving a folder from a hacked server could write files outside that folder on the other server. Now such a copy stops with an error.
 - Files copied or moved between servers no longer keep setuid, setgid and sticky, because they get a new owner. If a program needs them, set them again with `chmod`. Folders keep theirs.
 - Another user of a server could read a private file while you saved it, and could make Jumpdeck change or delete files elsewhere when you copied into or deleted that user's folder as root. Saving is now private in nearly all folders, and deleting and copying are much safer. "Your part" in `SECURITY.md` says what still needs care.
-- Deleting very many files at once could drop the connection and still say it worked.
+- Deleting very many files at once could drop the connection and still say it worked. Deleting as root now needs a free SSH session: if it says it can't open one, raise `MaxSessions` in that server's sshd.
 - Output from a hacked server could put text at your prompt, and with tmux a folder's name could run commands when you opened a terminal there. Both are fixed.
 - One server sending endless or impossible stats could use up Jumpdeck's memory or hide the stats of all servers. Now only that server shows an error. Servers with tens of thousands of processes may no longer show the process list, or only without the full commands.
 - A hacked server could also break the page for all servers, or use a remote tunnel to block new terminals until a restart.
@@ -16,7 +16,9 @@ Security fixes. Most of them matter when one of your servers is hacked or has ot
 - Strangers can no longer use up the memory with a few unfinished logins, or keep you from confirming your password while you're signed in. Limits on connections still belong in a proxy.
 - Changing your password signs out every other browser as before, and now also signs this one in anew, so a stolen login stops working. Your terminals reconnect after about a second.
 - A saved private key can't be turned into a password anymore.
-- The log says when someone had the right password but a wrong two-factor code. If that wasn't you, change your password.
+- Strangers can no longer lock you out of the login page from an address you have logged in from since Jumpdeck started.
+- After ten wrong two-factor codes in an hour, no more are accepted until the hour is over. The log says when someone had the right password but a wrong code. If that wasn't you, change your password.
+- New passwords need at least 12 characters. Your current one keeps working.
 - Settings → Updates says when it could not check for updates. Before, it said there were none.
 - zsh on a Mac saves its history in your usual file again.
 - On Alpine, a folder whose name isn't valid UTF-8 no longer freezes the prompt.

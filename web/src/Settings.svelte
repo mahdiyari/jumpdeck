@@ -560,7 +560,7 @@
           <input hidden name="username" autocomplete="username" value="Jumpdeck" />
           <label>Current password <input type="password" name="password" bind:value={pw.old} required autocomplete="current-password" /></label>
           <div class="two">
-            <label>New password <input type="password" name="new-password" bind:value={pw.new} required minlength="8" autocomplete="new-password" /></label>
+            <label>New password <input type="password" name="new-password" bind:value={pw.new} required minlength="12" autocomplete="new-password" /></label>
             <label>Confirm new password <input type="password" name="confirm-password" bind:value={pw.confirm} required autocomplete="new-password" /></label>
           </div>
           <div class="actions"><button class="primary">Change password</button></div>

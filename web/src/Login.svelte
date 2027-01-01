@@ -30,7 +30,7 @@
       else await api('POST', '/api/auth/login', needTotp && code ? { password, keep, totp: code } : { password, keep })
       ui.view = 'main'
     } catch (e) {
-      err = e instanceof ApiError && e.status === 429 ? 'Too many attempts. Wait a minute and try again.' : (e as Error).message
+      err = (e as Error).message
       if (e instanceof ApiError && e.data.totp) {
         needTotp = true
         await tick()
@@ -64,7 +64,7 @@
     <label>
       Password
       <!-- svelte-ignore a11y_autofocus -->
-      <input type="password" name="password" bind:value={password} required minlength={setup ? 8 : undefined}
+      <input type="password" name="password" bind:value={password} required minlength={setup ? 12 : undefined}
         autocomplete={setup ? 'new-password' : 'current-password'} enterkeyhint={setup || needTotp ? 'next' : 'go'} autofocus={!setup && !viewport.handheld} />
     </label>
     {#if setup}
