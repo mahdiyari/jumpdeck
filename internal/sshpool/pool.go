@@ -3,6 +3,7 @@ package sshpool
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/base64"
@@ -80,6 +81,15 @@ func Await[T any](ctx context.Context, fn func() (T, error)) (T, error) {
 		var none T
 		return none, context.Cause(ctx)
 	}
+}
+
+// Output keeps the first 16 MiB a command prints, so a broken or hostile host can't fill the memory.
+// Not a bytes.Buffer: its ReadFrom would get around the limit.
+type Output []byte
+
+func (o *Output) Write(p []byte) (int, error) {
+	*o = append(*o, p[:min(len(p), 16<<20-len(*o))]...)
+	return len(p), nil
 }
 
 type Pool struct {
@@ -325,12 +335,12 @@ func startSudo(ctx context.Context, client *ssh.Client, password string) (*sftp.
 	}
 	// The verdict: sftpReady on stdout, or sudo complaining on stderr (a wrong password makes sudo wait for another try).
 	verdict := make(chan error, 2)
-	out := bufio.NewReader(stdout)
+	out := bufio.NewReaderSize(stdout, 64<<10) // the longest line before the verdict
 	go func() {
 		// Lines before it come from the login shell's startup files.
 		for {
-			line, err := out.ReadString('\n')
-			if strings.HasSuffix(line, sftpReady+"\n") {
+			line, err := out.ReadSlice('\n')
+			if bytes.HasSuffix(line, []byte(sftpReady+"\n")) {
 				verdict <- nil
 				return
 			}

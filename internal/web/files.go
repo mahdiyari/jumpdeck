@@ -969,9 +969,11 @@ func (s *Server) run(ctx context.Context, hostID int64, root bool, cmd string) e
 		cmd = prefix + cmd
 		ss.Stdin = strings.NewReader(stdin)
 	}
-	out, err := ss.CombinedOutput(cmd)
+	var out, stderr sshpool.Output
+	ss.Stdout, ss.Stderr = &out, &stderr
+	err = ss.Run(cmd)
 	if _, failed := errors.AsType[*ssh.ExitError](err); failed {
-		return errf(500, "%s", cmp.Or(strings.TrimSpace(string(out)), err.Error()))
+		return errf(500, "%s", cmp.Or(strings.TrimSpace(string(out)+string(stderr)), err.Error()))
 	}
 	return err
 }

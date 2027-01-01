@@ -227,11 +227,11 @@ func runCmd(ctx context.Context, timeout time.Duration, client *ssh.Client, cmd 
 		}
 		defer ss.Close()
 		defer context.AfterFunc(ctx, func() { ss.Close() })()
-		var stderr bytes.Buffer
-		ss.Stdin, ss.Stderr = stdin, &stderr
-		out, err := ss.Output(cmd)
-		if err != nil && stderr.Len() != 0 {
-			err = fmt.Errorf("%s: %w", strings.TrimSpace(stderr.String()), err)
+		var out, stderr sshpool.Output
+		ss.Stdin, ss.Stdout, ss.Stderr = stdin, &out, &stderr
+		err = ss.Run(cmd)
+		if err != nil && len(stderr) != 0 {
+			err = fmt.Errorf("%s: %w", strings.TrimSpace(string(stderr)), err)
 		}
 		return out, err
 	})

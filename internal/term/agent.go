@@ -189,7 +189,7 @@ func (m *Manager) openAgent(ctx context.Context, client *ssh.Client, s *Session,
 	if err != nil {
 		return nil, unreachable(err)
 	}
-	var stderr bytes.Buffer
+	var stderr sshpool.Output
 	ss.Stderr = &stderr
 	stdin, err := ss.StdinPipe()
 	var stdout io.Reader
@@ -218,8 +218,8 @@ func (m *Manager) openAgent(ctx context.Context, client *ssh.Client, s *Session,
 	progress.Step(ctx, "Restoring terminal output")
 	a := &agentStream{ss: ss, in: in, br: br, restored: restored{offset: -1}}
 	// Frames start after the mark: the login shell's startup files may print before it.
-	for line := ""; err == nil && !strings.HasSuffix(line, agentMark+"\n"); {
-		line, err = br.ReadString('\n')
+	for line := []byte(nil); err == nil && !bytes.HasSuffix(line, []byte(agentMark+"\n")); {
+		line, err = br.ReadSlice('\n') // not ReadString: a hostile host may never end the line
 	}
 	for err == nil {
 		var typ byte
@@ -268,7 +268,7 @@ func (m *Manager) openAgent(ctx context.Context, client *ssh.Client, s *Session,
 			m.forget(s)
 			return nil, &closeErr{closeNotFound, "The agent session no longer exists"}
 		}
-		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+		if msg := strings.TrimSpace(string(stderr)); msg != "" {
 			err = errors.New(msg)
 		} else if werr != nil && errors.Is(err, io.EOF) {
 			err = werr

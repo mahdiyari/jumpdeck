@@ -141,7 +141,7 @@ func pageSize(kb, pages uint64) uint64 {
 	}
 	n := kb * 1024 / pages
 	p := uint64(1)
-	for p*3/2 < n {
+	for p < 1<<20 && p*3/2 < n {
 		p <<= 1
 	}
 	return p

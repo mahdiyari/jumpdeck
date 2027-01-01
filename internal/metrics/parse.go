@@ -86,6 +86,12 @@ func parse(out string) (raw, error) {
 		nics = sysNames(sec[10])
 	}
 	parseNetDev(sec[3], nics, &r)
+	// JSON has no NaN or infinity and SQLite no uint64: one such number would break the answer for every host.
+	for _, v := range []float64{r.up, r.info.Load[0], r.info.Load[1], r.info.Load[2], float64(r.memTotal)} {
+		if !(v >= 0 && v < 1<<60) {
+			return r, errors.New("the host reports impossible numbers")
+		}
+	}
 	return r, nil
 }
 

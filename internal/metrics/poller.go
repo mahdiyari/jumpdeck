@@ -289,6 +289,8 @@ func (p *Poller) poll(ctx context.Context, id int64) {
 		err = nil // a non-zero exit is expected when /proc is missing
 		if !bytes.Contains(out, []byte("@@\n")) {
 			err = notRun(re, out)
+		} else if len(out) > 1<<20 { // what parse keeps, every open page gets with each refresh
+			err = errors.New("the host's answer is too long")
 		}
 	}
 	now := time.Now()
@@ -319,7 +321,7 @@ func (p *Poller) poll(ctx context.Context, id int64) {
 	s.status, s.err, s.reach, s.disks, s.info = "ok", "", "up", r.disks, &r.info
 	// The host's uptime times the counters: unlike Jumpdeck's monotonic clock it keeps counting while either machine
 	// sleeps, and SSH latency doesn't skew it.
-	if dt := r.up - s.prev.up; s.prev.up > 0 && dt > 0 && dt <= maxGap.Seconds() && r.cpuTotal >= s.prev.cpuTotal {
+	if dt := r.up - s.prev.up; s.prev.up > 0 && dt >= 1 && dt <= maxGap.Seconds() && r.cpuTotal >= s.prev.cpuTotal {
 		smp := Sample{T: now.UnixMilli(), MemTotal: r.memTotal, MemUsed: r.memTotal - min(r.memAvail, r.memTotal),
 			Load1: r.info.Load[0]}
 		if d := float64(r.cpuTotal - s.prev.cpuTotal); d > 0 {
@@ -379,7 +381,7 @@ func (p *Poller) run(ctx context.Context, id int64, cmd string) ([]byte, error) 
 	}
 	defer ss.Close()
 	defer context.AfterFunc(ctx, func() { ss.Close() })()
-	var out, stderr bytes.Buffer
+	var out, stderr sshpool.Output
 	ss.Stdout, ss.Stderr = &out, &stderr
 	// The commands are POSIX sh; the login shell may not be (fish has no $$). exec keeps the shell's PID.
 	err = ss.Run("exec sh -c " + term.ShellQuote(cmd))
@@ -387,9 +389,9 @@ func (p *Poller) run(ctx context.Context, id int64, cmd string) ([]byte, error) 
 		return nil, ctx.Err()
 	}
 	if _, ok := errors.AsType[*ssh.ExitError](err); ok {
-		err = &RemoteError{strings.TrimSpace(stderr.String())}
+		err = &RemoteError{strings.TrimSpace(string(stderr[:min(len(stderr), 1000)]))}
 	}
-	return out.Bytes(), err
+	return out, err
 }
 
 // Reach is up | down | unknown.
