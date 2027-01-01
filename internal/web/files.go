@@ -1176,12 +1176,16 @@ func freeName(sc *sftp.Client, p string) string {
 	}
 }
 
-func createPrivate(sc *sftp.Client, name string) error {
+func createPrivate(sc *sftp.Client, name string) (*sftp.File, error) {
 	f, err := sc.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return cmp.Or(f.Chmod(0o600), f.Close())
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
 // copyTree copies between SFTP clients. A move removes only copied entries, after the whole copy succeeds.
@@ -1203,6 +1207,10 @@ func copyTree(ctx context.Context, src, dst *sftp.Client, from, to string, move 
 	for w.Step() {
 		if err := cmp.Or(w.Err(), ctx.Err()); err != nil {
 			return err
+		}
+		// A hostile source can name an entry "x/..": past a copied symlink, that would lead out of the destination.
+		if w.Path() != from && !strings.HasPrefix(w.Path(), from+"/") {
+			return errf(400, "%s is outside the copied folder", w.Path())
 		}
 		fi := w.Stat()
 		rel := strings.TrimPrefix(w.Path(), from)
@@ -1235,23 +1243,24 @@ func copyTree(ctx context.Context, src, dst *sftp.Client, from, to string, move 
 				return err
 			}
 		case fi.Mode().IsRegular():
-			if rel == "" {
-				// writeFile keeps an existing file's mode, so the content is never readable by others.
-				if err := createPrivate(dst, t); err != nil {
-					return err
-				}
-			}
 			f, err := src.Open(w.Path())
 			if err != nil {
 				return err
 			}
+			// Exclusive: a hostile source can list a name twice, first as a symlink.
+			out, err := createPrivate(dst, t)
+			if err != nil {
+				f.Close()
+				return cmp.Or(notTaken(dst, t), err)
+			}
 			// 1 MiB reads: pkg/sftp spreads them over concurrent requests (see bigReads)
 			reader.ctxReader = ctxReader{ctx, bufio.NewReaderSize(f, 1<<20)}
 			reader.name, reader.size, reader.sent = path.Base(from)+rel, fi.Size(), 0
-			err = writeFile(dst, t, &reader, "")
+			_, err = out.ReadFromWithConcurrency(&reader, 0)
+			err = cmp.Or(err, out.Close())
 			f.Close()
 			if err == nil {
-				err = dst.Chmod(t, mode)
+				err = dst.Chmod(t, mode&fs.ModePerm) // no setuid: the owner changes
 			}
 			if err == nil {
 				err = dst.Chtimes(t, fi.ModTime(), fi.ModTime())
