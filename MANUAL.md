@@ -166,6 +166,27 @@ This needs Jumpdeck 0.1.2 or later; 0.1.1 only has the command, and always uses 
 
 Updates are kept in `update/` in the data directory, and the installed binary or image starts them from there, so that directory must allow running programs. The systemd unit needs its `ExecPaths` line for this; add it if yours is older. Pulling a newer image works too: the newer of the two runs. Builds from source don't update themselves.
 
+## Banned from logging in
+
+Five wrong passwords or two-factor codes within a minute ban that address for an hour, and for 24 hours if it happens again within 30 days. Other addresses and browsers that are already signed in aren't affected, and logging in clears the count. Private addresses, such as those in your home network, only wait a minute.
+
+There is one limit for everyone: after ten wrong two-factor codes in an hour, which takes your password, only addresses you have logged in from since Jumpdeck started can still log in, until the hour is over. Restarting Jumpdeck lifts it. Change your password if those codes weren't yours.
+
+To lift all bans, run this on the machine Jumpdeck runs on. Jumpdeck keeps running. This needs Jumpdeck 0.1.5 or later.
+
+```sh
+# Docker Compose
+docker compose run --rm jumpdeck unban
+
+# docker run
+docker exec jumpdeck /jumpdeck unban
+
+# systemd
+sudo JUMPDECK_DATA=/var/lib/jumpdeck /usr/local/bin/jumpdeck unban
+```
+
+Behind a proxy, set `JUMPDECK_TRUSTED_PROXY` as [above](#with-a-proxy-you-already-have). Without it, all visitors count as one address, so a stranger can keep you from logging in.
+
 ## Lost authenticator
 
 If two-factor login is on and you can't get a code, turn it off on the machine Jumpdeck runs on. Jumpdeck keeps running, and you still need your password. This needs Jumpdeck 0.1.1 or later.

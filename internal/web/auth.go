@@ -31,13 +31,11 @@ const (
 	keepTTL      = 400 * 24 * time.Hour // the same with "Keep me signed in"; browsers keep no cookie longer
 	renewEvery   = time.Hour
 	failWindow   = time.Minute
-	maxFailsIP   = 5
-	maxFailsAll  = 30
+	maxFails     = 5 // of one address in failWindow
 	codeWindow   = time.Hour
 	maxFailsCode = 10
 	minPassword  = 12
 	totpStep     = 30
-	globalFailIP = "*"
 	signedIn     = "signed in" // counts checkPassword's failures; strangers can't use them up
 )
 
@@ -221,24 +219,37 @@ func (s *Server) recent(key string, window time.Duration) int {
 	return len(f)
 }
 
-// limited also has a limit for all strangers together. Addresses that logged in before don't share it, so strangers
-// can't use it to lock the owner out.
 func (s *Server) limited(ip string) bool {
-	ip = failKey(ip)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.recent(ip, failWindow) >= maxFailsIP || !s.known[ip] && s.recent(globalFailIP, failWindow) >= maxFailsAll
+	return s.recent(failKey(ip), failWindow) >= maxFails
 }
 
 func (s *Server) fail(ip string) {
 	ip = failKey(ip)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := time.Now()
-	s.fails[ip] = append(s.fails[ip], now)
-	if !s.known[ip] {
-		s.fails[globalFailIP] = append(s.fails[globalFailIP], now)
+	s.fails[ip] = append(s.fails[ip], time.Now())
+	time.AfterFunc(failWindow+time.Second, func() { // most addresses never come back
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.recent(ip, failWindow)
+	})
+}
+
+// failLogin bans an address that reaches the limit. Not a private one, which only has to wait a minute: it can stand
+// for every visitor, when a proxy isn't set in JUMPDECK_TRUSTED_PROXY.
+func (s *Server) failLogin(ip string) error {
+	s.fail(ip)
+	a, err := netip.ParseAddr(ip)
+	if err != nil || a.IsPrivate() || a.IsLoopback() || a.IsLinkLocalUnicast() || !s.limited(ip) {
+		return nil
 	}
+	s.mu.Lock()
+	delete(s.fails, failKey(ip)) // after "jumpdeck unban" it can log in at once
+	s.mu.Unlock()
+	slog.Warn("address banned after too many failed logins", "ip", ip)
+	return s.st.Ban(failKey(ip))
 }
 
 // wrongCode counts wrong two-factor codes, and whether that is too many. Who sends one has the password and only a
@@ -333,6 +344,15 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
 	if s.limited(ip) {
 		return errf(http.StatusTooManyRequests, "Too many attempts. Wait a minute and try again.")
 	}
+	if until, err := s.st.BannedUntil(failKey(ip)); err != nil {
+		return err
+	} else if left := time.Until(until); left > 0 {
+		wait := fmt.Sprintf("%d minutes", int(left.Minutes())+1)
+		if left > 2*time.Hour {
+			wait = fmt.Sprintf("%d hours", int(left.Hours())+1)
+		}
+		return errf(http.StatusTooManyRequests, "Too many failed logins from your address. Try again in %s.", wait)
+	}
 	u, err := s.st.User()
 	if errors.Is(err, store.ErrNotFound) {
 		return errf(400, "not set up")
@@ -341,8 +361,10 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
 	}
 	dek, err := vault.Unwrap(b.Password, u.KDFSalt, u.WrappedDEK)
 	if err != nil {
-		s.fail(ip)
 		slog.Warn("login failed", "ip", ip)
+		if err := s.failLogin(ip); err != nil {
+			return err
+		}
 		return errf(401, "bad password")
 	}
 	if u.TOTPSecretEnc != nil {
@@ -355,13 +377,18 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
 		}
 		if b.TOTP == "" || !s.totpOK(secret, b.TOTP) {
 			if b.TOTP != "" {
-				s.fail(ip)
-				s.wrongCode(ip, true)
 				slog.Warn("login failed: right password, wrong two-factor code", "ip", ip)
+				s.wrongCode(ip, true)
+				if err := s.failLogin(ip); err != nil {
+					return err
+				}
 			}
 			writeJSON(w, 401, map[string]any{"error": "totp required", "totp": true})
 			return nil
 		}
+	}
+	if err := s.st.Unban(failKey(ip)); err != nil {
+		return err
 	}
 	s.Unlock(dek)
 	s.startSession(w, r, b.Keep)

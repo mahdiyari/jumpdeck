@@ -126,6 +126,33 @@ func (s *Store) SetTOTP(enc []byte) error {
 	return affected(s.db.Exec("UPDATE user SET totp_secret_enc = ? WHERE id = 1", enc))
 }
 
+// BannedUntil is in the past, or zero, when key may log in.
+func (s *Store) BannedUntil(key string) (time.Time, error) {
+	var until int64
+	err := s.db.QueryRow("SELECT until FROM bans WHERE key = ?", key).Scan(&until)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, nil
+	}
+	return time.Unix(until, 0), err
+}
+
+// Ban bans key for an hour, or for a day if its last ban ended less than 30 days ago.
+func (s *Store) Ban(key string) error {
+	now := time.Now()
+	if _, err := s.db.Exec("DELETE FROM bans WHERE until < ?", now.AddDate(0, 0, -30).Unix()); err != nil {
+		return err
+	}
+	_, err := s.db.Exec("INSERT INTO bans (key, until) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET until = ?",
+		key, now.Add(time.Hour).Unix(), now.Add(24*time.Hour).Unix())
+	return err
+}
+
+// Unban forgets the bans of key, or all with "".
+func (s *Store) Unban(key string) error {
+	_, err := s.db.Exec("DELETE FROM bans WHERE ? IN ('', key)", key)
+	return err
+}
+
 // --- credentials ---
 
 type Credential struct {

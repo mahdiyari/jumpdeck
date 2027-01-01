@@ -137,8 +137,8 @@ func run() error {
 func command(name, dataDir string) error {
 	keepData := name == "rollback"
 	rollback := keepData || name == "rollback old-data"
-	if !rollback && name != "disable-two-factor" {
-		return fmt.Errorf("unknown command %q; there are disable-two-factor, rollback and rollback old-data", name)
+	if !rollback && name != "disable-two-factor" && name != "unban" {
+		return fmt.Errorf("unknown command %q; there are unban, disable-two-factor, rollback and rollback old-data", name)
 	}
 	if _, err := os.Stat(filepath.Join(dataDir, "jumpdeck.db")); err != nil {
 		return fmt.Errorf("no Jumpdeck data here, set JUMPDECK_DATA to its folder (%w)", err)
@@ -163,6 +163,13 @@ func command(name, dataDir string) error {
 		return err
 	}
 	defer st.Close()
+	if name == "unban" {
+		if err := st.Unban(""); err != nil {
+			return err
+		}
+		fmt.Println("All bans are lifted. You can log in now.")
+		return nil
+	}
 	if err := st.SetTOTP(nil); errors.Is(err, store.ErrNotFound) {
 		return errors.New("Jumpdeck has no password yet")
 	} else if err != nil {

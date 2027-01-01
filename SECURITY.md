@@ -6,7 +6,7 @@ Found a problem? [Report it privately](https://github.com/mahdiyari/jumpdeck/sec
 
 - **Encrypted at rest.** Passwords, private keys, the two-factor secret, snippets and saved history use XChaCha20-Poly1305. The key is locked with your login password (Argon2id) and otherwise kept only in memory, so a stolen database doesn't give up your secrets without the password. Everything else is not encrypted: names and addresses of hosts, usernames, groups and tags, names and public keys of credentials, trusted host keys, tunnels, stats, and your workspaces with the folders open in them.
 - **Never shown again.** Jumpdeck uses saved passwords and private keys, but never sends them back to the browser.
-- **Guarded login.** Limited password attempts, optional two-factor, and a list of signed-in browsers you can sign out. A new installation can only be claimed with the code from its log.
+- **Guarded login.** Addresses with too many failed logins are [banned](MANUAL.md#banned-from-logging-in), optional two-factor, and a list of signed-in browsers you can sign out. A new installation can only be claimed with the code from its log.
 - **Checked servers.** You confirm a server's key the first time. If it changes, Jumpdeck refuses to connect.
 - **Signed updates.** The Update button only installs releases signed with a key that isn't kept on GitHub. The first install and newer Docker images don't check that signature: there you trust GitHub.
 - **No telemetry.** Jumpdeck contacts your servers, and GitHub once a day for updates, which you can turn off.
