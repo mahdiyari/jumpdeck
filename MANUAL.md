@@ -130,7 +130,7 @@ A login proxy such as Authelia or Cloudflare Access can protect all of Jumpdeck,
 Change the port to `"127.0.0.1:8080:8080"`, then use either:
 
 - **An SSH tunnel**, which needs nothing new. On your computer, run `ssh -N -L 8080:127.0.0.1:8080 you@your-server`, keep it running and open `http://localhost:8080`. SSH encrypts the connection, and browsers treat `localhost` like HTTPS. This is awkward on a phone.
-- **Tailscale**, if you use it already. On the server, run `tailscale serve --bg 8080` and open the address it prints on any of your devices, phones included.
+- **Tailscale**, if you use it already. On the server, set `JUMPDECK_TRUSTED_PROXY` as [above](#with-a-proxy-you-already-have), run `tailscale serve --bg 8080` and open the address it prints on any of your devices, phones included.
 
 ## Updates
 
@@ -228,7 +228,7 @@ To use **Ctrl+W**, **Ctrl+T** and **Ctrl+N** directly, choose **Enter fullscreen
 
 ## History and snippets
 
-Press **Alt+Shift+H** in a terminal or choose **History and snippets** from its menu. Search by command or snippet name, filter by host, then use ↑/↓ and Enter to insert at the cursor without running. **Save as snippet** also works from a command’s gutter menu. Snippets are encrypted on the server and can be shared across hosts or limited to one. Use unquoted `{{service}}` in `journalctl -fu {{service}}` to fill in an argument before inserting.
+Press **Alt+Shift+H** in a terminal or choose **History and snippets** from its menu. Search by command or snippet name, filter by host (this host’s commands come first), then use ↑/↓ and Enter to insert at the cursor without running. **Save as snippet** also works from a command’s gutter menu. Snippets are encrypted on the server and can be shared across hosts or limited to one. Use unquoted `{{service}}` in `journalctl -fu {{service}}` to fill in an argument before inserting.
 
 Jumpdeck remembers single-line commands from shell integration (Bash, Zsh and Fish) in this window until reload or logout. Start a line with a space to skip it. **Save history** opts this browser into saving future commands encrypted on the server (500 most recent across hosts). Commands can contain secrets. **Stop saving** leaves existing entries intact; **Clear history** removes them without changing your shell’s own history. Deleting a host removes its saved history and host-only snippets.
 
@@ -244,7 +244,7 @@ These examples assume Jumpdeck runs directly on a machine. If you use Docker, ap
 | **R · Remote** — let the SSH host reach a development server running beside Jumpdeck | `127.0.0.1:9000` on the SSH host | `127.0.0.1:3000` on Jumpdeck’s machine | On the SSH host, run `curl http://127.0.0.1:9000`. |
 | **D · Dynamic** — browse through the SSH host | `127.0.0.1:1080` on Jumpdeck | The SOCKS5 client chooses each destination | On Jumpdeck’s machine, run `curl --proxy socks5h://127.0.0.1:1080 https://example.com`. `socks5h` sends hostnames through SSH for lookup. |
 
-Browsers send cookies to every port of a hostname. So a page opened through an L tunnel at the same name as Jumpdeck gets your Jumpdeck login, unless Jumpdeck uses HTTPS and the page doesn’t. If you don’t fully trust the page, open it at another name: `127.0.0.1` when Jumpdeck is at `localhost`, or the server’s IP address when Jumpdeck is at a domain.
+Browsers send cookies to every port of a hostname. So a page opened through an L tunnel at the same name as Jumpdeck gets your Jumpdeck login, unless Jumpdeck uses HTTPS with `JUMPDECK_TRUSTED_PROXY` set and the page doesn’t use HTTPS. If you don’t fully trust the page, open it at another name: `127.0.0.1` when Jumpdeck is at `localhost`, or the server’s IP address when Jumpdeck is at a domain.
 
 ### Tunnels with Docker Compose
 

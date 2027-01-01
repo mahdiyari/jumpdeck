@@ -36,7 +36,7 @@ const (
 	minPassword  = 8
 	totpStep     = 30
 	globalFailIP = "*"
-	signedIn     = "signed in" // counts checkPassword's failures, apart from strangers' at the login page
+	signedIn     = "signed in" // counts checkPassword's failures; strangers can't use them up
 )
 
 type authSession struct {
